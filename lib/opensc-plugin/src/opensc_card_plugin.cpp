@@ -1253,6 +1253,10 @@ public:
                 // field; the field length sizes the secret.
                 cd.canDerive = LibreSCRS::OpenSc::canDeriveWith(
                     *keyObj, LibreSCRS::OpenSc::ecAlgorithmFlags(session.card, keyInfo->field_length));
+                // RSASSA-PSS runs for an RSA key the card lets sign, on a
+                // driver with raw RSA for its size: OpenSC pads on the host.
+                cd.canSignPss = LibreSCRS::OpenSc::canSignPssWith(
+                    *keyObj, LibreSCRS::OpenSc::rsaAlgorithmFlags(session.card, keyInfo->modulus_length));
             }
 
             result.push_back(std::move(cd));

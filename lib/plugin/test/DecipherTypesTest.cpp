@@ -30,3 +30,17 @@ TEST(DecipherTypes, CanDeriveIsOffUntilAPluginSetsIt)
     CertificateData cd{};
     EXPECT_FALSE(cd.canDerive);
 }
+
+// A host offers RSASSA-PSS from this flag, so a plugin that says nothing must
+// not read as offering it; and two certificates that differ only in it differ.
+TEST(DecipherTypes, CanSignPssIsOffUntilAPluginSetsIt)
+{
+    CertificateData cd{};
+    EXPECT_FALSE(cd.canSignPss);
+
+    CertificateData other{};
+    other.canSignPss = true;
+    EXPECT_NE(cd, other);
+    cd.canSignPss = true;
+    EXPECT_EQ(cd, other);
+}

@@ -6,14 +6,28 @@
 // - SKIP_IF_PIN_FAILED first line of every real-card test
 // - LOGIN_OR_ABORT wraps real-card C_Login; aborts the suite on PIN
 //   failure so the retry counter cannot be exhausted by repeat tests.
+// - DEPOSIT_PIN_OR_SKIP hands a plugin the PIN only for a card whose retry
+//   counter is known to stand at 3 or more; a case that uses it needs no
+//   earlier case to have checked the counter, so it is safe run on its own.
 
 #pragma once
 
 #include <gtest/gtest.h>
 
+#include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
+#include <LibreSCRS/Secure/String.h>
+#include <LibreSCRS/SmartCard/CardSession.h>
+
+#include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdlib>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
 
 namespace LibreSCRS::Tests::E2E {
 
@@ -54,6 +68,74 @@ inline void markPinFailedAndAbort(int line, const std::string& detail)
                                                                          " mech=" + (mechName));                       \
             return;                                                                                                    \
         }                                                                                                              \
+    } while (0)
+
+/// The tries a card's PIN must have left before a test presents it: a card
+/// that has lost one already is not spent further by a test run.
+inline constexpr int kPinTriesNeeded = 3;
+
+/// The fewest tries left on any PIN a private-key operation could spend one
+/// of, when that is known without presenting a PIN.
+///
+/// The plugin API does not say which PIN protects which key, so this is a
+/// floor over every PIN the key could ask for -- each entry of @p pins that
+/// is neither a PUK nor a CAN: the retry counter the plugin reports for it,
+/// else @p operatorCount, the text of LIBRESCRS_TEST_PIN_TRIES_LEFT (what the
+/// operator read off the card, without presenting a PIN, for the PIN the key
+/// asks for). The operator's count is part of the floor whenever it is given.
+/// Nothing when such a PIN has neither, when @p pins lists no such PIN and no
+/// count is given, or when the count is given and is not a whole number.
+[[nodiscard]] inline std::optional<int> knownPinTriesLeft(const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins,
+                                                          const char* operatorCount)
+{
+    std::optional<int> operatorTries;
+    if (operatorCount != nullptr && *operatorCount != '\0') {
+        const std::string_view text{operatorCount};
+        int value = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+        if (error != std::errc{} || end != text.data() + text.size() || value < 0)
+            return std::nullopt;
+        operatorTries = value;
+    }
+    std::optional<int> fewest = operatorTries;
+    for (const auto& entry : pins) {
+        if (entry.kind == LibreSCRS::Plugin::PinKind::Puk || entry.kind == LibreSCRS::Plugin::PinKind::Can)
+            continue;
+        const std::optional<int> tries = entry.retriesLeft ? entry.retriesLeft : operatorTries;
+        if (!tries)
+            return std::nullopt;
+        fewest = fewest ? std::min(*fewest, *tries) : *tries;
+    }
+    return fewest;
+}
+
+/// Deposits @p pin with @p plugin for the next private-key operation on
+/// @p session -- only when knownPinTriesLeft says at least kPinTriesNeeded.
+/// Otherwise nothing is deposited, g_pinFailed is latched and the answer is
+/// false: no PIN reaches a card whose counter nobody read.
+[[nodiscard]] inline bool depositPinIfTriesKnown(LibreSCRS::Plugin::CardPlugin& plugin,
+                                                 LibreSCRS::SmartCard::CardSession& session,
+                                                 const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins,
+                                                 std::string_view pin, const char* operatorCount)
+{
+    const auto triesLeft = knownPinTriesLeft(pins, operatorCount);
+    if (!triesLeft || *triesLeft < kPinTriesNeeded) {
+        g_pinFailed.store(true, std::memory_order_relaxed);
+        return false;
+    }
+    plugin.setCredentials(session, "pin", LibreSCRS::Secure::String{pin});
+    return true;
+}
+
+/// The one way a real-card case hands its PIN to a plugin. @p operatorCount
+/// is the text of LIBRESCRS_TEST_PIN_TRIES_LEFT for a case that accepts the
+/// operator's reading, nullptr for one that takes the plugin's counter only.
+#define DEPOSIT_PIN_OR_SKIP(plugin, session, pins, pin, operatorCount)                                                 \
+    do {                                                                                                               \
+        if (!::LibreSCRS::Tests::E2E::depositPinIfTriesKnown((plugin), (session), (pins), (pin), (operatorCount)))     \
+            GTEST_SKIP() << "the PIN's tries left are not known to be at least 3 -- no counter from the plugin "       \
+                            "for a PIN the key could ask for, and no usable operator's count where the case "          \
+                            "accepts one; no PIN is sent";                                                             \
     } while (0)
 
 } // namespace LibreSCRS::Tests::E2E

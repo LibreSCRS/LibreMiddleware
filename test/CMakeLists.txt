@@ -1081,6 +1081,14 @@ target_link_libraries(PluginSigningKeyTests PRIVATE SigningTestSupport LibreSign
 target_include_directories(PluginSigningKeyTests PRIVATE ${LibreMiddleware_SOURCE_DIR}/lib/smartcard/src)
 gtest_discover_tests(PluginSigningKeyTests)
 
+# The guard the real-card cases hand their PIN through, against the same
+# recording plugin: no card.
+add_executable(PinGuardTests PinGuardTests.cpp)
+target_link_libraries(PinGuardTests PRIVATE CardPlugin_Impl LibreSCRS_SmartCard LibreSCRS_SmartCardTesting
+    SmartCard_Impl GTest::gtest_main)
+target_include_directories(PinGuardTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+gtest_discover_tests(PinGuardTests)
+
 # HttpClient is core (used by both backends)
 add_executable(HttpClientTests http_client_test.cpp)
 target_link_libraries(HttpClientTests PRIVATE LibreSign GTest::gtest_main)

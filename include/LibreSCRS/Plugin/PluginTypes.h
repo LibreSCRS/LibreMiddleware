@@ -42,8 +42,10 @@ namespace LibreSCRS::Plugin {
 ///       members (`sizeof` 80 -> 168), and the superseded `getPINTriesLeft`
 ///       slot is now removed. v9 also appends
 ///       @ref LibreSCRS::Plugin::CertificateData::alwaysAuthenticate (`sizeof` 88 -> 96 on the
-///       canonical layout) and @ref LibreSCRS::Plugin::CertificateData::canDerive behind it (it
-///       fills padding; `sizeof` stays 96), the PinIncorrect / PinBlocked
+///       canonical layout) and, behind it,
+///       @ref LibreSCRS::Plugin::CertificateData::canDerive and
+///       @ref LibreSCRS::Plugin::CertificateData::canSignPss (they fill
+///       padding; `sizeof` stays 96), the PinIncorrect / PinBlocked
 ///       values of SignResultOutcome and DecipherResultOutcome, and
 ///       @ref LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW, and the three
 ///       `RSA_PSS_SHA*` values of @ref LibreSCRS::Plugin::SignMechanism. v9 is also the first
@@ -275,6 +277,40 @@ struct CertificateData
     /// @since 5.0
     bool canDerive = false;
 
+    /// @brief This plugin signs RSASSA-PSS with this certificate's private
+    ///        key: @ref CardPlugin::sign with @ref SignMechanism::RSA_PSS_SHA256,
+    ///        @ref SignMechanism::RSA_PSS_SHA384 or
+    ///        @ref SignMechanism::RSA_PSS_SHA512 will run.
+    ///
+    /// True only for an RSA key the card lets sign, on a card this plugin can
+    /// make an RSASSA-PSS signature with. A host offers RSASSA-PSS from this
+    /// flag (PKCS#11 @c CKM_RSA_PKCS_PSS, TLS 1.3 client authentication), so a
+    /// key the plugin cannot sign it with stays @c false -- offering it would
+    /// only end in a refusal. Which refusal depends on the plugin: one that
+    /// implements no RSASSA-PSS answers @ref SignResultOutcome::NotImplemented,
+    /// while the OpenSC plugin, which implements it for other keys, answers
+    /// @ref SignResultOutcome::PluginError for a key whose flag is @c false;
+    /// both refuse before the PIN is presented, so a host must not read
+    /// @c NotImplemented as the only sign of a key that cannot. The flag is
+    /// per key, not per hash: a modulus too short for one hash and a salt as
+    /// long (RFC 8017 9.1.1) is still refused for that hash with
+    /// @ref SignResultOutcome::PluginError, before the PIN is presented.
+    /// @c false when no private key is paired with the certificate.
+    ///
+    /// @code
+    /// for (const auto& cert : plugin.readCertificates(session)) {
+    ///     if (cert.canSignPss && cert.keyFID) {
+    ///         // digest: the 32 bytes of SHA-256 over the message, computed here
+    ///         auto r = plugin.sign(session, *cert.keyFID, digest,
+    ///                              SignMechanism::RSA_PSS_SHA256);
+    ///         // r.signature: RSASSA-PSS, MGF1 over SHA-256, 32-byte salt
+    ///     }
+    /// }
+    /// @endcode
+    ///
+    /// @since 5.0
+    bool canSignPss = false;
+
     /// @brief Defaulted member-wise equality.
     [[nodiscard]] bool operator==(const CertificateData&) const noexcept = default;
 };
@@ -351,6 +387,8 @@ enum class SignMechanism : std::uint8_t {
     /// @ref SignResultOutcome::NotImplemented -- never a PKCS#1 v1.5
     /// signature over the same bytes. @ref RSA_PSS_SHA384 and
     /// @ref RSA_PSS_SHA512 are the same over their hash (48 and 64 bytes).
+    /// @ref CertificateData::canSignPss says which keys a plugin signs these
+    /// with.
     ///
     /// @note Appended last, like @ref RSA_SHA256: an ABI-additive enumerator
     ///       that needs no `kCardPluginAbiVersion` bump. A plugin built

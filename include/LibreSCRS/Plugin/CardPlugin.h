@@ -90,7 +90,8 @@ struct CardPluginActivationAccessor;
 ///       vtable rather than appended, and this class grew three members
 ///       (`sizeof` 80 -> 168). v9 is also the first plugin ABI revision
 ///       that moves together with the shared objects' SONAME. v9 also grows
-///       @ref CertificateData by its @c alwaysAuthenticate and @c canDerive members.
+///       @ref CertificateData by its @c alwaysAuthenticate, @c canDerive and
+///       @c canSignPss members.
 ///       The `RSA_PSS_SHA*` values appended to @ref SignMechanism travel
 ///       through the existing @ref doSign slot and move nothing.
 ///

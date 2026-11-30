@@ -7,6 +7,24 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **RSA-PSS signatures through the OpenSC plugin:
+  `SignMechanism::RSA_PSS_SHA256`, `RSA_PSS_SHA384`, `RSA_PSS_SHA512` and
+  `CertificateData::canSignPss`.** The three mechanisms are appended to
+  `SignMechanism` (values 8, 9 and 10). Unlike `RSA_SHA*`, their input is the
+  digest the caller computed (32, 48 or 64 bytes), not the raw message; the
+  signature is RSASSA-PSS (RFC 8017) with MGF1 over the same hash and a salt as
+  long as the digest, which is what TLS 1.3 client authentication asks for.
+  `canSignPss` says, per certificate, whether the plugin will make such a
+  signature with its key, so a host offers RSA-PSS only where it will run. The
+  OpenSC plugin reports it for an RSA signing key on a card whose driver
+  offers the raw RSA operation for the key's size (the OpenSC drivers for the
+  Serbian CardEdge eID and for PIV cards declare it): OpenSC builds the PSS
+  block on the host and the card only exponentiates. An input of another
+  length, a modulus too short for the hash and its salt, and a key on a card
+  without raw RSA are refused before the PIN is presented. The PKCS#15 plugin
+  and every other plugin report `canSignPss == false` and answer these
+  mechanisms with `NotImplemented` -- never with a PKCS#1 v1.5 signature.
+
 - **Large card files are read with extended-length READ BINARY when the card
   supports it.** Photos, SOD and certificates no longer go through many short
   256-byte reads. Before PACE the card's declared limit is read from EF.ATR/INFO;

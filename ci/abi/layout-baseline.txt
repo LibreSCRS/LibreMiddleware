@@ -100,6 +100,7 @@ LibreSCRS::Plugin::CertificateData	  +56    class std::optional<unsigned short> 
 LibreSCRS::Plugin::CertificateData	  +64    class std::vector<unsigned char> ckaId
 LibreSCRS::Plugin::CertificateData	  +88    _Bool alwaysAuthenticate
 LibreSCRS::Plugin::CertificateData	  +89    _Bool canDerive
+LibreSCRS::Plugin::CertificateData	  +90    _Bool canSignPss
 LibreSCRS::Plugin::CertificateData	sizeof=96 align=8
 LibreSCRS::Plugin::DecipherResult	  +0     class std::vector<unsigned char> plaintext
 LibreSCRS::Plugin::DecipherResult	  +24    DecipherResultOutcome outcome

@@ -2700,6 +2700,27 @@ TEST(OpenscSrbeidConsent, ProbeBindingReachesTheCertificatesConsumersRead)
     expectOnlyTheSigningCertificateAsksForItsPin(h.plugin->readCertificates(*session));
 }
 
+// The same card through readCertificates: its driver offers raw RSA for the
+// 2048-bit keys and no PSS of its own, and both keys may sign, so both
+// certificates are reported as signing RSASSA-PSS (canSignPssWith).
+TEST(OpenscRsaPss, CertificatesOfACardWithRawRsaAreReportedAsSigningPss)
+{
+    PluginHandle h;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("CardEdgePssReader");
+    CardEdgeScript script;
+    LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(
+        [&](std::span<const std::uint8_t> bytes) { return script(parseShortApdu(bytes)); });
+
+    ASSERT_TRUE(h.plugin->canHandleConnection(kCardEdgeAtr, *session));
+    const auto certs = h.plugin->readCertificates(*session);
+
+    ASSERT_EQ(certs.size(), 2U) << "the script lists a signing and a key-exchange certificate";
+    for (const auto& cert : certs) {
+        EXPECT_TRUE(cert.keyFID.has_value()) << cert.label;
+        EXPECT_TRUE(cert.canSignPss) << cert.label;
+    }
+}
+
 // Deferred binding: the card is claimed behind a live secure channel and bound
 // later, inside the channel run (runWithChannelPtr). The bind APDUs ride the
 // channel; afterwards the keys are read exactly as readCertificates reads them

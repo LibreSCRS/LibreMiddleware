@@ -253,6 +253,7 @@ struct ContextCounts
 /// with a salt as long as the hash, and the card only exponentiates. Without
 /// raw RSA sc_pkcs15_compute_signature answers NOT_SUPPORTED -- after the
 /// PIN; a driver that pads PSS itself is handed the digest and picks the salt.
+/// What CertificateData::canSignPss reports.
 [[nodiscard]] bool canSignPssWith(const sc_pkcs15_object_t& key, unsigned long cardRsaFlags) noexcept;
 
 /// What sc_pkcs15_compute_signature is told for RSASSA-PSS over a digest of

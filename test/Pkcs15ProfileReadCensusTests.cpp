@@ -984,6 +984,22 @@ std::optional<APDUCommand> lastPsoSince(const std::vector<APDUCommand>& log, std
 
 } // namespace
 
+// canSignPss means "this plugin will make an RSASSA-PSS signature", and this
+// one makes none: an RSA key it signs PKCS#1 v1.5 with is still not offered.
+TEST(Pkcs15PluginRsa, NoCertificateIsOfferedForPss)
+{
+    auto r = makeRsaSigningRig("RSA Reader PSS");
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    const auto certs = plugin->readCertificates(*r.rig.session);
+
+    ASSERT_FALSE(certs.empty()) << "rig regression: the RSA key's certificate is no longer listed";
+    for (const auto& cert : certs)
+        EXPECT_FALSE(cert.canSignPss) << cert.label;
+}
+
 // The caller's DigestInfo is signed as given, with no secure channel: a plain
 // PKCS#15 card signs RSA without PACE.
 TEST(Pkcs15PluginRsa, DigestInfoIsSignedWithoutPace)
