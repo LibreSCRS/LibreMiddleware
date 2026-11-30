@@ -45,7 +45,8 @@ namespace LibreSCRS::Plugin {
 ///       canonical layout) and @ref LibreSCRS::Plugin::CertificateData::canDerive behind it (it
 ///       fills padding; `sizeof` stays 96), the PinIncorrect / PinBlocked
 ///       values of SignResultOutcome and DecipherResultOutcome, and
-///       @ref LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW. v9 is also the first
+///       @ref LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW, and the three
+///       `RSA_PSS_SHA*` values of @ref LibreSCRS::Plugin::SignMechanism. v9 is also the first
 ///       plugin ABI revision that moves together with the shared objects'
 ///       SONAME.
 inline constexpr std::uint32_t kCardPluginAbiVersion = 9;
@@ -336,6 +337,40 @@ enum class SignMechanism : std::uint8_t {
     /// @brief RSA PKCS#1 v1.5 over SHA-512 of a raw message, as @ref RSA_SHA256.
     /// @since 5.0
     RSA_SHA512,
+    /// @brief RSASSA-PSS (RFC 8017 section 8.1) over a SHA-256 digest the
+    ///        caller computed.
+    ///
+    /// The input is a digest, unlike @ref RSA_SHA256, @ref RSA_SHA1,
+    /// @ref RSA_SHA384 and @ref RSA_SHA512, whose input is the raw message:
+    /// `data` is exactly the 32 bytes of the SHA-256 digest, as for the
+    /// `ECDSA_SHA*` mechanisms. The mask generation function is MGF1 over the
+    /// same hash and the salt is as long as the digest; a successful
+    /// @ref SignResult::signature is one block of the key's modulus length.
+    /// An input of another length is refused before anything reaches the
+    /// card. A plugin that makes no RSASSA-PSS signature returns
+    /// @ref SignResultOutcome::NotImplemented -- never a PKCS#1 v1.5
+    /// signature over the same bytes. @ref RSA_PSS_SHA384 and
+    /// @ref RSA_PSS_SHA512 are the same over their hash (48 and 64 bytes).
+    ///
+    /// @note Appended last, like @ref RSA_SHA256: an ABI-additive enumerator
+    ///       that needs no `kCardPluginAbiVersion` bump. A plugin built
+    ///       against an older enum answers it as a mechanism it does not know.
+    /// @since 5.0
+    RSA_PSS_SHA256 = 8,
+    /// @brief RSASSA-PSS over a SHA-384 digest the caller computed, as
+    ///        @ref RSA_PSS_SHA256. The input is the 48-byte digest, not the
+    ///        raw message.
+    ///
+    /// Appended, ABI-additive in the same way @ref RSA_PSS_SHA256 is.
+    /// @since 5.0
+    RSA_PSS_SHA384 = 9,
+    /// @brief RSASSA-PSS over a SHA-512 digest the caller computed, as
+    ///        @ref RSA_PSS_SHA256. The input is the 64-byte digest, not the
+    ///        raw message.
+    ///
+    /// Appended, ABI-additive in the same way @ref RSA_PSS_SHA256 is.
+    /// @since 5.0
+    RSA_PSS_SHA512 = 10,
 };
 
 /// @brief Structured outcome for on-card signing.

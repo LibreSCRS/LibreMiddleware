@@ -3,8 +3,8 @@
 
 #pragma once
 
-// Checks a card's signature over a known digest against the public key of the
-// card's certificate, for the hardware tests that sign.
+// Checks a signature over a known digest against a public key -- the one in
+// the card's certificate for the hardware tests that sign, or the test's own.
 
 #include <gtest/gtest.h>
 
@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace LibreSCRS::Tests {
@@ -38,7 +39,7 @@ inline EvpPkeyPtr publicKeyOf(const std::vector<std::uint8_t>& certDer)
 // EVP_PKEY_verify of @p sig over @p digest; @p setup prepares the context.
 template <typename Setup>
 ::testing::AssertionResult verifyWith(EVP_PKEY* key, const unsigned char* sig, std::size_t sigLen,
-                                      const std::vector<std::uint8_t>& digest, Setup&& setup)
+                                      std::span<const std::uint8_t> digest, Setup&& setup)
 {
     using CtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
     CtxPtr vctx{EVP_PKEY_CTX_new(key, nullptr), &EVP_PKEY_CTX_free};
@@ -99,6 +100,21 @@ inline ::testing::AssertionResult rsaPkcs1Sha256Verify(const std::vector<std::ui
     return detail::verifyWith(pkey.get(), signature.data(), signature.size(), digest, [](EVP_PKEY_CTX* ctx) {
         return EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PADDING) == 1 &&
                EVP_PKEY_CTX_set_signature_md(ctx, EVP_sha256()) == 1;
+    });
+}
+
+/// Verify that @p signature is RSASSA-PSS over @p digest (hashed with @p md)
+/// under @p key, with MGF1 over @p mgf1 and exactly @p saltLength bytes of
+/// salt -- or the RSA_PSS_SALTLEN_* rule that names -- so every parameter is
+/// named and none is left to OpenSSL's defaults.
+inline ::testing::AssertionResult rsaPssVerify(EVP_PKEY* key, const EVP_MD* md, const EVP_MD* mgf1, int saltLength,
+                                               std::span<const std::uint8_t> digest,
+                                               std::span<const std::uint8_t> signature)
+{
+    return detail::verifyWith(key, signature.data(), signature.size(), digest, [&](EVP_PKEY_CTX* ctx) {
+        return EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_PSS_PADDING) == 1 &&
+               EVP_PKEY_CTX_set_signature_md(ctx, md) == 1 && EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, mgf1) == 1 &&
+               EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, saltLength) == 1;
     });
 }
 

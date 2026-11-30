@@ -361,6 +361,25 @@ bool canDeriveWith(const sc_pkcs15_object_t& key, unsigned long cardEcFlags) noe
            (cardEcFlags & SC_ALGORITHM_ECDH_CDH_RAW) != 0;
 }
 
+unsigned long rsaAlgorithmFlags(sc_card_t* card, std::size_t modulusBits) noexcept
+{
+    if (card == nullptr || modulusBits == 0)
+        return 0;
+    const sc_algorithm_info_t* algorithm = sc_card_find_rsa_alg(card, modulusBits);
+    return algorithm != nullptr ? algorithm->flags : 0;
+}
+
+bool canSignPssWith(const sc_pkcs15_object_t& key, unsigned long cardRsaFlags) noexcept
+{
+    if (key.type != SC_PKCS15_TYPE_PRKEY_RSA || key.data == nullptr)
+        return false;
+    const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(key.data);
+    constexpr unsigned int kSigningUsage =
+        SC_PKCS15_PRKEY_USAGE_SIGN | SC_PKCS15_PRKEY_USAGE_SIGNRECOVER | SC_PKCS15_PRKEY_USAGE_NONREPUDIATION;
+    return info->modulus_length != 0 && (info->usage & kSigningUsage) != 0 &&
+           (cardRsaFlags & SC_ALGORITHM_RSA_RAW) != 0 && (cardRsaFlags & SC_ALGORITHM_RSA_PAD_PSS) == 0;
+}
+
 bool isUncompressedPeerPoint(std::span<const std::uint8_t> point, std::size_t fieldLengthBits) noexcept
 {
     return fieldLengthBits != 0 && point.size() == 1 + 2 * ecFieldBytes(fieldLengthBits) && point[0] == 0x04;
@@ -1328,13 +1347,16 @@ public:
         };
 
         // RSA_PKCS carries a caller-built DigestInfo and an RSA_SHA*
-        // mechanism the raw message, whose DigestInfo is built on the host
-        // (signRsaBound, as OpenScSlot does); the ECDSA_SHA* mechanisms carry
+        // mechanism the raw message, whose DigestInfo is built on the host;
+        // an RSA_PSS_SHA* mechanism carries the digest OpenSC pads on the
+        // host (signRsaBound for all three). The ECDSA_SHA* mechanisms carry
         // the PRE-COMPUTED hash (the card signs it with no on-card hashing —
-        // signEcdsaBound passes SC_ALGORITHM_ECDSA_HASH_NONE). A mechanism
-        // this plugin does not know stays NotImplemented.
+        // signEcdsaBound passes SC_ALGORITHM_ECDSA_HASH_NONE). Any other
+        // mechanism is one this plugin does not sign: NotImplemented.
         const bool isEcdsa = LibreSCRS::Plugin::Internal::isEcdsaMechanism(mechanism);
-        if (mechanism != LibreSCRS::Plugin::SignMechanism::RSA_PKCS && !isEcdsa &&
+        const auto pssDigestLength = LibreSCRS::Plugin::Internal::rsaPssDigestLength(mechanism);
+        const bool isPss = pssDigestLength.has_value();
+        if (mechanism != LibreSCRS::Plugin::SignMechanism::RSA_PKCS && !isEcdsa && !isPss &&
             !LibreSCRS::Plugin::Internal::rsaMessageHash(mechanism)) {
             LibreSCRS::Plugin::SignResult r;
             r.outcome = LibreSCRS::Plugin::SignResultOutcome::NotImplemented;
@@ -1344,6 +1366,10 @@ public:
         // A non-hash input is refused before any channel work, like the
         // native plugin; signEcdsaBound keeps the same check as its own guard.
         if (isEcdsa && !LibreSCRS::Plugin::Internal::isEcdsaDigestLength(data.size()))
+            return pluginError();
+        // Likewise an RSASSA-PSS input that is not the digest of its hash;
+        // signRsaBound keeps the same check as its own guard.
+        if (isPss && data.size() != *pssDigestLength)
             return pluginError();
 
         auto s = pinnedSession(cardSession);
@@ -1382,8 +1408,13 @@ public:
                     return;
                 }
 
+                // What the driver offers for a key of this size decides
+                // whether RSASSA-PSS can run at all (canSignPssWith).
+                const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(targetKey->data);
+                const unsigned long cardRsaFlags =
+                    info != nullptr ? LibreSCRS::OpenSc::rsaAlgorithmFlags(session.card, info->modulus_length) : 0;
                 refusedPin = LibreSCRS::OpenSc::signRsaBound(
-                    session, *targetKey, mechanism, data, result,
+                    session, *targetKey, cardRsaFlags, mechanism, data, result,
                     [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength, std::uint8_t* out,
                         std::size_t outLength) {
                         return sc_pkcs15_compute_signature(session.p15card, targetKey, flags, in, inLength, out,

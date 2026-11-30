@@ -46,6 +46,15 @@
 #include <session_access.h>
 
 #include <LibreSCRS_internal/Crypto/DigestInfo.h>
+#include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
+
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+
+#include <rsa_test_key.h>
+#include <signature_verify.h>
+
+#include <libopensc/internal.h> // sc_pkcs1_encode
 
 #include "opensc_reader_bridge.h"
 #include "opensc_session.h"
@@ -1177,6 +1186,40 @@ TEST(OpenscOperations, EcdsaInputOfAWrongLengthIsRefusedBeforeAnyChannelWork)
     EXPECT_GT(providerCalls, 0) << "the control must reach activation, or the assertion above proves nothing";
 }
 
+TEST(OpenscOperations, PssInputThatIsNotItsHashsDigestIsRefusedBeforeAnyChannelWork)
+{
+    PluginHandle h;
+    LiveSmSession live;
+
+    live.channel->transmitHandler = [](const APDUCommand&) { return sw(0x90, 0x00); };
+    ASSERT_TRUE(h.plugin->canHandleConnection(kTestAtr, *live.session));
+
+    // As for ECDSA above: with the tunnel gone any channel activation asks the
+    // credential provider, and a request refused before that never reaches it.
+    live.session->clearActiveChannel();
+    live.channel = nullptr; // destroyed with the tunnel
+    LibreSCRS::SmartCard::Internal::connectionOf(*live.session).setTransmitFilter([](const APDUCommand&) {
+        return sw(0x69, 0x82);
+    });
+    int providerCalls = 0;
+    live.session->setCredentialProvider([&providerCalls](const LibreSCRS::Auth::AuthRequirement&) {
+        ++providerCalls;
+        return LibreSCRS::Auth::CredentialResult::cancelled();
+    });
+
+    for (const std::size_t wrong : {std::size_t{31}, std::size_t{33}, std::size_t{20}}) {
+        const auto refused = h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(wrong, 0xAB),
+                                            LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256);
+        EXPECT_EQ(refused.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
+        EXPECT_EQ(providerCalls, 0) << "no channel activation for " << wrong << " bytes under SHA-256";
+    }
+
+    // Control: the same session does activate for a SHA-256 digest.
+    (void)h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(32, 0xAB),
+                         LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256);
+    EXPECT_GT(providerCalls, 0) << "the control must reach activation, or the assertions above prove nothing";
+}
+
 TEST(OpenscOperations, ClearCredentialsOnlyErasesTheMapEntry)
 {
     PluginHandle h;
@@ -1715,6 +1758,10 @@ struct RsaKeyObject
     sc_pkcs15_object_t object{};
 };
 
+// What the card's driver advertises for an RSA key of that size: the raw
+// operation and nothing else, so every padding is OpenSC's on the host.
+constexpr unsigned long kCardRsaRaw = SC_ALGORITHM_RSA_RAW;
+
 TEST(OpenscRsa, RawMessageMechanismsAreNotRefusedAsUnknown)
 {
     // No claim on this session, so a mechanism the plugin signs fails for that
@@ -1730,6 +1777,14 @@ TEST(OpenscRsa, RawMessageMechanismsAreNotRefusedAsUnknown)
         SCOPED_TRACE(static_cast<int>(mechanism));
         EXPECT_EQ(h.plugin->sign(*session, 0x01, message, mechanism).outcome, SignResultOutcome::PluginError);
     }
+    // RSASSA-PSS is signed too; its input is the digest of its hash.
+    for (const auto mechanism :
+         {SignMechanism::RSA_PSS_SHA256, SignMechanism::RSA_PSS_SHA384, SignMechanism::RSA_PSS_SHA512}) {
+        SCOPED_TRACE(static_cast<int>(mechanism));
+        const std::vector<std::uint8_t> digest(LibreSCRS::Plugin::Internal::rsaPssDigestLength(mechanism).value(),
+                                               0xAB);
+        EXPECT_EQ(h.plugin->sign(*session, 0x01, digest, mechanism).outcome, SignResultOutcome::PluginError);
+    }
     EXPECT_EQ(h.plugin->sign(*session, 0x01, message, static_cast<SignMechanism>(0x7F)).outcome,
               SignResultOutcome::NotImplemented)
         << "a mechanism this plugin does not know";
@@ -1737,8 +1792,8 @@ TEST(OpenscRsa, RawMessageMechanismsAreNotRefusedAsUnknown)
 
 TEST(OpenscRsa, RawMessageReachesTheCardAsTheDigestInfoOverItsHash)
 {
-    // What OpenScSlot hands libopensc for CKM_SHA*_RSA_PKCS: the DigestInfo
-    // built on the host, padded by OpenSC, no hashing on the card.
+    // What libopensc is handed for RSA_PKCS and RSA_SHA*: the DigestInfo, built
+    // on the host for a raw message, padded by OpenSC, no hashing on the card.
     using LibreSCRS::Internal::Crypto::DigestInfoHash;
     using LibreSCRS::Plugin::SignMechanism;
     const std::vector<std::uint8_t> message{'t', 'o', ' ', 's', 'i', 'g', 'n'};
@@ -1762,7 +1817,7 @@ TEST(OpenscRsa, RawMessageReachesTheCardAsTheDigestInfoOverItsHash)
         std::size_t seenCapacity = 0;
         LibreSCRS::Plugin::SignResult result;
 
-        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, c.mechanism, message, result,
+        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, kCardRsaRaw, c.mechanism, message, result,
                                               [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength,
                                                   std::uint8_t* out, std::size_t outLength) {
                                                   seenFlags = flags;
@@ -1778,6 +1833,244 @@ TEST(OpenscRsa, RawMessageReachesTheCardAsTheDigestInfoOverItsHash)
         EXPECT_EQ(seenCapacity, 256U);
         ASSERT_TRUE(result.ok());
         EXPECT_EQ(result.signature.size(), 256U);
+    }
+}
+
+// ── RSASSA-PSS: OpenSC builds the block, the card only exponentiates ──────
+
+struct PssCase
+{
+    LibreSCRS::Plugin::SignMechanism mechanism;
+    std::size_t hashBytes;
+    unsigned long flags;
+    const EVP_MD* (*md)();
+};
+
+const PssCase kPssCases[] = {
+    {LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256, 32,
+     SC_ALGORITHM_RSA_PAD_PSS | SC_ALGORITHM_RSA_HASH_SHA256 | SC_ALGORITHM_MGF1_SHA256, &EVP_sha256},
+    {LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA384, 48,
+     SC_ALGORITHM_RSA_PAD_PSS | SC_ALGORITHM_RSA_HASH_SHA384 | SC_ALGORITHM_MGF1_SHA384, &EVP_sha384},
+    {LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA512, 64,
+     SC_ALGORITHM_RSA_PAD_PSS | SC_ALGORITHM_RSA_HASH_SHA512 | SC_ALGORITHM_MGF1_SHA512, &EVP_sha512},
+};
+
+// A digest whose every byte differs, so a truncated, reordered or re-hashed
+// input cannot pass for it.
+std::vector<std::uint8_t> countingDigest(std::size_t length)
+{
+    std::vector<std::uint8_t> digest(length);
+    for (std::size_t i = 0; i < length; ++i)
+        digest[i] = static_cast<std::uint8_t>(0xA0 + i);
+    return digest;
+}
+
+TEST(OpenscRsaPss, DigestReachesTheCardUnchangedWithThePssFlagsOfItsHash)
+{
+    for (const auto& c : kPssCases) {
+        SCOPED_TRACE(static_cast<int>(c.mechanism));
+        RsaKeyObject key(2048);
+        OpenSCSession session;
+        const auto digest = countingDigest(c.hashBytes);
+        unsigned long seenFlags = 0;
+        std::vector<std::uint8_t> seenInput;
+        std::size_t seenCapacity = 0;
+        LibreSCRS::Plugin::SignResult result;
+
+        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, kCardRsaRaw, c.mechanism, digest, result,
+                                              [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength,
+                                                  std::uint8_t* out, std::size_t outLength) {
+                                                  seenFlags = flags;
+                                                  seenInput.assign(in, in + inLength);
+                                                  seenCapacity = outLength;
+                                                  std::fill_n(out, outLength, std::uint8_t{0x5A});
+                                                  return static_cast<int>(outLength);
+                                              });
+
+        EXPECT_EQ(seenFlags, c.flags) << "PSS padding, the digest's hash and MGF1 over the same hash, nothing else";
+        EXPECT_EQ(seenInput, digest) << "the digest goes in as given: no DigestInfo, no second hash";
+        EXPECT_EQ(seenCapacity, 256U);
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(result.signature.size(), 256U);
+    }
+}
+
+TEST(OpenscRsaPss, WhatCannotBeSignedNeverReachesThePinOrTheCard)
+{
+    using LibreSCRS::Plugin::SignMechanism;
+    OpenSCSession session;
+    bool called = false;
+    const auto compute = [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t outLength) {
+        called = true;
+        return static_cast<int>(outLength);
+    };
+    LibreSCRS::Plugin::SignResult result;
+    const auto sign = [&](const RsaKeyObject& key, unsigned long cardRsaFlags, SignMechanism mechanism,
+                          std::size_t inputBytes) {
+        called = false; // each refusal is judged on its own
+        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, cardRsaFlags, mechanism, countingDigest(inputBytes),
+                                              result, compute);
+    };
+
+    RsaKeyObject key(2048);
+    for (const std::size_t wrong : {std::size_t{31}, std::size_t{33}, std::size_t{20}, std::size_t{0}}) {
+        sign(key, kCardRsaRaw, SignMechanism::RSA_PSS_SHA256, wrong);
+        EXPECT_FALSE(called) << wrong << " bytes is no SHA-256 digest";
+    }
+    sign(key, kCardRsaRaw, SignMechanism::RSA_PSS_SHA384, 32);
+    EXPECT_FALSE(called) << "a SHA-256 digest under the SHA-384 mechanism";
+    sign(key, kCardRsaRaw, SignMechanism::RSA_PSS_SHA512, 48);
+    EXPECT_FALSE(called) << "a SHA-384 digest under the SHA-512 mechanism";
+
+    RsaKeyObject noModulus(0);
+    sign(noModulus, kCardRsaRaw, SignMechanism::RSA_PSS_SHA256, 32);
+    EXPECT_FALSE(called) << "no modulus: no block size";
+
+    // RFC 8017 9.1.1 step 3: the block must hold the hash, a salt as long, and
+    // two more bytes. 128 < 2 * 64 + 2.
+    RsaKeyObject small(1024);
+    sign(small, kCardRsaRaw, SignMechanism::RSA_PSS_SHA512, 64);
+    EXPECT_FALSE(called) << "RSA-1024 cannot hold a SHA-512 PSS block";
+
+    sign(key, SC_ALGORITHM_RSA_PAD_PKCS1, SignMechanism::RSA_PSS_SHA256, 32);
+    EXPECT_FALSE(called) << "no raw RSA on the card: OpenSC would refuse after the PIN";
+    sign(key, 0, SignMechanism::RSA_PSS_SHA256, 32);
+    EXPECT_FALSE(called) << "no algorithm for this key size on the card";
+    sign(key, kCardRsaRaw | SC_ALGORITHM_RSA_PAD_PSS, SignMechanism::RSA_PSS_SHA256, 32);
+    EXPECT_FALSE(called) << "a card that pads PSS itself picks its own salt";
+
+    key.info.usage = SC_PKCS15_PRKEY_USAGE_DECRYPT;
+    sign(key, kCardRsaRaw, SignMechanism::RSA_PSS_SHA256, 32);
+    EXPECT_FALSE(called) << "a key the card does not let sign";
+    EXPECT_FALSE(result.ok());
+
+    // Control: the same double is reached by a request that can be signed.
+    key.info.usage = SC_PKCS15_PRKEY_USAGE_SIGN;
+    sign(key, kCardRsaRaw, SignMechanism::RSA_PSS_SHA256, 32);
+    EXPECT_TRUE(called) << "the control must reach the card, or the assertions above prove nothing";
+}
+
+TEST(OpenscRsaPss, CanSignPssNeedsASigningRsaKeyAndACardThatOnlyDoesRawRsa)
+{
+    using LibreSCRS::OpenSc::canSignPssWith;
+    RsaKeyObject key(2048);
+    EXPECT_TRUE(canSignPssWith(key.object, kCardRsaRaw));
+    EXPECT_TRUE(canSignPssWith(key.object, kCardRsaRaw | SC_ALGORITHM_RSA_PAD_PKCS1))
+        << "a PKCS#1 padding the card also offers takes nothing away";
+    EXPECT_FALSE(canSignPssWith(key.object, kCardRsaRaw | SC_ALGORITHM_RSA_PAD_PSS))
+        << "a card that pads PSS itself picks its own salt";
+    EXPECT_FALSE(canSignPssWith(key.object, SC_ALGORITHM_RSA_PAD_PKCS1))
+        << "no raw RSA: OpenSC cannot hand the card a block it padded";
+    EXPECT_FALSE(canSignPssWith(key.object, 0)) << "no algorithm for this key size on the card";
+
+    for (const unsigned int usage : {static_cast<unsigned int>(SC_PKCS15_PRKEY_USAGE_SIGNRECOVER),
+                                     static_cast<unsigned int>(SC_PKCS15_PRKEY_USAGE_NONREPUDIATION)}) {
+        key.info.usage = usage;
+        EXPECT_TRUE(canSignPssWith(key.object, kCardRsaRaw)) << "usage " << usage << " signs";
+    }
+    key.info.usage = SC_PKCS15_PRKEY_USAGE_DECRYPT | SC_PKCS15_PRKEY_USAGE_UNWRAP;
+    EXPECT_FALSE(canSignPssWith(key.object, kCardRsaRaw)) << "no signing usage";
+
+    key.info.usage = SC_PKCS15_PRKEY_USAGE_SIGN;
+    key.info.modulus_length = 0;
+    EXPECT_FALSE(canSignPssWith(key.object, kCardRsaRaw)) << "no modulus: no block size";
+
+    EcKeyObject ecKey(384);
+    EXPECT_FALSE(canSignPssWith(ecKey.object, kCardRsaRaw)) << "not an RSA key";
+}
+
+// sc_card_find_rsa_alg reads only the card's algorithm table: one entry per
+// key size, and the flags are that entry's -- the lookup
+// sc_pkcs15_compute_signature makes for the key it signs with.
+TEST(OpenscRsaPss, FlagsComeFromTheEntryForTheKeysSize)
+{
+    sc_algorithm_info_t algorithms[3]{};
+    algorithms[0].algorithm = SC_ALGORITHM_EC;
+    algorithms[0].key_length = 2048;
+    algorithms[0].flags = SC_ALGORITHM_ECDSA_RAW;
+    algorithms[1].algorithm = SC_ALGORITHM_RSA;
+    algorithms[1].key_length = 2048;
+    algorithms[1].flags = SC_ALGORITHM_RSA_RAW;
+    algorithms[2].algorithm = SC_ALGORITHM_RSA;
+    algorithms[2].key_length = 3072;
+    algorithms[2].flags = SC_ALGORITHM_RSA_RAW | SC_ALGORITHM_RSA_PAD_PSS;
+    sc_card_t card{};
+    card.algorithms = algorithms;
+    card.algorithm_count = 3;
+
+    using LibreSCRS::OpenSc::rsaAlgorithmFlags;
+    EXPECT_EQ(rsaAlgorithmFlags(&card, 2048), static_cast<unsigned long>(SC_ALGORITHM_RSA_RAW));
+    EXPECT_EQ(rsaAlgorithmFlags(&card, 3072),
+              static_cast<unsigned long>(SC_ALGORITHM_RSA_RAW | SC_ALGORITHM_RSA_PAD_PSS));
+    EXPECT_EQ(rsaAlgorithmFlags(&card, 4096), 0UL) << "no entry for that size";
+    EXPECT_EQ(rsaAlgorithmFlags(&card, 0), 0UL) << "no modulus length";
+    EXPECT_EQ(rsaAlgorithmFlags(nullptr, 2048), 0UL) << "no card";
+
+    RsaKeyObject key(2048);
+    EXPECT_TRUE(LibreSCRS::OpenSc::canSignPssWith(key.object, rsaAlgorithmFlags(&card, 2048)));
+    key.info.modulus_length = 3072;
+    EXPECT_FALSE(LibreSCRS::OpenSc::canSignPssWith(key.object, rsaAlgorithmFlags(&card, 3072)))
+        << "the driver pads PSS itself for that size";
+}
+
+namespace {
+
+// The raw RSA private-key operation a card performs on the block it is handed.
+std::vector<std::uint8_t> rawRsaPrivate(EVP_PKEY* key, std::span<const std::uint8_t> block)
+{
+    LibreSCRS::Internal::Crypto::EvpPkeyCtxPtr ctx(EVP_PKEY_CTX_new(key, nullptr));
+    std::size_t length = 0;
+    if (!ctx || EVP_PKEY_sign_init(ctx.get()) != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_NO_PADDING) != 1 ||
+        EVP_PKEY_sign(ctx.get(), nullptr, &length, block.data(), block.size()) != 1)
+        return {};
+    std::vector<std::uint8_t> signature(length);
+    if (EVP_PKEY_sign(ctx.get(), signature.data(), &length, block.data(), block.size()) != 1)
+        return {};
+    signature.resize(length);
+    return signature;
+}
+
+} // namespace
+
+// The flags signRsaBound hands OpenSC, taken through OpenSC's own encoder as
+// sc_pkcs15_compute_signature does for a card with raw RSA only, and then
+// through the private-key operation: the result is RSASSA-PSS with a salt as
+// long as the hash and MGF1 over the same hash. It also proves the vendored
+// OpenSC was built with its PSS encoder.
+TEST(OpenscRsaPss, TheBlockOpenScBuildsIsPssWithASaltAsLongAsTheHash)
+{
+    LibreSCRS::OpenSc::PluginContext owner;
+    sc_context_t* ctx = owner.context();
+    ASSERT_NE(ctx, nullptr);
+    const auto key = LibreSCRS::TestSupport::makeRsaTestKey();
+    const std::size_t modulusBits = static_cast<std::size_t>(EVP_PKEY_get_bits(key.key.get()));
+    ASSERT_EQ(modulusBits, 2048U);
+    const std::vector<std::uint8_t> message{'t', 'o', ' ', 's', 'i', 'g', 'n'};
+
+    for (const auto& c : kPssCases) {
+        SCOPED_TRACE(static_cast<int>(c.mechanism));
+        std::vector<std::uint8_t> digest(c.hashBytes);
+        unsigned int digestLength = 0;
+        ASSERT_EQ(EVP_Digest(message.data(), message.size(), digest.data(), &digestLength, c.md(), nullptr), 1);
+        ASSERT_EQ(digestLength, c.hashBytes);
+
+        std::vector<std::uint8_t> block(modulusBits / 8);
+        std::size_t blockLength = block.size();
+        ASSERT_EQ(sc_pkcs1_encode(ctx, c.flags, digest.data(), digest.size(), block.data(), &blockLength, modulusBits,
+                                  nullptr),
+                  SC_SUCCESS);
+        ASSERT_EQ(blockLength, block.size());
+        const auto signature = rawRsaPrivate(key.key.get(), block);
+        ASSERT_EQ(signature.size(), block.size());
+
+        EXPECT_TRUE(
+            LibreSCRS::Tests::rsaPssVerify(key.key.get(), c.md(), c.md(), RSA_PSS_SALTLEN_DIGEST, digest, signature));
+        EXPECT_FALSE(LibreSCRS::Tests::rsaPssVerify(key.key.get(), c.md(), c.md(), 0, digest, signature))
+            << "the check does not tell a salt of the hash's length from none";
+        const EVP_MD* otherHash = c.md() == EVP_sha256() ? EVP_sha384() : EVP_sha256();
+        EXPECT_FALSE(
+            LibreSCRS::Tests::rsaPssVerify(key.key.get(), c.md(), otherHash, RSA_PSS_SALTLEN_DIGEST, digest, signature))
+            << "MGF1 ran over another hash than the digest's";
     }
 }
 

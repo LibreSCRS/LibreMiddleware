@@ -1755,6 +1755,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
     )
     target_include_directories(OpenscChannelLifecycleTests PRIVATE
         ${PROJECT_BINARY_DIR}/lib/opensc-plugin/generated
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src
         ${PROJECT_SOURCE_DIR}/lib/smartcard/src
         ${PROJECT_SOURCE_DIR}/lib/plugin/src

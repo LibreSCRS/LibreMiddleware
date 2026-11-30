@@ -1069,9 +1069,11 @@ public:
         return r;
     }
 
-    // The PKCS15Card scheme the PKCS#11 module picks for the same mechanism
-    // (Pkcs15Slot's mechanismToScheme).
-    static pkcs15::SignScheme signSchemeFor(LibreSCRS::Plugin::SignMechanism mechanism) noexcept
+    // The PKCS15Card scheme this plugin signs a mechanism with, or none for a
+    // mechanism it does not sign: RSASSA-PSS, and any value it does not know.
+    // The one place that says which mechanisms doSign takes.
+    static constexpr std::optional<pkcs15::SignScheme>
+    signSchemeFor(LibreSCRS::Plugin::SignMechanism mechanism) noexcept
     {
         using LibreSCRS::Plugin::SignMechanism;
         switch (mechanism) {
@@ -1089,8 +1091,12 @@ public:
         case SignMechanism::ECDSA_SHA384:
         case SignMechanism::ECDSA_SHA512:
             return pkcs15::SignScheme::EcdsaRaw;
+        case SignMechanism::RSA_PSS_SHA256:
+        case SignMechanism::RSA_PSS_SHA384:
+        case SignMechanism::RSA_PSS_SHA512:
+            return std::nullopt;
         }
-        return pkcs15::SignScheme::EcdsaRaw;
+        return std::nullopt;
     }
 
     // ECDSA with an EC key and RSA PKCS#1 v1.5 with an RSA key, on any
@@ -1124,12 +1130,15 @@ public:
     {
         using LibreSCRS::Plugin::SignResultOutcome;
         LibreSCRS::Plugin::SignResult r;
-        const bool ecdsa = LibreSCRS::Plugin::Internal::isEcdsaMechanism(mechanism);
-        const auto messageHash = LibreSCRS::Plugin::Internal::rsaMessageHash(mechanism);
-        if (!ecdsa && !messageHash && mechanism != LibreSCRS::Plugin::SignMechanism::RSA_PKCS) {
+        // Before the PIN is looked up and before any channel: a mechanism
+        // with no scheme must not cost the user a PIN try or the card a byte.
+        const auto scheme = signSchemeFor(mechanism);
+        if (!scheme) {
             r.outcome = SignResultOutcome::NotImplemented;
             return r;
         }
+        const bool ecdsa = LibreSCRS::Plugin::Internal::isEcdsaMechanism(mechanism);
+        const auto messageHash = LibreSCRS::Plugin::Internal::rsaMessageHash(mechanism);
         // What the card is handed: the DigestInfo (for ECDSA the hash) and the
         // raw message. Only an RSA_SHA* mechanism has them apart.
         std::vector<std::uint8_t> digestInfo(data.begin(), data.end());
@@ -1229,8 +1238,7 @@ public:
             };
             std::vector<std::uint8_t> sig;
             try {
-                sig = card.sign(*matched, pin.view(), *pinInfo, digestInfo, rawMessage, signSchemeFor(mechanism),
-                                certDer);
+                sig = card.sign(*matched, pin.view(), *pinInfo, digestInfo, rawMessage, *scheme, certDer);
             } catch (...) {
                 if (!card.pinRefusal())
                     throw;
@@ -1457,6 +1465,18 @@ private:
     mutable std::mutex stateMutex;
     mutable std::map<SessionKey, SessionContext> sessions;
 };
+
+// This plugin makes no RSASSA-PSS signature, and a mechanism it has never
+// heard of has no scheme either: neither may fall through to a scheme that
+// signs something else.
+static_assert(!PKCS15CardPlugin::signSchemeFor(LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256) &&
+              !PKCS15CardPlugin::signSchemeFor(LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA384) &&
+              !PKCS15CardPlugin::signSchemeFor(LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA512));
+static_assert(!PKCS15CardPlugin::signSchemeFor(static_cast<LibreSCRS::Plugin::SignMechanism>(0x7F)));
+static_assert(PKCS15CardPlugin::signSchemeFor(LibreSCRS::Plugin::SignMechanism::RSA_SHA256) ==
+                  pkcs15::SignScheme::RsaSha256Pkcs1 &&
+              PKCS15CardPlugin::signSchemeFor(LibreSCRS::Plugin::SignMechanism::ECDSA_SHA384) ==
+                  pkcs15::SignScheme::EcdsaRaw);
 
 } // namespace
 

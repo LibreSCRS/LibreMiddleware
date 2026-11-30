@@ -51,7 +51,59 @@ rsaMessageHash(SignMechanism mechanism) noexcept
     case SignMechanism::ECDSA_SHA256:
     case SignMechanism::ECDSA_SHA384:
     case SignMechanism::ECDSA_SHA512:
+    case SignMechanism::RSA_PSS_SHA256:
+    case SignMechanism::RSA_PSS_SHA384:
+    case SignMechanism::RSA_PSS_SHA512:
         return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// The hash an RSASSA-PSS mechanism names, or none for any other mechanism.
+/// The caller's digest, MGF1 and the salt length are all that hash's.
+[[nodiscard]] constexpr std::optional<LibreSCRS::Internal::Crypto::DigestInfoHash>
+rsaPssHash(SignMechanism mechanism) noexcept
+{
+    using LibreSCRS::Internal::Crypto::DigestInfoHash;
+    switch (mechanism) {
+    case SignMechanism::RSA_PSS_SHA256:
+        return DigestInfoHash::Sha256;
+    case SignMechanism::RSA_PSS_SHA384:
+        return DigestInfoHash::Sha384;
+    case SignMechanism::RSA_PSS_SHA512:
+        return DigestInfoHash::Sha512;
+    case SignMechanism::RSA_PKCS:
+    case SignMechanism::ECDSA_SHA256:
+    case SignMechanism::ECDSA_SHA384:
+    case SignMechanism::ECDSA_SHA512:
+    case SignMechanism::RSA_SHA256:
+    case SignMechanism::RSA_SHA1:
+    case SignMechanism::RSA_SHA384:
+    case SignMechanism::RSA_SHA512:
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+/// An RSASSA-PSS mechanism's input length, the digest of the hash it names
+/// (rsaPssHash, the one place a mechanism is paired with its hash); none for
+/// any other mechanism. An input of another length is not that digest and
+/// must not reach the card.
+[[nodiscard]] constexpr std::optional<std::size_t> rsaPssDigestLength(SignMechanism mechanism) noexcept
+{
+    using LibreSCRS::Internal::Crypto::DigestInfoHash;
+    const auto hash = rsaPssHash(mechanism);
+    if (!hash)
+        return std::nullopt;
+    switch (*hash) {
+    case DigestInfoHash::Sha256:
+        return 32;
+    case DigestInfoHash::Sha384:
+        return 48;
+    case DigestInfoHash::Sha512:
+        return 64;
+    case DigestInfoHash::Sha1:
+        return std::nullopt; // no RSASSA-PSS mechanism here names SHA-1
     }
     return std::nullopt;
 }
@@ -68,5 +120,26 @@ static_assert(rsaMessageHash(SignMechanism::RSA_SHA384) == LibreSCRS::Internal::
 static_assert(sizeof(SignMechanism) == 1);
 static_assert(static_cast<int>(SignMechanism::RSA_SHA256) == 4 && static_cast<int>(SignMechanism::RSA_SHA1) == 5 &&
               static_cast<int>(SignMechanism::RSA_SHA384) == 6 && static_cast<int>(SignMechanism::RSA_SHA512) == 7);
+// The RSASSA-PSS mechanisms were appended after RSA_SHA512, for the same
+// reason. Their input is the caller's digest, so they name no raw-message
+// hash and are no ECDSA mechanism: neither path may pick them up.
+static_assert(static_cast<int>(SignMechanism::RSA_PSS_SHA256) == 8 &&
+              static_cast<int>(SignMechanism::RSA_PSS_SHA384) == 9 &&
+              static_cast<int>(SignMechanism::RSA_PSS_SHA512) == 10);
+static_assert(rsaPssHash(SignMechanism::RSA_PSS_SHA256) == LibreSCRS::Internal::Crypto::DigestInfoHash::Sha256 &&
+              rsaPssHash(SignMechanism::RSA_PSS_SHA384) == LibreSCRS::Internal::Crypto::DigestInfoHash::Sha384 &&
+              rsaPssHash(SignMechanism::RSA_PSS_SHA512) == LibreSCRS::Internal::Crypto::DigestInfoHash::Sha512);
+static_assert(!rsaPssHash(SignMechanism::RSA_PKCS) && !rsaPssHash(SignMechanism::RSA_SHA256) &&
+              !rsaPssHash(SignMechanism::ECDSA_SHA256) && !rsaPssHash(static_cast<SignMechanism>(0x7F)));
+static_assert(rsaPssDigestLength(SignMechanism::RSA_PSS_SHA256) == 32 &&
+              rsaPssDigestLength(SignMechanism::RSA_PSS_SHA384) == 48 &&
+              rsaPssDigestLength(SignMechanism::RSA_PSS_SHA512) == 64 &&
+              !rsaPssDigestLength(SignMechanism::RSA_SHA256) && !rsaPssDigestLength(SignMechanism::RSA_PKCS) &&
+              !rsaPssDigestLength(SignMechanism::ECDSA_SHA256) &&
+              !rsaPssDigestLength(static_cast<SignMechanism>(0x7F)));
+static_assert(!rsaMessageHash(SignMechanism::RSA_PSS_SHA256) && !rsaMessageHash(SignMechanism::RSA_PSS_SHA384) &&
+              !rsaMessageHash(SignMechanism::RSA_PSS_SHA512));
+static_assert(!isEcdsaMechanism(SignMechanism::RSA_PSS_SHA256) && !isEcdsaMechanism(SignMechanism::RSA_PSS_SHA384) &&
+              !isEcdsaMechanism(SignMechanism::RSA_PSS_SHA512));
 
 } // namespace LibreSCRS::Plugin::Internal

@@ -652,6 +652,49 @@ TEST(Pkcs15PluginPinCredential, ErasedPinStopsTheNextSignBeforeTheCard)
     EXPECT_EQ(rig.card->log.size(), apdus) << "an erased PIN must stop the sign before anything reaches the card";
 }
 
+// RSASSA-PSS, and any mechanism the plugin has no scheme for, is turned away
+// before the PIN is looked up and before a channel is opened: the card
+// receives nothing, and no PKCS#1 v1.5 or ECDSA signature is made in its place.
+TEST(Pkcs15PluginSignMechanism, MechanismWithoutASchemeNeverReachesTheCard)
+{
+    using LibreSCRS::Plugin::SignMechanism;
+    auto rig = makeRig("Scheme Reader 0", true);
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    plugin->setCredentials(*rig.session, "can", LibreSCRS::Secure::String{std::string_view{"123456"}});
+    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
+
+    // Control: with this rig a mechanism the plugin signs goes to the card.
+    auto transactions = rig.card->transaction;
+    auto apdus = rig.card->log.size();
+    (void)plugin->sign(*rig.session, 0x4410, kToBeSigned, SignMechanism::RSA_SHA256);
+    ASSERT_TRUE(rig.card->transaction > transactions || rig.card->log.size() > apdus)
+        << "rig regression: a deposited PIN no longer drives the sign to the card";
+
+    const struct
+    {
+        SignMechanism mechanism;
+        std::size_t inputBytes;
+    } cases[] = {
+        {SignMechanism::RSA_PSS_SHA256, 32},
+        {SignMechanism::RSA_PSS_SHA384, 48},
+        {SignMechanism::RSA_PSS_SHA512, 64},
+        {static_cast<SignMechanism>(0x7F), 32},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(static_cast<int>(c.mechanism));
+        transactions = rig.card->transaction;
+        apdus = rig.card->log.size();
+        const auto result =
+            plugin->sign(*rig.session, 0x4410, std::vector<std::uint8_t>(c.inputBytes, 0xAB), c.mechanism);
+
+        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::NotImplemented);
+        EXPECT_EQ(rig.card->transaction, transactions);
+        EXPECT_EQ(rig.card->log.size(), apdus) << "nothing may reach the card for a mechanism with no scheme";
+    }
+}
+
 // PKCS15Card::sign owns VERIFY + MSE + PSO, so the card's refusal of the PIN
 // it presents must stay readable after the throw (pinRefusal) for the plugin
 // to report PinIncorrect / PinBlocked instead of PluginError -- and a blocked

@@ -240,6 +240,41 @@ struct ContextCounts
 /// NOT_SUPPORTED -- after the PIN). What CertificateData::canDerive reports.
 [[nodiscard]] bool canDeriveWith(const sc_pkcs15_object_t& key, unsigned long cardEcFlags) noexcept;
 
+/// The algorithm flags the card's driver advertises for an RSA key with a
+/// @p modulusBits-bit modulus -- the entry sc_pkcs15_compute_signature will
+/// use (sc_card_find_rsa_alg). 0 without a card, a modulus length, or such an
+/// entry.
+[[nodiscard]] unsigned long rsaAlgorithmFlags(sc_card_t* card, std::size_t modulusBits) noexcept;
+
+/// The plugin signs RSASSA-PSS with @p key: an RSA key the card lets sign,
+/// with a known modulus, on a card whose driver offers the raw RSA operation
+/// for that size and no PSS padding of its own (@p cardRsaFlags, from
+/// rsaAlgorithmFlags). OpenSC then builds the whole PSS block on the host,
+/// with a salt as long as the hash, and the card only exponentiates. Without
+/// raw RSA sc_pkcs15_compute_signature answers NOT_SUPPORTED -- after the
+/// PIN; a driver that pads PSS itself is handed the digest and picks the salt.
+[[nodiscard]] bool canSignPssWith(const sc_pkcs15_object_t& key, unsigned long cardRsaFlags) noexcept;
+
+/// What sc_pkcs15_compute_signature is told for RSASSA-PSS over a digest of
+/// @p hash: PSS padding, that hash, and MGF1 over the same hash. With no
+/// mechanism parameters beside them OpenSC takes a salt as long as the hash.
+/// 0 for SHA-1, which no RSASSA-PSS mechanism here names.
+[[nodiscard]] constexpr unsigned long rsaPssFlags(LibreSCRS::Internal::Crypto::DigestInfoHash hash) noexcept
+{
+    using LibreSCRS::Internal::Crypto::DigestInfoHash;
+    switch (hash) {
+    case DigestInfoHash::Sha256:
+        return SC_ALGORITHM_RSA_PAD_PSS | SC_ALGORITHM_RSA_HASH_SHA256 | SC_ALGORITHM_MGF1_SHA256;
+    case DigestInfoHash::Sha384:
+        return SC_ALGORITHM_RSA_PAD_PSS | SC_ALGORITHM_RSA_HASH_SHA384 | SC_ALGORITHM_MGF1_SHA384;
+    case DigestInfoHash::Sha512:
+        return SC_ALGORITHM_RSA_PAD_PSS | SC_ALGORITHM_RSA_HASH_SHA512 | SC_ALGORITHM_MGF1_SHA512;
+    case DigestInfoHash::Sha1:
+        return 0;
+    }
+    return 0;
+}
+
 /// The peer point ECDH_RAW accepts: uncompressed 04 || X || Y, exactly
 /// 1 + 2 * ecFieldBytes(fieldLengthBits) bytes. Refuses compressed points
 /// (02/03), the point at infinity (00) and a DER-wrapped point (it opens with
@@ -431,35 +466,53 @@ template <typename Compute>
     return verifyDepositedPinThenRun(session, key, operation);
 }
 
-/// RSA PKCS#1 v1.5 with the RSA key @p key, the way OpenScSlot signs every RSA
-/// mechanism (opensc_slot.cpp, signFlagsFor and routeDigestInfo): @p data
-/// becomes the DigestInfo -- as given for @c RSA_PKCS, built here over the raw
-/// message for an @c RSA_SHA* mechanism -- and OpenSC pads it with no hashing
-/// on the card (@c SC_ALGORITHM_RSA_PAD_PKCS1_TYPE_01 |
-/// @c SC_ALGORITHM_RSA_HASH_NONE). @p compute has the shape of
-/// sc_pkcs15_compute_signature over the bound card.
+/// An RSA signature with the RSA key @p key, inside the caller's
+/// runUnderChannel callback. The mechanism picks what OpenSC is handed:
+///  - @c RSA_PKCS: @p data is the caller's DigestInfo, padded PKCS#1 v1.5 by
+///    OpenSC with no hashing on the card (@c SC_ALGORITHM_RSA_PAD_PKCS1_TYPE_01
+///    | @c SC_ALGORITHM_RSA_HASH_NONE);
+///  - @c RSA_SHA*: the same, over the DigestInfo built here from the raw
+///    message;
+///  - @c RSA_PSS_SHA*: @p data is the caller's digest, handed on unchanged
+///    with rsaPssFlags of its hash.
+/// One function for all three, so there is one way to the PIN
+/// (verifyDepositedPinThenRun). Refused before the PIN is presented and
+/// before the card sees a byte: a key with no advertised modulus, and for
+/// RSASSA-PSS an input that is not the digest of the mechanism's hash, a
+/// modulus too short for that hash and a salt as long (RFC 8017 9.1.1 step 3;
+/// OpenSC would find out only after the PIN), and a key canSignPssWith
+/// rejects on a card advertising @p cardRsaFlags. @p compute has the shape of
+/// sc_pkcs15_compute_signature over the bound card and gets a buffer of the
+/// modulus length.
 /// @return As verifyDepositedPinThenRun. @p result is Ok only with a signature.
 template <typename Compute>
 [[nodiscard]] std::optional<RefusedPin>
-signRsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key, LibreSCRS::Plugin::SignMechanism mechanism,
-             std::span<const std::uint8_t> data, LibreSCRS::Plugin::SignResult& result, Compute&& compute)
+signRsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned long cardRsaFlags,
+             LibreSCRS::Plugin::SignMechanism mechanism, std::span<const std::uint8_t> data,
+             LibreSCRS::Plugin::SignResult& result, Compute&& compute)
 {
     const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(key.data);
     if (info == nullptr || info->modulus_length == 0)
         return std::nullopt; // result stays Unspecified: PluginError at the caller, nothing sent
-    std::vector<std::uint8_t> digestInfo(data.begin(), data.end());
-    if (const auto hash = LibreSCRS::Plugin::Internal::rsaMessageHash(mechanism)) {
-        digestInfo = LibreSCRS::Internal::Crypto::digestInfoOf(*hash, data);
-        if (digestInfo.empty())
+    const std::size_t modulusBytes = (info->modulus_length + 7) / 8;
+    unsigned long flags = SC_ALGORITHM_RSA_PAD_PKCS1_TYPE_01 | SC_ALGORITHM_RSA_HASH_NONE;
+    std::vector<std::uint8_t> input(data.begin(), data.end());
+    if (const auto pssHash = LibreSCRS::Plugin::Internal::rsaPssHash(mechanism)) {
+        const auto hashBytes = LibreSCRS::Plugin::Internal::rsaPssDigestLength(mechanism);
+        if (!hashBytes || data.size() != *hashBytes || modulusBytes < 2 * *hashBytes + 2 ||
+            !canSignPssWith(key, cardRsaFlags))
+            return std::nullopt;
+        flags = rsaPssFlags(*pssHash);
+    } else if (const auto hash = LibreSCRS::Plugin::Internal::rsaMessageHash(mechanism)) {
+        input = LibreSCRS::Internal::Crypto::digestInfoOf(*hash, data);
+        if (input.empty())
             return std::nullopt;
     } else if (mechanism != LibreSCRS::Plugin::SignMechanism::RSA_PKCS) {
         return std::nullopt;
     }
     auto operation = [&] {
-        std::vector<std::uint8_t> sig((info->modulus_length + 7) / 8);
-        const int rc =
-            compute(static_cast<unsigned long>(SC_ALGORITHM_RSA_PAD_PKCS1_TYPE_01 | SC_ALGORITHM_RSA_HASH_NONE),
-                    digestInfo.data(), digestInfo.size(), sig.data(), sig.size());
+        std::vector<std::uint8_t> sig(modulusBytes);
+        const int rc = compute(flags, input.data(), input.size(), sig.data(), sig.size());
         if (rc < 0)
             return;
         sig.resize(static_cast<std::size_t>(rc));
