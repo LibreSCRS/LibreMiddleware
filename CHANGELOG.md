@@ -577,6 +577,18 @@ Notable user-visible changes per release. Format follows
 
 ### Fixed
 
+- **The OpenSC plugin holds OpenSC's card lock from VERIFY until the key
+  operation returns (PIV Digital Signature key, 9C).** The plugin presented
+  the deposited PIN and ran the key operation as two OpenSC calls. Each takes
+  and drops OpenSC's card lock, and the PIV driver re-reads the card's
+  Discovery Object whenever that lock is first obtained, so a read went
+  between VERIFY and GENERAL AUTHENTICATE. NIST SP 800-73-4 requires the PIN
+  immediately before the operation with such a key: the card answered 6982
+  and the signature failed after a correct PIN. The plugin now takes the lock
+  before the VERIFY and holds it across both, for signing, deciphering and
+  ECDH, so OpenSC sends nothing between them. Cards without such a key are
+  unaffected.
+
 - **A card already seated in a reader that is plugged back in is reported.**
   Re-enumeration reports the slot empty and then the card, milliseconds
   apart, and `MonitorService` cancelled the pair as a transient flap. For a

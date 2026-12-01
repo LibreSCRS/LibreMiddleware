@@ -539,8 +539,10 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
     // Discovery read and the PSO ride one uninterrupted transaction.
     //
     // A PIN for the operation is deposited with setCredentials("pin") and
-    // presented inside this same transaction (verifyThenRun), so nothing
-    // comes between the VERIFY and the operation.
+    // presented inside this same transaction (verifyThenRun), so no other
+    // process comes between the VERIFY and the operation. The transaction
+    // does not stop that lock-obtained hook, which goes by libopensc's own
+    // lock count: verifyDepositedPinThenRun holds that lock across the two.
     std::optional<LibreSCRS::SmartCard::Internal::CardTransaction> rawTxn;
     std::optional<LibreSCRS::SecureChannel::SessionChannel> heldChannel;
     LibreSCRS::SecureChannel::ISecureChannel* channel = nullptr;

@@ -20,8 +20,10 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -578,6 +580,157 @@ TEST(OpenscOperationPin, KeyWithoutAPinRunsWithADepositedPinAndNoVerify)
     EXPECT_FALSE(refused.has_value()) << "a key without a PIN was refused over the deposited PIN";
     EXPECT_TRUE(operated);
     EXPECT_EQ(session.operationPin.view(), std::string_view{"1234"}) << "the deposit is the host's to erase";
+}
+
+namespace {
+
+/// A card whose driver sends a command of its own whenever OpenSC's card lock
+/// is first obtained, as the PIV driver does: its card_reader_lock_obtained
+/// re-reads the Discovery Object. sc_lock calls that hook each time the lock
+/// count leaves zero, whether or not the PC/SC transaction under it is already
+/// held. Everything OpenSC is real here -- sc_lock, the hook dispatch,
+/// sc_pkcs15_find_pin_by_auth_id, sc_pkcs15_verify_pin; only the driver's two
+/// entries are doubles, and they record what would reach the card, in order.
+struct LockHookCard
+{
+    LockHookCard(sc_context_t* ctx, sc_reader_t* reader)
+    {
+        ops.card_reader_lock_obtained = [](sc_card_t* locked, int) {
+            static_cast<LockHookCard*>(locked->drv_data)->sent.emplace_back("lock hook");
+            return SC_SUCCESS;
+        };
+        ops.pin_cmd = [](sc_card_t* locked, sc_pin_cmd_data*) {
+            auto* self = static_cast<LockHookCard*>(locked->drv_data);
+            self->sent.emplace_back("VERIFY");
+            return self->verifyAnswer;
+        };
+        card.ctx = ctx;
+        card.reader = reader;
+        card.ops = &ops;
+        card.drv_data = this;
+        // The card's mutex, from the context's own callbacks (sc_mutex_create
+        // does the same; it is declared in a header this file does not need).
+        if (ctx->thread_ctx == nullptr || ctx->thread_ctx->create_mutex(&card.mutex) != SC_SUCCESS)
+            std::abort();
+        p15card.card = &card;
+
+        pinInfo.auth_type = SC_PKCS15_PIN_AUTH_TYPE_PIN;
+        pinInfo.auth_method = SC_AC_CHV;
+        pinInfo.auth_id.value[0] = 0x01;
+        pinInfo.auth_id.len = 1;
+        pinInfo.attrs.pin.min_length = 4;
+        pinInfo.attrs.pin.max_length = 8;
+        pin.type = SC_PKCS15_TYPE_AUTH_PIN;
+        pin.data = &pinInfo;
+        p15card.obj_list = &pin;
+
+        key.type = SC_PKCS15_TYPE_PRKEY_RSA;
+        key.auth_id = pinInfo.auth_id;
+        key.user_consent = 1; // the PIV Digital Signature key (9C)
+    }
+    ~LockHookCard()
+    {
+        card.ctx->thread_ctx->destroy_mutex(card.mutex);
+    }
+    LockHookCard(const LockHookCard&) = delete;
+    LockHookCard& operator=(const LockHookCard&) = delete;
+
+    /// The key operation as sc_pkcs15_compute_signature, sc_pkcs15_decipher
+    /// and sc_pkcs15_derive run it: under a card lock of their own.
+    void operate()
+    {
+        if (sc_lock(&card) != SC_SUCCESS)
+            return;
+        sent.emplace_back("operation");
+        sc_unlock(&card);
+    }
+
+    std::vector<std::string> sent;
+    int verifyAnswer = SC_SUCCESS;
+    sc_card_operations ops{};
+    sc_card_t card{};
+    sc_pkcs15_card_t p15card{};
+    sc_pkcs15_auth_info_t pinInfo{};
+    sc_pkcs15_object_t pin{};
+    sc_pkcs15_object_t key{};
+};
+
+} // namespace
+
+// A key that wants its PIN for every operation (PIV 9C, NIST SP 800-73-4
+// part 2: the PIN is verified "immediately before" the key operation) loses
+// the verified state to ANY command between the two. One PC/SC transaction
+// keeps other processes out, but not OpenSC's own driver: each libopensc call
+// takes and drops the card lock, and the drop to zero makes the next call
+// re-run the driver's lock hook. So the plugin holds the card lock itself
+// across VERIFY and the operation. Run inside runUnderChannel, where the
+// transaction is already held, because that is where the hook was thought not
+// to fire. The control half presents the PIN and runs the operation as two
+// libopensc calls without that lock, and must see the hook between them.
+TEST(OpenscOperationPin, NothingReachesTheCardBetweenVerifyAndTheOperation)
+{
+    using Sent = std::vector<std::string>;
+    RawSessionFixture f;
+    LockHookCard piv(f.owner.context(), &f.s->bridge->reader);
+    f.s->operationPin = LibreSCRS::Secure::String{std::string_view{"1234"}};
+
+    std::optional<LibreSCRS::OpenSc::RefusedPin> refused;
+    bool heldDuringOperation = false;
+    (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+        session.p15card = &piv.p15card;
+        refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, piv.key, [&] {
+            heldDuringOperation = f.conn.isTransactionHeld();
+            piv.operate();
+        });
+        session.p15card = nullptr; // not a binding of OpenSC's: nothing to unbind at teardown
+    });
+    EXPECT_FALSE(refused.has_value());
+    EXPECT_TRUE(heldDuringOperation);
+    EXPECT_EQ(piv.sent, (Sent{"lock hook", "VERIFY", "operation"}))
+        << "a command between VERIFY and the operation costs a per-operation key its verified state";
+    EXPECT_EQ(piv.card.lock_count, 0) << "the card lock must not outlive the operation";
+
+    // A refused PIN releases the lock too, and the operation never runs.
+    piv.sent.clear();
+    piv.verifyAnswer = SC_ERROR_PIN_CODE_INCORRECT;
+    (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+        session.p15card = &piv.p15card;
+        refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, piv.key, [&] { piv.operate(); });
+        session.p15card = nullptr;
+    });
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ(refused->rc, SC_ERROR_PIN_CODE_INCORRECT);
+    EXPECT_EQ(piv.sent, (Sent{"lock hook", "VERIFY"}));
+    EXPECT_EQ(piv.card.lock_count, 0);
+
+    // So does an operation that throws.
+    piv.sent.clear();
+    piv.verifyAnswer = SC_SUCCESS;
+    (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+        session.p15card = &piv.p15card;
+        try {
+            (void)LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, piv.key,
+                                                               [] { throw std::runtime_error("operation"); });
+        } catch (const std::runtime_error&) {
+        }
+        session.p15card = nullptr;
+    });
+    EXPECT_EQ(piv.card.lock_count, 0);
+
+    // Control: the same two steps as two libopensc calls, in the same held
+    // transaction, without the lock across them.
+    piv.sent.clear();
+    bool heldInControl = false;
+    (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession&) {
+        heldInControl = f.conn.isTransactionHeld();
+        const std::string_view digits{"1234"};
+        (void)sc_pkcs15_verify_pin(&piv.p15card, &piv.pin, reinterpret_cast<const unsigned char*>(digits.data()),
+                                   digits.size());
+        piv.operate();
+    });
+    EXPECT_TRUE(heldInControl);
+    EXPECT_EQ(piv.sent, (Sent{"lock hook", "VERIFY", "lock hook", "operation"}))
+        << "rig regression: the driver's lock hook no longer fires between two libopensc calls";
 }
 
 // A refused PIN on the atomic path must say so: a host that sees

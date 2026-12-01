@@ -266,7 +266,8 @@ void supplementSrbeidSigningConsent(sc_pkcs15_card_t& p15card) noexcept;
 /// deposited per-operation @p pin, then @p operation -- in ONE card
 /// transaction, because runUnderChannel holds it across the whole callback.
 /// A key that wants its PIN per operation (PIV 9C) loses the verified state
-/// across two calls; inside one transaction there is nothing between them.
+/// to any command between the two; the transaction keeps other processes
+/// out, and the caller's card lock (sc_lock) keeps OpenSC's driver out.
 /// @param pin          Deposited PIN; empty = nothing to present.
 /// @param perOperation  The key wants its PIN for every operation (see
 ///                      requiresPerOperationAuth). Without a deposited PIN such
@@ -293,8 +294,9 @@ template <typename Verify, typename Operation>
 }
 
 /// A key operation that did not run because of its PIN: the card's answer to
-/// VERIFY of the deposited PIN, or SC_ERROR_SECURITY_STATUS_NOT_SATISFIED when
-/// a per-operation key had none.
+/// VERIFY of the deposited PIN (OpenSC's, when the card could not be locked
+/// for it), or SC_ERROR_SECURITY_STATUS_NOT_SATISFIED when a per-operation key
+/// had none.
 struct RefusedPin
 {
     int rc = SC_SUCCESS;
@@ -310,6 +312,15 @@ struct RefusedPin
 /// deposited -- there is no PIN object to present it to, and OpenSC's own
 /// C_Sign presents none. The deposit stays where the host put it, for its
 /// next operation with a guarded key.
+///
+/// OpenSC's card lock is held from before the VERIFY until @p operation
+/// returns. Every libopensc call takes that lock for itself and drops it, and
+/// a driver may send a command of its own each time the lock is first
+/// obtained -- the PIV driver re-reads its Discovery Object there, held
+/// transaction or not. Between sc_pkcs15_verify_pin and the operation that
+/// read costs a key the card wants the PIN for immediately before every use
+/// (PIV 9C) its verified state, and the operation answers 6982. Under a lock
+/// already held the hook does not run, so nothing separates the two.
 /// @return std::nullopt when @p operation ran; otherwise why it did not.
 template <typename Operation>
 [[nodiscard]] std::optional<RefusedPin> verifyDepositedPinThenRun(OpenSCSession& session, const sc_pkcs15_object_t& key,
@@ -331,6 +342,14 @@ template <typename Operation>
         return sc_pkcs15_verify_pin(session.p15card, pinObject, reinterpret_cast<const unsigned char*>(view.data()),
                                     view.size());
     };
+    // The card whose OpenSC lock (sc_lock) is held until this goes away.
+    std::unique_ptr<sc_card_t, decltype(&sc_unlock)> held(nullptr, &sc_unlock);
+    if (!session.operationPin.empty() && session.p15card != nullptr && session.p15card->card != nullptr) {
+        // sc_pkcs15_verify_pin would meet the same failure on its own lock.
+        if (const int locked = sc_lock(session.p15card->card); locked != SC_SUCCESS)
+            return RefusedPin{locked};
+        held.reset(session.p15card->card);
+    }
     const int rc = verifyThenRun(session.operationPin, requiresPerOperationAuth(key), verify, operation);
     if (rc == SC_SUCCESS)
         return std::nullopt;
