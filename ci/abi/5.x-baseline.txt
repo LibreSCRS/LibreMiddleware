@@ -82,6 +82,7 @@ LibreSCRS::Certificate::ParsedCertificate::derBytes() const@@LM_5
 LibreSCRS::Certificate::ParsedCertificate::extendedKeyUsage() const@@LM_5
 LibreSCRS::Certificate::ParsedCertificate::extensions() const@@LM_5
 LibreSCRS::Certificate::ParsedCertificate::fromDer(std::span<unsigned char const, 18446744073709551615ul>)@@LM_5
+LibreSCRS::Certificate::ParsedCertificate::isQualifiedESignature() const@@LM_5
 LibreSCRS::Certificate::ParsedCertificate::issuer() const@@LM_5
 LibreSCRS::Certificate::ParsedCertificate::issuerAlternativeNames() const@@LM_5
 LibreSCRS::Certificate::ParsedCertificate::keyUsage() const@@LM_5

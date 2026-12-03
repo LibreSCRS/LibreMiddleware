@@ -283,6 +283,43 @@ TEST(ParsedCertificate, AbsentTypedExtensionReturnsNullopt)
 }
 
 // -----------------------------------------------------------------------------
+// ParsedCertificate — qualified electronic signature (ETSI EN 319 412-5)
+// -----------------------------------------------------------------------------
+// Synthetic self-signed P-256 certificates (cert/qc/); the qcStatements
+// layout of qc-esign-nonrep.der follows a real qualified signing
+// certificate: PKIX semantics, QcCompliance, QcSSCD, QcType esign.
+
+namespace {
+bool qualified(const char* file)
+{
+    auto cert = ParsedCertificate::fromDer(readFile(std::string("cert/qc/") + file));
+    EXPECT_TRUE(cert.has_value()) << file;
+    return cert.has_value() && cert->isQualifiedESignature();
+}
+} // namespace
+
+TEST(ParsedCertificate, QualifiedESignatureNeedsComplianceEsignAndNonRepudiation)
+{
+    EXPECT_TRUE(qualified("qc-esign-nonrep.der"));
+}
+
+TEST(ParsedCertificate, QualifiedESignatureRefusesWhatIsMissingOnePart)
+{
+    EXPECT_FALSE(qualified("qc-esign-no-nonrep.der"));
+    EXPECT_FALSE(qualified("qc-eseal-nonrep.der"));
+    EXPECT_FALSE(qualified("qc-type-without-compliance.der"));
+    EXPECT_FALSE(qualified("nonrep-without-qc.der"));
+}
+
+TEST(ParsedCertificate, QualifiedESignatureIsFalseOnMalformedStatements)
+{
+    EXPECT_FALSE(qualified("qc-malformed.der"));
+    // Valid QcCompliance and QcType esign beside one statement that is not
+    // a SEQUENCE: nothing in a malformed extension is trusted.
+    EXPECT_FALSE(qualified("qc-esign-with-bad-statement.der"));
+}
+
+// -----------------------------------------------------------------------------
 // ParsedCertificate — move semantics
 // -----------------------------------------------------------------------------
 

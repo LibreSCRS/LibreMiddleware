@@ -7,6 +7,13 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **`ParsedCertificate::isQualifiedESignature()`.** True when the certificate
+  is a qualified certificate for electronic signatures in the sense of ETSI EN
+  319 412-5: its QCStatements extension carries QcCompliance and a QcType that
+  lists esign, and its key usage has nonRepudiation. Read from the
+  certificate alone, without a trusted-list check. A host uses it to tell the
+  holder that a signature with the key is a qualified one.
+
 - **RSA-PSS signatures through the OpenSC plugin:
   `SignMechanism::RSA_PSS_SHA256`, `RSA_PSS_SHA384`, `RSA_PSS_SHA512` and
   `CertificateData::canSignPss`.** The three mechanisms are appended to

@@ -305,6 +305,28 @@ public:
     /// @throws std::bad_alloc on allocation failure.
     [[nodiscard]] std::optional<std::vector<ObjectIdentifier>> certificatePolicies() const;
 
+    /// @brief Whether this is an EU-style qualified certificate for an
+    ///        electronic signature (ETSI EN 319 412-5).
+    ///
+    /// True only when all three hold: the QCStatements extension
+    /// (1.3.6.1.5.5.7.1.3) carries QcCompliance (0.4.0.1862.1.1), it carries
+    /// QcType (0.4.0.1862.1.6) listing esign (0.4.0.1862.1.6.1), and KeyUsage
+    /// has nonRepudiation. A missing or malformed QCStatements extension, a
+    /// QcType of eseal or web only, or a key without nonRepudiation gives
+    /// false. The answer is read from the certificate alone; it does not
+    /// check the issuer against a trusted list.
+    ///
+    /// Typical use: tell the user that a signature with this key is a
+    /// qualified electronic signature before asking for the PIN.
+    /// @code
+    /// if (auto cert = ParsedCertificate::fromDer(der); cert && cert->isQualifiedESignature()) {
+    ///     // show "Qualified electronic signature" in the PIN prompt
+    /// }
+    /// @endcode
+    /// @throws std::bad_alloc on allocation failure.
+    /// @since 5.0
+    [[nodiscard]] bool isQualifiedESignature() const;
+
     // Generic extension access (covers all extensions, known or unknown).
     /// @brief All extensions in the order they appear in the certificate.
     /// @throws std::bad_alloc on allocation failure.

@@ -77,7 +77,7 @@ PAdESUnicodeE2ETests 3
 PKCS15ParserTests 56
 PKCS15PluginTests 7
 ParsedCertificateExpectedTests 3
-ParsedCertificateTests 24
+ParsedCertificateTests 27
 PdfFontTests 15
 PdfParserTests 34
 PinFamilyQuirksTests 8

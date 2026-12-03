@@ -571,6 +571,94 @@ std::optional<std::vector<std::string>> ParsedCertificate::caIssuersUrls() const
     return readAuthorityInfoAccessUrls(d->x509.get(), NID_ad_ca_issuers);
 }
 
+namespace {
+
+// ETSI EN 319 412-5 statement identifiers, as DER OBJECT IDENTIFIER contents.
+constexpr unsigned char kQcCompliance[] = {0x04, 0x00, 0x8E, 0x46, 0x01, 0x01};      // 0.4.0.1862.1.1
+constexpr unsigned char kQcType[] = {0x04, 0x00, 0x8E, 0x46, 0x01, 0x06};            // 0.4.0.1862.1.6
+constexpr unsigned char kQcTypeEsign[] = {0x04, 0x00, 0x8E, 0x46, 0x01, 0x06, 0x01}; // 0.4.0.1862.1.6.1
+
+bool oidIs(const ASN1_TYPE* t, std::span<const unsigned char> der)
+{
+    if (t == nullptr || t->type != V_ASN1_OBJECT)
+        return false;
+    const unsigned char* data = OBJ_get0_data(t->value.object);
+    const std::size_t len = OBJ_length(t->value.object);
+    return data != nullptr && len == der.size() && std::memcmp(data, der.data(), len) == 0;
+}
+
+// Frees the stack AND every element in it: each one was decoded into it.
+struct Asn1TypeStackOwningDeleter
+{
+    void operator()(STACK_OF(ASN1_TYPE) * p) const noexcept
+    {
+        sk_ASN1_TYPE_pop_free(p, ASN1_TYPE_free);
+    }
+};
+using AnySequence = std::unique_ptr<STACK_OF(ASN1_TYPE), Asn1TypeStackOwningDeleter>;
+
+AnySequence sequenceOf(const unsigned char* der, long len)
+{
+    const unsigned char* p = der;
+    AnySequence seq{d2i_ASN1_SEQUENCE_ANY(nullptr, &p, len)};
+    if (seq && p != der + len)
+        return nullptr; // trailing bytes
+    return seq;
+}
+
+// A SEQUENCE OF ANY parsed from the contents of @p t (which must be a
+// SEQUENCE); nullptr when it is not one or does not parse.
+AnySequence sequenceOf(const ASN1_TYPE* t)
+{
+    if (t == nullptr || t->type != V_ASN1_SEQUENCE)
+        return nullptr;
+    // ASN1_TYPE keeps a SEQUENCE as its full DER encoding (tag included).
+    return sequenceOf(t->value.sequence->data, t->value.sequence->length);
+}
+
+} // namespace
+
+bool ParsedCertificate::isQualifiedESignature() const
+{
+    if (!d)
+        return false;
+    const auto usage = keyUsage();
+    if (!usage || std::find(usage->begin(), usage->end(), KeyUsageBit::NonRepudiation) == usage->end())
+        return false;
+
+    const int loc = X509_get_ext_by_NID(d->x509.get(), NID_qcStatements, -1);
+    if (loc < 0)
+        return false;
+    const ASN1_OCTET_STRING* value = X509_EXTENSION_get_data(X509_get_ext(d->x509.get(), loc));
+    if (value == nullptr)
+        return false;
+
+    // QCStatements ::= SEQUENCE OF QCStatement
+    // QCStatement  ::= SEQUENCE { statementId OID, statementInfo ANY OPTIONAL }
+    // QcType info  ::= SEQUENCE OF OID
+    const auto statements = sequenceOf(ASN1_STRING_get0_data(value), ASN1_STRING_length(value));
+    if (!statements)
+        return false;
+    bool compliance = false;
+    bool esign = false;
+    for (int i = 0; i < sk_ASN1_TYPE_num(statements.get()); ++i) {
+        const auto statement = sequenceOf(sk_ASN1_TYPE_value(statements.get(), i));
+        if (!statement || sk_ASN1_TYPE_num(statement.get()) < 1)
+            return false; // malformed: nothing in it is trusted
+        const ASN1_TYPE* id = sk_ASN1_TYPE_value(statement.get(), 0);
+        if (oidIs(id, kQcCompliance)) {
+            compliance = true;
+        } else if (oidIs(id, kQcType) && sk_ASN1_TYPE_num(statement.get()) >= 2) {
+            const auto types = sequenceOf(sk_ASN1_TYPE_value(statement.get(), 1));
+            if (!types)
+                return false;
+            for (int k = 0; k < sk_ASN1_TYPE_num(types.get()); ++k)
+                esign = esign || oidIs(sk_ASN1_TYPE_value(types.get(), k), kQcTypeEsign);
+        }
+    }
+    return compliance && esign;
+}
+
 std::optional<std::vector<ObjectIdentifier>> ParsedCertificate::certificatePolicies() const
 {
     if (!d)
