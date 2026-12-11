@@ -276,10 +276,8 @@ TEST(SigningResultTest, FactoriesSetStatus)
 #include "signing_test_support/mock_tsa_server.h"
 #include "signing_test_support/signing_test_support.h"
 
-#include <openssl/bio.h>
 #include <openssl/cms.h>
 
-#include <cstdio>
 #include <iterator>
 #include <regex>
 
@@ -775,46 +773,6 @@ LibreSCRS::Auth::CredentialResult pinProvider(const LibreSCRS::Auth::AuthRequire
     return LibreSCRS::Auth::CredentialResult::ok(std::move(values));
 }
 
-// Whether @p pdf carries one PAdES signature, over its /ByteRange, made by the
-// key whose certificate is @p signerDer.
-bool padesSignatureVerifies(const std::vector<std::uint8_t>& pdf, const std::vector<std::uint8_t>& signerDer)
-{
-    const std::string text(pdf.begin(), pdf.end());
-    const auto at = text.rfind("/ByteRange");
-    if (at == std::string::npos)
-        return false;
-    long range[4] = {};
-    if (std::sscanf(text.c_str() + at, "/ByteRange [%ld %ld %ld %ld]", &range[0], &range[1], &range[2], &range[3]) != 4)
-        return false;
-    std::vector<std::uint8_t> signedBytes(pdf.begin() + range[0], pdf.begin() + range[0] + range[1]);
-    signedBytes.insert(signedBytes.end(), pdf.begin() + range[2], pdf.begin() + range[2] + range[3]);
-    // The gap between the two ranges is "<hex>": the CMS, zero-padded.
-    std::vector<std::uint8_t> cmsDer;
-    for (long k = range[1] + 1; k + 1 < range[2] - 1; k += 2) {
-        unsigned int byte = 0;
-        if (std::sscanf(text.c_str() + k, "%2x", &byte) != 1)
-            return false;
-        cmsDer.push_back(static_cast<std::uint8_t>(byte));
-    }
-    const unsigned char* p = cmsDer.data();
-    const std::unique_ptr<CMS_ContentInfo, decltype(&CMS_ContentInfo_free)> cms(
-        d2i_CMS_ContentInfo(nullptr, &p, static_cast<long>(cmsDer.size())), &CMS_ContentInfo_free);
-    const std::unique_ptr<BIO, decltype(&BIO_free)> content(
-        BIO_new_mem_buf(signedBytes.data(), static_cast<int>(signedBytes.size())), &BIO_free);
-    if (!cms || !content ||
-        CMS_verify(cms.get(), nullptr, nullptr, content.get(), nullptr, CMS_NO_SIGNER_CERT_VERIFY | CMS_BINARY) != 1)
-        return false;
-    STACK_OF(X509)* signers = CMS_get0_signers(cms.get());
-    if (signers == nullptr || sk_X509_num(signers) != 1)
-        return false;
-    unsigned char* der = nullptr;
-    const int length = i2d_X509(sk_X509_value(signers, 0), &der);
-    const bool same = length > 0 && std::vector<std::uint8_t>(der, der + length) == signerDer;
-    OPENSSL_free(der);
-    sk_X509_free(signers);
-    return same;
-}
-
 } // namespace
 
 // Document signing is made through the card plugin on the caller's session: the
@@ -834,7 +792,7 @@ TEST(SigningServiceBufferSignTest, SignsWithoutAnyPkcs11Module)
     ASSERT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::Ok)
         << result.diagnosticDetail.value_or("no detail");
     ASSERT_TRUE(result.signedDocumentBytes.has_value());
-    EXPECT_TRUE(padesSignatureVerifies(*result.signedDocumentBytes, plugin->certDer));
+    EXPECT_TRUE(libresign::test::padesSignatureVerifies(*result.signedDocumentBytes, plugin->certDer));
     EXPECT_EQ(plugin->count("pin:deposit"), 1);
     EXPECT_GE(plugin->signCalls.size(), 1U);
 }
@@ -1089,7 +1047,7 @@ TEST(SigningServiceBufferSignTest, ChosenSignerIsUsedWithoutReadingTheCardAgain)
     ASSERT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::Ok)
         << result.diagnosticDetail.value_or("no detail");
     ASSERT_TRUE(result.signedDocumentBytes.has_value());
-    EXPECT_TRUE(padesSignatureVerifies(*result.signedDocumentBytes, signer.derBytes));
+    EXPECT_TRUE(libresign::test::padesSignatureVerifies(*result.signedDocumentBytes, signer.derBytes));
     EXPECT_EQ(plugin->reads, 1) << "only the host read the certificates";
 }
 

@@ -8,7 +8,7 @@ ActivationFallbackPolicyTests 3
 ActivationProfileTests 3
 AnnexTests 28
 AtrMatchingTests 8
-CAdESModuleTests 10
+CAdESModuleTests 11
 CancellationNviTests 4
 CardPluginContainmentTests 8
 CardPluginDecipherDefaultTest 2
@@ -31,7 +31,7 @@ EMRTDTests 20
 EfDirTests 3
 EmrtdCardReadTests 9
 HttpClientTests 3
-JAdESModuleTests 12
+JAdESModuleTests 13
 JcsTests 12
 LibreMiddlewareTests 71
 LibreSCRS_AetAttestationTests 3
@@ -72,7 +72,7 @@ OpenscPinLifecycleTests 7
 OpenscRoutingTests 2
 OpenscUserPinSelectionTests 3
 PAdESDssOracleTests 1
-PAdESModuleTests 20
+PAdESModuleTests 21
 PAdESUnicodeE2ETests 3
 PKCS15ParserTests 56
 PKCS15PluginTests 7
@@ -113,7 +113,7 @@ SigningConformanceTests 14
 SigningE2ETests 168
 SigningFailureKindTests 4
 SigningIntegrationTests 3
-SigningProviderKeymgmtTests 4
+SigningProviderKeymgmtTests 5
 SigningRequestTsaOverrideTest 2
 TSAClientTests 9
 TlCacheTests 14
@@ -126,7 +126,7 @@ TsaFailureModesTests 9
 TtfParserTests 14
 TtfSubsetTests 12
 VisualSignatureLayoutTests 23
-XAdESModuleTests 14
+XAdESModuleTests 15
 apdu_select_p2_test 2
 bundled_certs_bundle_contents_test 1
 bundled_certs_install_layout_test 1

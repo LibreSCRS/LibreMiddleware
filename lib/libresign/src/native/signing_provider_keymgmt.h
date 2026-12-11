@@ -61,10 +61,8 @@ struct KeyReference
 // (OSSL_PARAM input) and is not merged here.
 void populateKeyDataFromPkey(ProviderKeyData& kd, EVP_PKEY* pubKey);
 
-// Dispatch + algorithm tables for keymgmt — assembled in
-// signing_provider_keymgmt.cpp, consumed by the provider's
-// query_operation callback.
-extern const OSSL_DISPATCH kmDispatch[];
+// Algorithm table for keymgmt — assembled in signing_provider_keymgmt.cpp,
+// consumed by the provider's query_operation callback.
 extern const OSSL_ALGORITHM kmAlgorithms[];
 
 } // namespace detail

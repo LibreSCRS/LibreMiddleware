@@ -120,4 +120,8 @@ std::string buildTestPdf();
 std::string buildTestPdf(int pageCount);
 std::string buildTestXml();
 
+/// Whether @p pdf carries one PAdES signature, over its /ByteRange, made by the
+/// key whose certificate is @p signerDer.
+bool padesSignatureVerifies(const std::vector<uint8_t>& pdf, const std::vector<uint8_t>& signerDer);
+
 } // namespace libresign::test

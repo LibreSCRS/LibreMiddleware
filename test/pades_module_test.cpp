@@ -411,6 +411,19 @@ TEST(PAdESModuleInMemoryKeyTest, SignBB_PadesCmsCarriesNoSigningTime)
         << "EN 319 142-1 forbids the signing-time signed attribute in a PAdES baseline signature";
 }
 
+// PAdES embeds a CAdES CMS, so a card's EC key reaches it through the same
+// OpenSSL provider. The embedded CMS must verify over the signed byte range.
+TEST(PAdESModuleInMemoryKeyTest, EcKeySignatureVerifiesOverTheByteRange)
+{
+    libresign::test::SoftSigningKey token(libresign::test::ecSignerKey());
+    auto pdf = testPdfBytes();
+    PAdESModule pades;
+
+    auto result = pades.sign(pdf, token, SignatureLevel::B_B, {}, {});
+    ASSERT_TRUE(result.success) << result.errorMessage;
+    EXPECT_TRUE(libresign::test::padesSignatureVerifies(result.signedDocument, token.certificate()));
+}
+
 TEST(PAdESModuleInMemoryKeyTest, ContentsHexIsNonZero)
 {
     libresign::test::SoftSigningKey token(libresign::test::validSignerKey());

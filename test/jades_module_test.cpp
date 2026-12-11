@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include "native/jades_module.h"
+#include "native/native_utils.h"
 #include "signing_keys.h"
 #include "signing_test_support/mock_tsa_server.h"
 #include "signing_test_support/signing_test_support.h"
@@ -97,6 +98,33 @@ TEST_F(JAdESModuleTest, SignBB_ProducesValidJWS)
     ASSERT_GE(j["signatures"].size(), 1u);
     ASSERT_TRUE(j["signatures"][0].contains("protected"));
     ASSERT_TRUE(j["signatures"][0].contains("signature"));
+}
+
+// JAdES reaches a card's EC key directly, not through the OpenSSL provider.
+// A P-384 key signs ES384: raw r || s over "protected.payload" hashed with
+// SHA-384 (RFC 7518 §3.4), verifying against the signer's key.
+TEST_F(JAdESModuleTest, EcP384KeySignsEs384ThatVerifies)
+{
+    const auto& ecKey = libresign::test::ecSignerKey();
+    libresign::test::SoftSigningKey token(ecKey);
+    JAdESModule jades;
+
+    std::vector<uint8_t> data = {'H', 'e', 'l', 'l', 'o'};
+    auto result = jades.sign(data, "test.txt", token, SignatureLevel::B_B, SignaturePackaging::Enveloped, {});
+    ASSERT_TRUE(result.success) << result.errorMessage;
+
+    auto j = nlohmann::json::parse(std::string(result.signedDocument.begin(), result.signedDocument.end()));
+    const std::string protectedB64 = j["signatures"][0]["protected"];
+    const std::string payloadB64 = j["payload"];
+    const auto header = nlohmann::json::parse([&] {
+        const auto bytes = native_utils::base64urlDecode(protectedB64);
+        return std::string(bytes.begin(), bytes.end());
+    }());
+    EXPECT_EQ(header["alg"], "ES384");
+
+    const auto raw = native_utils::base64urlDecode(j["signatures"][0]["signature"].get<std::string>());
+    ASSERT_EQ(raw.size(), 2 * ecKey.fieldBytes) << "JWS carries ECDSA as raw r || s";
+    EXPECT_TRUE(ecKey.verifiesRaw(native_utils::sha384(protectedB64 + "." + payloadB64), raw));
 }
 
 TEST_F(JAdESModuleTest, SignBB_DetachedOmitsPayload)

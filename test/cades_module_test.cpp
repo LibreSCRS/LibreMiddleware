@@ -527,6 +527,28 @@ TEST_F(CAdESModuleTest, SignBB_ProducesValidCMS)
     CMS_ContentInfo_free(info);
 }
 
+// A card's EC key signs CAdES through the same OpenSSL provider an RSA key
+// does. The CMS must verify against the signer's certificate, not merely parse.
+TEST(CAdESModuleEcKey, SignBB_VerifiesAgainstTheSignersCertificate)
+{
+    libresign::test::SoftSigningKey token(libresign::test::ecSignerKey());
+    CAdESModule cades;
+
+    const std::vector<uint8_t> data = {'H', 'e', 'l', 'l', 'o'};
+    std::vector<uint8_t> cms;
+    ASSERT_NO_THROW(cms = cades.signBB(data, token, SigningTimeAttribute::Include));
+    EXPECT_EQ(token.signCalls, 1);
+
+    const unsigned char* p = cms.data();
+    CmsPtr info(d2i_CMS_ContentInfo(nullptr, &p, static_cast<long>(cms.size())));
+    ASSERT_NE(info, nullptr);
+    BioPtr content(BIO_new_mem_buf(data.data(), static_cast<int>(data.size())));
+    EXPECT_EQ(CMS_verify(info.get(), nullptr, nullptr, content.get(), nullptr,
+                         CMS_BINARY | CMS_DETACHED | CMS_NO_SIGNER_CERT_VERIFY),
+              1)
+        << libresign::native_utils::opensslError();
+}
+
 TEST_F(CAdESModuleTest, SignBB_IsDetached)
 {
     libresign::test::SoftSigningKey token(libresign::test::validSignerKey());

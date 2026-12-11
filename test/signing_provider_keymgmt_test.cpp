@@ -100,6 +100,39 @@ TEST(SigningProviderKeymgmtTest, KeyPointerRoundTripsAsSigningKey)
     EXPECT_EQ(EVP_DigestVerify(verifyCtx.get(), sig.data(), sig.size(), data.data(), data.size()), 1);
 }
 
+// OpenSSL picks the signature algorithm by asking the key's keymgmt for the
+// operation's name, and falls back to the keymgmt's own name when it is not
+// told. For RSA the two agree; for EC the keymgmt is "EC" and the signature
+// "ECDSA", so without the answer an EC key could not start a signature at all
+// ("operation not supported for this keytype") -- a card's EC key failed every
+// CMS-based format that way.
+TEST(SigningProviderKeymgmtTest, EcKeySignsThroughTheProvider)
+{
+    libresign::test::SoftSigningKey key(libresign::test::ecSignerKey());
+    const auto cert = parseCert(key.certificate());
+    ASSERT_NE(cert, nullptr);
+    libresign::SigningProviderLease provider;
+    std::exception_ptr keyFailure;
+    EvpPkeyPtr pkey(libresign::createSigningEvpKey(provider, key, cert.get(), keyFailure).release());
+    ASSERT_NE(pkey, nullptr);
+
+    const std::vector<std::uint8_t> data{'s', 'i', 'g', 'n', ' ', 'm', 'e'};
+    EvpMdCtxPtr signCtx(EVP_MD_CTX_new());
+    ASSERT_EQ(EVP_DigestSignInit(signCtx.get(), nullptr, EVP_sha256(), nullptr, pkey.get()), 1);
+    std::size_t sigLen = 0;
+    ASSERT_EQ(EVP_DigestSign(signCtx.get(), nullptr, &sigLen, data.data(), data.size()), 1);
+    std::vector<unsigned char> sig(sigLen);
+    ASSERT_EQ(EVP_DigestSign(signCtx.get(), sig.data(), &sigLen, data.data(), data.size()), 1);
+    sig.resize(sigLen);
+
+    EXPECT_EQ(key.signCalls, 1) << "the provider signed through the key it was handed";
+    EXPECT_FALSE(keyFailure);
+    // The card's raw r || s comes out as the DER ECDSA-Sig-Value OpenSSL verifies.
+    EvpMdCtxPtr verifyCtx(EVP_MD_CTX_new());
+    ASSERT_EQ(EVP_DigestVerifyInit(verifyCtx.get(), nullptr, EVP_sha256(), nullptr, X509_get0_pubkey(cert.get())), 1);
+    EXPECT_EQ(EVP_DigestVerify(verifyCtx.get(), sig.data(), sig.size(), data.data(), data.size()), 1);
+}
+
 // OpenSSL learns only that the signature failed; the key's own failure, kind
 // and all, is kept for the caller that created the key.
 TEST(SigningProviderKeymgmtTest, KeysFailureIsKeptForTheCaller)

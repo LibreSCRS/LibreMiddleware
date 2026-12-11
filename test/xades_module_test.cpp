@@ -11,6 +11,7 @@
 
 #include "../lib/libresign/src/native/native_utils.h"
 
+#include <libxml/c14n.h>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/xpath.h>
@@ -298,6 +299,41 @@ TEST_F(XAdESModuleTest, SignBB_DigestValuesAreNonEmpty)
     std::string propsDigest =
         xpathText(ctx.get(), "//ds:SignedInfo/ds:Reference[@URI='#SignedProperties-1']/ds:DigestValue");
     EXPECT_FALSE(propsDigest.empty()) << "SignedProperties DigestValue should not be empty";
+}
+
+// XAdES reaches a card's EC key directly, not through the OpenSSL provider.
+// The SignatureValue is raw r || s (XML-DSig) over the exclusively
+// canonicalized SignedInfo, and must verify against the signer's key.
+TEST_F(XAdESModuleTest, EcKeySignatureValueVerifiesOverSignedInfo)
+{
+    const auto& ecKey = libresign::test::ecSignerKey();
+    libresign::test::SoftSigningKey token(ecKey);
+    XAdESModule xades;
+
+    std::vector<uint8_t> data = {'H', 'e', 'l', 'l', 'o'};
+    auto result = xades.sign(data, "test.txt", token, SignatureLevel::B_B, SignaturePackaging::Detached, {});
+    ASSERT_TRUE(result.success) << result.errorMessage;
+
+    auto doc = parseResult(result);
+    ASSERT_NE(doc.get(), nullptr);
+    auto ctx = createXPathCtx(doc.get());
+    EXPECT_EQ(xpathAttr(ctx.get(), "//ds:SignedInfo/ds:SignatureMethod/@Algorithm"),
+              "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256");
+
+    XPathObjPtr signedInfo(xmlXPathEvalExpression(BAD_CAST "//ds:SignedInfo/descendant-or-self::node() | "
+                                                           "//ds:SignedInfo//@* | //ds:SignedInfo//namespace::*",
+                                                  ctx.get()));
+    ASSERT_TRUE(signedInfo && signedInfo->nodesetval && signedInfo->nodesetval->nodeNr > 0);
+    xmlChar* c14n = nullptr;
+    const int c14nSize =
+        xmlC14NDocDumpMemory(doc.get(), signedInfo->nodesetval, XML_C14N_EXCLUSIVE_1_0, nullptr, 0, &c14n);
+    ASSERT_GT(c14nSize, 0);
+    const std::vector<uint8_t> canonical(c14n, c14n + c14nSize);
+    xmlFree(c14n);
+
+    const auto raw = native_utils::base64Decode(xpathText(ctx.get(), "//ds:SignatureValue"));
+    ASSERT_EQ(raw.size(), 2 * ecKey.fieldBytes) << "XML-DSig carries ECDSA as raw r || s";
+    EXPECT_TRUE(ecKey.verifiesRaw(native_utils::sha256(canonical), raw));
 }
 
 TEST_F(XAdESModuleTest, SignBB_DifferentDataProducesDifferentSignature)

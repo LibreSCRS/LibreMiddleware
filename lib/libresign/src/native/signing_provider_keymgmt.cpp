@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 //
 // OpenSSL 3 provider — keymgmt callbacks (key import/export, parameter
-// queries, load-by-reference). The dispatch table assembled here is
-// consumed by the provider's query_operation in signing_provider.cpp.
+// queries, load-by-reference, the signature operation name). The algorithm
+// table assembled here is consumed by the provider's query_operation in
+// signing_provider.cpp.
 
 #include "native/signing_provider_keymgmt.h"
 #include "native/signing_key.h"
@@ -317,14 +318,26 @@ const OSSL_PARAM* kmExportTypes(int selection)
     return nullptr;
 }
 
-} // anonymous namespace
+// OpenSSL picks the signature algorithm for a key by asking its keymgmt for the
+// operation's name, and falls back to the keymgmt's own name when not told.
+// For RSA the two agree; for EC the keymgmt is "EC" and the signature "ECDSA",
+// so an EC key that does not answer cannot start a signature at all
+// ("operation not supported for this keytype"). The names must match
+// sigAlgorithms in signing_provider_signature.cpp.
+const char* kmRsaOperationName(int operationId)
+{
+    return operationId == OSSL_OP_SIGNATURE ? "RSA" : nullptr;
+}
 
-// ---------------------------------------------------------------------------
-// keymgmt dispatch + algorithm tables
-// ---------------------------------------------------------------------------
-// Shared dispatch table for both RSA and EC keymgmt — the callbacks are
-// algorithm-agnostic (they dispatch on kd->keyType internally). Having a
-// single table avoids the drift risk of two identical copies.
+const char* kmEcOperationName(int operationId)
+{
+    return operationId == OSSL_OP_SIGNATURE ? "ECDSA" : nullptr;
+}
+
+// One table for RSA and EC — the callbacks dispatch on kd->keyType
+// internally — except for the operation name, which OpenSSL asks without a
+// key. A template keeps the shared entries in one list.
+template <OSSL_FUNC_keymgmt_query_operation_name_fn* OperationName>
 const OSSL_DISPATCH kmDispatch[] = {{OSSL_FUNC_KEYMGMT_NEW, (void (*)(void))kmNew},
                                     {OSSL_FUNC_KEYMGMT_FREE, (void (*)(void))kmFree},
                                     {OSSL_FUNC_KEYMGMT_HAS, (void (*)(void))kmHas},
@@ -335,10 +348,17 @@ const OSSL_DISPATCH kmDispatch[] = {{OSSL_FUNC_KEYMGMT_NEW, (void (*)(void))kmNe
                                     {OSSL_FUNC_KEYMGMT_EXPORT_TYPES, (void (*)(void))kmExportTypes},
                                     {OSSL_FUNC_KEYMGMT_GET_PARAMS, (void (*)(void))kmGetParams},
                                     {OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS, (void (*)(void))kmGettableParams},
+                                    {OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME, (void (*)(void))OperationName},
                                     OSSL_DISPATCH_END};
 
-const OSSL_ALGORITHM kmAlgorithms[] = {{"RSA:rsaEncryption", "provider=librescrs", kmDispatch, "LibreSCRS RSA keymgmt"},
-                                       {"EC:id-ecPublicKey", "provider=librescrs", kmDispatch, "LibreSCRS EC keymgmt"},
-                                       {nullptr, nullptr, nullptr, nullptr}};
+} // anonymous namespace
+
+// ---------------------------------------------------------------------------
+// keymgmt algorithm table
+// ---------------------------------------------------------------------------
+const OSSL_ALGORITHM kmAlgorithms[] = {
+    {"RSA:rsaEncryption", "provider=librescrs", kmDispatch<kmRsaOperationName>, "LibreSCRS RSA keymgmt"},
+    {"EC:id-ecPublicKey", "provider=librescrs", kmDispatch<kmEcOperationName>, "LibreSCRS EC keymgmt"},
+    {nullptr, nullptr, nullptr, nullptr}};
 
 } // namespace libresign::detail
