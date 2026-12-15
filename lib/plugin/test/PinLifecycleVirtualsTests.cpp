@@ -4,8 +4,11 @@
 /// @file
 /// @brief Unit tests for the @ref LibreSCRS::Plugin::CardPlugin credential-
 ///        lifecycle base defaults @ref
-///        LibreSCRS::Plugin::CardPlugin::activateTransportPin and @ref
-///        LibreSCRS::Plugin::CardPlugin::activateSigningKey.
+///        LibreSCRS::Plugin::CardPlugin::activateTransportPin, @ref
+///        LibreSCRS::Plugin::CardPlugin::activateSigningKey, @ref
+///        LibreSCRS::Plugin::CardPlugin::unblockPIN and @ref
+///        LibreSCRS::Plugin::CardPlugin::depositPin, and for the key listing
+///        default @ref LibreSCRS::Plugin::CardPlugin::readKeys.
 ///
 /// A plugin that does not override the lifecycle virtuals must surface
 /// @ref LibreSCRS::Plugin::PINResultOutcome::Unsupported, so a caller can
@@ -21,6 +24,8 @@
 /// real reference keeps the test free of UB.
 
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -28,6 +33,7 @@
 #include <gtest/gtest.h>
 
 #include <span>
+#include <vector>
 
 namespace {
 using namespace LibreSCRS::Plugin;
@@ -69,7 +75,7 @@ TEST(PinLifecycleVirtuals, BaseActivateTransportPinIsUnsupported)
 
     const LibreSCRS::Secure::String transportValue{"000000"};
     const LibreSCRS::Secure::String newPin{"123456"};
-    auto r = plugin.activateTransportPin(*session, "SignaturePIN", transportValue, newPin);
+    auto r = plugin.activateTransportPin(*session, PinId{0x92, PinScope::Application, {}}, transportValue, newPin);
     EXPECT_EQ(r.outcome, PINResultOutcome::Unsupported);
 }
 
@@ -80,6 +86,48 @@ TEST(PinLifecycleVirtuals, BaseActivateSigningKeyIsUnsupported)
     ASSERT_NE(session, nullptr);
 
     const LibreSCRS::Secure::String signPin{"123456"};
-    auto r = plugin.activateSigningKey(*session, signPin);
+    auto r = plugin.activateSigningKey(*session, KeyId{}, signPin);
     EXPECT_EQ(r.outcome, PINResultOutcome::Unsupported);
+}
+
+TEST(PinLifecycleVirtuals, BaseReadKeysIsEmpty)
+{
+    BareCardPlugin plugin;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    ASSERT_NE(session, nullptr);
+
+    std::vector<KeyData> keys{KeyData{}};
+    keys = plugin.readKeys(*session);
+    EXPECT_TRUE(keys.empty());
+}
+
+// An empty new PIN means "no new PIN"; the default refuses either form alike.
+TEST(PinLifecycleVirtuals, BaseUnblockPinIsUnsupported)
+{
+    BareCardPlugin plugin;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    ASSERT_NE(session, nullptr);
+
+    const PinId pin{0x81, PinScope::Global, {}};
+    const PinId puk{0x82, PinScope::Global, {}};
+    const LibreSCRS::Secure::String pukValue{"12345678"};
+    auto r = plugin.unblockPIN(*session, pin, puk, pukValue, LibreSCRS::Secure::String{});
+    EXPECT_EQ(r.outcome, PINResultOutcome::Unsupported);
+
+    const LibreSCRS::Secure::String newPin{"123456"};
+    r = plugin.unblockPIN(*session, pin, puk, pukValue, newPin);
+    EXPECT_EQ(r.outcome, PINResultOutcome::Unsupported);
+}
+
+// A plugin that keeps no PIN cannot take one, and has nothing to erase: the
+// answer says whether its state is the one that was asked for.
+TEST(PinLifecycleVirtuals, BaseDepositPinTakesNothingAndErasesNothing)
+{
+    BareCardPlugin plugin;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    ASSERT_NE(session, nullptr);
+
+    const PinId pin{0x81, PinScope::Global, {}};
+    EXPECT_FALSE(plugin.depositPin(*session, pin, LibreSCRS::Secure::String{"1"}));
+    EXPECT_TRUE(plugin.depositPin(*session, pin, LibreSCRS::Secure::String{}));
 }

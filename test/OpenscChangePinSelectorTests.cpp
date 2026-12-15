@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 
 /// @file
-/// @brief Selector-correctness tests for the opensc-plugin changePIN path.
+/// @brief How the opensc-plugin finds the PIN object a changePIN names.
 ///
 /// Drives the plugin's change-dispatch seam with synthetic sc_pkcs15
 /// auth objects and injected driver entry points — pure struct input, no
@@ -10,12 +10,13 @@
 /// compiles the plugin translation unit directly, so the seam needs no
 /// symbol export from the plugin shared object).
 ///
-/// Contract under test: a NON-EMPTY selector must mutate exactly the
-/// addressed PIN object (matched by label or by the documented
-/// "pin_<reference>" form) and a selector that matches nothing must be
-/// refused as PluginError with ZERO driver dispatch; an EMPTY selector
-/// keeps the legacy default-PIN behaviour (first enumerated object).
+/// Contract under test: the change goes to the one PIN object whose
+/// published id (PinStatusEntry::id) the caller names. An id that names no
+/// object, or more than one, is refused as PluginError with ZERO driver
+/// dispatch.
 
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Secure/String.h>
@@ -25,10 +26,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <optional>
-#include <string_view>
+#include <ostream>
+#include <span>
+#include <string>
 #include <vector>
 
 // Internal seam defined in lib/opensc-plugin/src/opensc_card_plugin.cpp
@@ -39,15 +45,20 @@ using ChangePinFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const unsign
                             const unsigned char*, std::size_t);
 using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
 LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* pinObjs,
-                                                   int pinCount, std::string_view pinLabel,
+                                                   int pinCount, const LibreSCRS::Plugin::PinId& pin,
                                                    const LibreSCRS::Secure::String& oldPin,
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
                                                    RefreshPinInfoFn refreshFn);
-std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(sc_pkcs15_object_t* const* pinObjs, int pinCount,
-                                                                     const char* driverShortName);
+std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
+                                                                     sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                                                     const char* driverShortName,
+                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys);
 } // namespace LibreSCRS::OpenSc
 
+using LibreSCRS::Plugin::PinId;
+using LibreSCRS::Plugin::PINResult;
 using LibreSCRS::Plugin::PINResultOutcome;
+using LibreSCRS::Plugin::PinScope;
 
 namespace {
 
@@ -89,6 +100,16 @@ sc_pkcs15_object makeAuthObject(const char* label, sc_pkcs15_auth_info& info)
     return obj;
 }
 
+sc_path_t pathOf(std::initializer_list<std::uint8_t> bytes)
+{
+    sc_path_t path{};
+    std::copy(bytes.begin(), bytes.end(), path.value);
+    path.len = bytes.size();
+    path.type = SC_PATH_TYPE_PATH;
+    return path;
+}
+
+/// A PIN of the whole card.
 sc_pkcs15_auth_info makeAuthInfo(int reference, int triesLeft)
 {
     sc_pkcs15_auth_info info{};
@@ -98,10 +119,20 @@ sc_pkcs15_auth_info makeAuthInfo(int reference, int triesLeft)
     return info;
 }
 
-/// Two-PIN fake card shared by every test: "pin-1-label" (ref 0x01) and
-/// "pin-2-label" (ref 0x02).
+/// A local PIN whose record carries @p path.
+sc_pkcs15_auth_info makeLocalAuthInfo(int reference, std::initializer_list<std::uint8_t> path)
+{
+    sc_pkcs15_auth_info info = makeAuthInfo(reference, 3);
+    info.attrs.pin.flags |= SC_PKCS15_PIN_FLAG_LOCAL;
+    info.path = pathOf(path);
+    return info;
+}
+
+/// Two-PIN fake card: "pin-1-label" (ref 0x01) and "pin-2-label" (ref
+/// 0x02), both PINs of the whole card. OpenSC gave it no application file.
 struct TwoPinCard
 {
+    sc_pkcs15_card_t p15card{};
     sc_pkcs15_auth_info firstInfo = makeAuthInfo(0x01, 3);
     sc_pkcs15_auth_info secondInfo = makeAuthInfo(0x02, 3);
     sc_pkcs15_object first = makeAuthObject("pin-1-label", firstInfo);
@@ -109,101 +140,172 @@ struct TwoPinCard
     sc_pkcs15_object* objs[2] = {&first, &second};
 };
 
-LibreSCRS::Plugin::PINResult callChangePinOn(sc_pkcs15_object_t* const* objs, int count, std::string_view pinLabel)
+PINResult callChangePinOn(sc_pkcs15_card_t& p15card, sc_pkcs15_object_t* const* objs, int count, const PinId& pin)
 {
     const LibreSCRS::Secure::String oldPin{"1234"};
     const LibreSCRS::Secure::String newPin{"56789"};
-    return LibreSCRS::OpenSc::changePinWithSelector(nullptr, objs, count, pinLabel, oldPin, newPin, &fakeChangePin,
+    return LibreSCRS::OpenSc::changePinWithSelector(&p15card, objs, count, pin, oldPin, newPin, &fakeChangePin,
                                                     &fakeRefreshPinInfo);
 }
 
-LibreSCRS::Plugin::PINResult callChangePin(TwoPinCard& card, std::string_view pinLabel)
+/// The ids the plugin publishes for @p objs, in the PIN list's order.
+std::vector<PinId> publishedPinIds(const sc_pkcs15_card_t& p15card, sc_pkcs15_object_t* const* objs, int count)
 {
-    return callChangePinOn(card.objs, 2, pinLabel);
+    std::vector<PinId> ids;
+    for (const auto& entry : LibreSCRS::OpenSc::buildPinStatusEntries(p15card, objs, count, nullptr, {}))
+        ids.push_back(entry.id);
+    return ids;
 }
 
-} // namespace
-
-// A selector naming the SECOND enumerated PIN object must dispatch the
-// change to THAT object — never to the first one. Both documented selector
-// forms (the object label and "pin_<reference>") address the same object.
-TEST(OpenscChangePinSelector, SelectorTargetsAddressedObject)
+void expectNoDriverCall()
 {
-    TwoPinCard card;
-
-    driverLog = {};
-    const auto byLabel = callChangePin(card, "pin-2-label");
-    EXPECT_EQ(byLabel.outcome, PINResultOutcome::Ok);
-    EXPECT_EQ(byLabel.retriesLeft, std::optional<int>{3});
-    EXPECT_FALSE(byLabel.blocked);
-    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
-    EXPECT_EQ(driverLog.changeTargets[0], &card.second);
-    EXPECT_EQ(driverLog.oldLens[0], 4u);
-    EXPECT_EQ(driverLog.newLens[0], 5u);
-
-    driverLog = {};
-    const auto byReference = callChangePin(card, "pin_2");
-    EXPECT_EQ(byReference.outcome, PINResultOutcome::Ok);
-    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
-    EXPECT_EQ(driverLog.changeTargets[0], &card.second);
-}
-
-// A non-empty selector that matches no PIN object is a refusal, not a
-// fallback: PluginError with retriesLeft unset, not blocked, and ZERO
-// driver dispatch (nothing reached the card).
-TEST(OpenscChangePinSelector, UnknownSelectorRefusesWithoutCardMutation)
-{
-    TwoPinCard card;
-
-    driverLog = {};
-    const auto result = callChangePin(card, "no-such-pin");
-    EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
-    EXPECT_EQ(result.retriesLeft, std::nullopt);
-    EXPECT_FALSE(result.blocked);
     EXPECT_TRUE(driverLog.changeTargets.empty());
     EXPECT_EQ(driverLog.refreshCalls, 0);
 }
 
-// Both directions of the selector contract: every label getPINList
-// advertises — including the "pin_<reference>" substitute published for
-// an empty AODF label — must resolve to exactly the object it was
-// advertised for. An empty label may never surface as "" (which the
-// contract reserves for the legacy default-PIN fallback and would alias
-// this record onto a DIFFERENT credential).
-TEST(OpenscChangePinSelector, AdvertisedLabelsResolveToTheirObjects)
-{
-    sc_pkcs15_auth_info labeledInfo = makeAuthInfo(0x01, 3);
-    sc_pkcs15_auth_info unlabeledInfo = makeAuthInfo(0x02, 3);
-    sc_pkcs15_object labeled = makeAuthObject("pin-1-label", labeledInfo);
-    sc_pkcs15_object unlabeled = makeAuthObject("", unlabeledInfo);
-    sc_pkcs15_object* objs[] = {&labeled, &unlabeled};
+} // namespace
 
-    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 2, nullptr);
-    ASSERT_EQ(entries.size(), 2u);
-    EXPECT_EQ(entries[0].label, "pin-1-label");
-    EXPECT_EQ(entries[1].label, "pin_2");
-
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        driverLog = {};
-        const auto result = callChangePinOn(objs, 2, entries[i].label);
-        EXPECT_EQ(result.outcome, PINResultOutcome::Ok) << "selector: " << entries[i].label;
-        ASSERT_EQ(driverLog.changeTargets.size(), 1u) << "selector: " << entries[i].label;
-        EXPECT_EQ(driverLog.changeTargets[0], objs[i]) << "selector: " << entries[i].label;
-    }
-}
-
-// Regression guard for the legacy host path: an EMPTY selector keeps
-// today's default-PIN behaviour — the FIRST enumerated object is changed.
-TEST(OpenscChangePinSelector, EmptySelectorKeepsDefaultPinBehaviour)
+// The id of the SECOND enumerated PIN object dispatches the change to THAT
+// object — never to the first one.
+TEST(OpenscChangePinSelector, PinIdTargetsTheNamedObject)
 {
     TwoPinCard card;
 
     driverLog = {};
-    const auto result = callChangePin(card, "");
+    const auto result = callChangePinOn(card.p15card, card.objs, 2, PinId{0x02, PinScope::Global, {}});
     EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
     EXPECT_EQ(result.retriesLeft, std::optional<int>{3});
     EXPECT_FALSE(result.blocked);
     ASSERT_EQ(driverLog.changeTargets.size(), 1u);
-    EXPECT_EQ(driverLog.changeTargets[0], &card.first);
+    EXPECT_EQ(driverLog.changeTargets[0], &card.second);
+    EXPECT_EQ(driverLog.oldLens[0], 4u);
+    EXPECT_EQ(driverLog.newLens[0], 5u);
     EXPECT_EQ(driverLog.refreshCalls, 1);
 }
+
+// An id that names no PIN object is a refusal, not a fallback: PluginError
+// with retriesLeft unset, not blocked, and ZERO driver dispatch (nothing
+// reached the card). A reference the card does have, under a scope it does
+// not have it in, names no object either; nor does anything on a card
+// without PIN objects.
+TEST(OpenscChangePinSelector, UnknownPinIdIsRefusedWithoutApdu)
+{
+    TwoPinCard card;
+    const std::vector<PinId> unknown = {PinId{0x09, PinScope::Global, {}}, PinId{0x01, PinScope::Application, {}},
+                                        PinId{0x01, PinScope::Df, {0x0D, 0xF5}}};
+    for (const auto& pin : unknown) {
+        driverLog = {};
+        const auto result = callChangePinOn(card.p15card, card.objs, 2, pin);
+        EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+        EXPECT_EQ(result.retriesLeft, std::nullopt);
+        EXPECT_FALSE(result.blocked);
+        expectNoDriverCall();
+    }
+
+    driverLog = {};
+    EXPECT_EQ(callChangePinOn(card.p15card, nullptr, 0, PinId{0x01, PinScope::Global, {}}).outcome,
+              PINResultOutcome::PluginError);
+    expectNoDriverCall();
+}
+
+// One reference byte under two scopes is two PIN objects, and each is changed
+// under its own id only.
+TEST(OpenscChangePinSelector, SameReferenceTwoScopesChangesOnlyTheNamedOne)
+{
+    sc_pkcs15_card_t p15card{};
+    sc_pkcs15_auth_info cardInfo = makeAuthInfo(0x06, 3);
+    sc_pkcs15_auth_info dfInfo = makeLocalAuthInfo(0x06, {0x3F, 0x00, 0x0D, 0xF5});
+    sc_pkcs15_object cardPin = makeAuthObject("card-pin", cardInfo);
+    sc_pkcs15_object dfPin = makeAuthObject("df-pin", dfInfo);
+    sc_pkcs15_object* objs[] = {&cardPin, &dfPin};
+
+    const PinId cardId{0x06, PinScope::Global, {}};
+    const PinId dfId{0x06, PinScope::Df, {0x0D, 0xF5}};
+    ASSERT_EQ(publishedPinIds(p15card, objs, 2), (std::vector<PinId>{cardId, dfId}));
+
+    driverLog = {};
+    EXPECT_EQ(callChangePinOn(p15card, objs, 2, dfId).outcome, PINResultOutcome::Ok);
+    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+    EXPECT_EQ(driverLog.changeTargets[0], &dfPin);
+
+    driverLog = {};
+    EXPECT_EQ(callChangePinOn(p15card, objs, 2, cardId).outcome, PINResultOutcome::Ok);
+    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+    EXPECT_EQ(driverLog.changeTargets[0], &cardPin);
+}
+
+// Two PIN objects under one id: the id names both, so it names neither, and
+// no PIN is changed.
+TEST(OpenscChangePinSelector, DuplicatePinIdIsRefused)
+{
+    sc_pkcs15_card_t p15card{};
+    sc_pkcs15_auth_info firstInfo = makeAuthInfo(0x06, 3);
+    sc_pkcs15_auth_info secondInfo = makeAuthInfo(0x06, 3);
+    sc_pkcs15_object first = makeAuthObject("first", firstInfo);
+    sc_pkcs15_object second = makeAuthObject("second", secondInfo);
+    sc_pkcs15_object* objs[] = {&first, &second};
+    const PinId both{0x06, PinScope::Global, {}};
+    ASSERT_EQ(publishedPinIds(p15card, objs, 2), (std::vector<PinId>{both, both}));
+
+    driverLog = {};
+    const auto result = callChangePinOn(p15card, objs, 2, both);
+    EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+    EXPECT_EQ(result.retriesLeft, std::nullopt);
+    expectNoDriverCall();
+}
+
+// A PIN object whose path is the application's own is published as a PIN of
+// the application, and the change finds it under exactly that published id.
+// The same PIN spelled as a PIN of a DF with the application's path is
+// another name: it finds nothing.
+namespace {
+
+struct PinVerb
+{
+    const char* name;
+    PINResult (*call)(sc_pkcs15_card_t&, sc_pkcs15_object_t* const*, int, const PinId&);
+};
+
+std::ostream& operator<<(std::ostream& os, const PinVerb& verb)
+{
+    return os << verb.name;
+}
+
+class OpenscChangePinSelectorVerb : public ::testing::TestWithParam<PinVerb>
+{};
+
+} // namespace
+
+TEST_P(OpenscChangePinSelectorVerb, PublishedPinIdResolves)
+{
+    constexpr int kReference = 0x85;
+    sc_file_t application{};
+    application.path = pathOf({0x3F, 0x00, 0x50, 0x15});
+    sc_pkcs15_card_t p15card{};
+    p15card.file_app = &application;
+    sc_pkcs15_auth_info otherInfo = makeAuthInfo(0x01, 3);
+    sc_pkcs15_auth_info info = makeLocalAuthInfo(kReference, {0x3F, 0x00, 0x50, 0x15});
+    sc_pkcs15_object other = makeAuthObject("card-pin", otherInfo);
+    sc_pkcs15_object pin = makeAuthObject("application-pin", info);
+    sc_pkcs15_object* objs[] = {&other, &pin};
+
+    const auto ids = publishedPinIds(p15card, objs, 2);
+    ASSERT_EQ(ids.size(), 2u);
+    ASSERT_EQ(ids[1], (PinId{kReference, PinScope::Application, {}}));
+
+    driverLog = {};
+    const auto found = GetParam().call(p15card, objs, 2, ids[1]);
+    EXPECT_EQ(found.outcome, PINResultOutcome::Ok);
+    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+    ASSERT_EQ(driverLog.changeTargets[0], &pin);
+    EXPECT_EQ(static_cast<const sc_pkcs15_auth_info_t*>(driverLog.changeTargets[0]->data)->attrs.pin.reference,
+              kReference);
+
+    driverLog = {};
+    const auto unpublished = GetParam().call(p15card, objs, 2, PinId{kReference, PinScope::Df, {0x50, 0x15}});
+    EXPECT_EQ(unpublished.outcome, PINResultOutcome::PluginError);
+    expectNoDriverCall();
+}
+
+INSTANTIATE_TEST_SUITE_P(, OpenscChangePinSelectorVerb, ::testing::Values(PinVerb{"changePIN", &callChangePinOn}),
+                         [](const ::testing::TestParamInfo<PinVerb>& info) { return std::string{info.param.name}; });

@@ -6,6 +6,8 @@
 // An EC key pair with a self-signed certificate, standing in for a card's EC
 // key in tests that need OpenSSL to sign and to check what came back.
 
+#include "test_certificate.h"
+
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 
 #include <openssl/bn.h>
@@ -169,12 +171,11 @@ struct EcTestKey
         int nid = OBJ_txt2nid(groupName);
         if (nid == NID_undef)
             nid = EC_curve_nist2nid(groupName);
-        const std::unique_ptr<EC_GROUP, decltype(&EC_GROUP_free)> group(EC_GROUP_new_by_curve_name(nid),
-                                                                        &EC_GROUP_free);
+        const LibreSCRS::Internal::Crypto::EcGroupPtr group(EC_GROUP_new_by_curve_name(nid));
         const std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> bnCtx(BN_CTX_new(), &BN_CTX_free);
         if (!group || !bnCtx)
             throw std::runtime_error("no group");
-        const std::unique_ptr<EC_POINT, decltype(&EC_POINT_free)> point(EC_POINT_new(group.get()), &EC_POINT_free);
+        const LibreSCRS::Internal::Crypto::EcPublicPointPtr point(EC_POINT_new(group.get()));
         const BIGNUM* n = EC_GROUP_get0_order(group.get());
         for (int attempt = 0; attempt < 64; ++attempt) {
             const BnPtr k(BN_new());
@@ -223,6 +224,30 @@ struct EcTestKey
     }
 };
 
+/// The same key as @p key, set to write its curve as explicit parameters.
+inline LibreSCRS::Internal::Crypto::EvpPkeyPtr withExplicitParams(EVP_PKEY* key)
+{
+    LibreSCRS::Internal::Crypto::EvpPkeyPtr copy(EVP_PKEY_dup(key));
+    if (!copy)
+        throw std::runtime_error("EVP_PKEY_dup failed");
+    if (EVP_PKEY_set_utf8_string_param(copy.get(), OSSL_PKEY_PARAM_EC_ENCODING, "explicit") != 1)
+        throw std::runtime_error("explicit encoding refused");
+    return copy;
+}
+
+/// The SubjectPublicKeyInfo of @p key with its curve written out as explicit
+/// parameters, where a named curve would carry one object identifier.
+inline std::vector<std::uint8_t> spkiWithExplicitParams(EVP_PKEY* key)
+{
+    unsigned char* der = nullptr;
+    const int length = i2d_PUBKEY(withExplicitParams(key).get(), &der);
+    if (length <= 0)
+        throw std::runtime_error("i2d_PUBKEY failed");
+    std::vector<std::uint8_t> out(der, der + length);
+    OPENSSL_free(der);
+    return out;
+}
+
 /// A fresh key on @p group ("P-256", "P-384", "P-521") with a self-signed
 /// certificate over it.
 inline EcTestKey makeEcTestKey(const char* group)
@@ -232,25 +257,7 @@ inline EcTestKey makeEcTestKey(const char* group)
     if (!k.key)
         throw std::runtime_error("EVP_EC_gen failed");
     k.fieldBytes = (static_cast<std::size_t>(EVP_PKEY_get_bits(k.key.get())) + 7) / 8;
-    LibreSCRS::Internal::Crypto::X509Ptr cert(X509_new());
-    if (!cert)
-        throw std::runtime_error("X509_new failed");
-    X509_set_version(cert.get(), 2);
-    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
-    X509_gmtime_adj(X509_getm_notBefore(cert.get()), 0);
-    X509_gmtime_adj(X509_getm_notAfter(cert.get()), 3600);
-    X509_NAME* name = X509_get_subject_name(cert.get());
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>("EC test key"), -1, -1,
-                               0);
-    X509_set_issuer_name(cert.get(), name);
-    if (X509_set_pubkey(cert.get(), k.key.get()) != 1 || X509_sign(cert.get(), k.key.get(), EVP_sha384()) <= 0)
-        throw std::runtime_error("certificate signing failed");
-    unsigned char* der = nullptr;
-    const int length = i2d_X509(cert.get(), &der);
-    if (length <= 0)
-        throw std::runtime_error("i2d_X509 failed");
-    k.certDer.assign(der, der + length);
-    OPENSSL_free(der);
+    k.certDer = selfSigned(k.key.get(), "EC test key");
     return k;
 }
 

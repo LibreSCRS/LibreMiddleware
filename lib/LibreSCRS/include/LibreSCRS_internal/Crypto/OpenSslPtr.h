@@ -17,8 +17,8 @@
 /// leaner consumers did not need. That reason is answered by @c OpenSslPtrCms.h
 /// beside this file, which is where those three live now: this header includes
 /// only @c x509.h, @c x509_vfy.h, @c bio.h, @c bn.h, @c ec.h, @c evp.h,
-/// @c pkcs7.h and @c safestack.h, and a consumer that needs the CMS family says
-/// so.
+/// @c params.h, @c param_build.h, @c pkcs7.h and @c safestack.h, and a consumer
+/// that needs the CMS family says so.
 ///
 /// @warning The two X509 STACK deleters below do OPPOSITE things to the same
 ///          argument, and that is why neither is called what either used to be
@@ -30,6 +30,8 @@
 #include <openssl/bn.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
+#include <openssl/param_build.h>
+#include <openssl/params.h>
 #include <openssl/pkcs7.h>
 #include <openssl/safestack.h>
 #include <openssl/x509.h>
@@ -167,6 +169,46 @@ struct Asn1StringDeleter
         ASN1_STRING_free(p);
     }
 };
+struct EcGroupDeleter
+{
+    void operator()(EC_GROUP* p) const noexcept
+    {
+        EC_GROUP_free(p);
+    }
+};
+/// @brief Frees an EC point that is PUBLIC: a public key, a generator.
+///
+/// Not for a point that is a secret. The PACE and Chip Authentication code
+/// holds shared and ephemeral points and releases them through deleters of its
+/// own that call @c EC_POINT_clear_free; those stay where they are.
+struct EcPublicPointDeleter
+{
+    void operator()(EC_POINT* p) const noexcept
+    {
+        EC_POINT_free(p);
+    }
+};
+struct OsslParamDeleter
+{
+    void operator()(OSSL_PARAM* p) const noexcept
+    {
+        OSSL_PARAM_free(p);
+    }
+};
+struct OsslParamBuilderDeleter
+{
+    void operator()(OSSL_PARAM_BLD* p) const noexcept
+    {
+        OSSL_PARAM_BLD_free(p);
+    }
+};
+struct X509PubkeyDeleter
+{
+    void operator()(X509_PUBKEY* p) const noexcept
+    {
+        X509_PUBKEY_free(p);
+    }
+};
 
 /// @brief Frees the stack AND every certificate in it.
 ///
@@ -214,6 +256,12 @@ using X509StoreCtxPtr = std::unique_ptr<X509_STORE_CTX, X509StoreCtxDeleter>;
 using Asn1IntegerPtr = std::unique_ptr<ASN1_INTEGER, Asn1IntegerDeleter>;
 using Asn1ObjectPtr = std::unique_ptr<ASN1_OBJECT, Asn1ObjectDeleter>;
 using Asn1StringPtr = std::unique_ptr<ASN1_STRING, Asn1StringDeleter>;
+using EcGroupPtr = std::unique_ptr<EC_GROUP, EcGroupDeleter>;
+/// @see EcPublicPointDeleter -- public points only.
+using EcPublicPointPtr = std::unique_ptr<EC_POINT, EcPublicPointDeleter>;
+using OsslParamPtr = std::unique_ptr<OSSL_PARAM, OsslParamDeleter>;
+using OsslParamBuilderPtr = std::unique_ptr<OSSL_PARAM_BLD, OsslParamBuilderDeleter>;
+using X509PubkeyPtr = std::unique_ptr<X509_PUBKEY, X509PubkeyDeleter>;
 
 /// @see X509StackOwningDeleter -- frees the members too.
 using X509StackOwningPtr = std::unique_ptr<STACK_OF(X509), X509StackOwningDeleter>;

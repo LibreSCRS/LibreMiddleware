@@ -279,8 +279,12 @@ std::vector<uint8_t> CAdESModule::signBB(const std::vector<uint8_t>& data, Signi
     if (!cms)
         throw std::runtime_error("CMS_sign() failed: " + opensslError());
 
-    // Add signer with explicit digest. Our provider keymgmt implements export
-    // so EVP_PKEY_eq inside CMS_add1_signer succeeds for key/cert matching.
+    // Add signer with explicit digest. CMS_add1_signer compares the
+    // certificate's key with pkey by EVP_PKEY_eq, and the provider's keymgmt
+    // exports the public key of that same certificate, so the comparison
+    // always holds: it says nothing about the key on the card. Whether the
+    // card signed with the certificate's key is checked on the signature
+    // itself, in the SigningKey that produces it.
     CMS_SignerInfo* si = CMS_add1_signer(cms.get(), signerCert.get(), pkey.get(), EVP_sha256(), flags);
     if (!si)
         throw std::runtime_error("CMS_add1_signer() failed: " + opensslError());

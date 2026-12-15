@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -35,6 +36,8 @@
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Logging.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -51,6 +54,7 @@
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 
+#include <key_identity_helpers.h>
 #include <rsa_test_key.h>
 #include <signature_verify.h>
 
@@ -64,6 +68,10 @@ using LibreSCRS::CancelSource;
 using LibreSCRS::CancelToken;
 using LibreSCRS::OpenSc::ChannelRunReport;
 using LibreSCRS::OpenSc::OpenSCSession;
+using LibreSCRS::Plugin::KeyData;
+using LibreSCRS::Plugin::KeyId;
+using LibreSCRS::Plugin::KeyProtection;
+using LibreSCRS::Plugin::PinId;
 using LibreSCRS::SecureChannel::ChannelActivationError;
 using LibreSCRS::SecureChannel::ChannelState;
 using LibreSCRS::SecureChannel::TestSupport::FakeChannel;
@@ -93,6 +101,45 @@ APDUResponse sw(std::uint8_t sw1, std::uint8_t sw2, std::vector<std::uint8_t> bo
     r.sw1 = sw1;
     r.sw2 = sw2;
     return r;
+}
+
+// The PIN the key rows of the cases below name.
+PinId rowPin()
+{
+    return PinId{0x01, LibreSCRS::Plugin::PinScope::Df, {0x3F, 0x00, 0x50, 0x15}};
+}
+
+// The table row of a key a PIN protects: what a key operation is handed
+// beside the key object. Like the row below, of a key that signs.
+KeyData pinRow()
+{
+    KeyData row;
+    row.protection = KeyProtection::Pin;
+    row.pin = rowPin();
+    row.canSign = true;
+    return row;
+}
+
+// The row of a key the card names no PIN for.
+KeyData noPinRow()
+{
+    KeyData row;
+    row.protection = KeyProtection::None;
+    row.canSign = true;
+    return row;
+}
+
+// The row of a key whose PIN could not be told.
+KeyData unknownRow()
+{
+    KeyData row;
+    row.protection = KeyProtection::Unknown;
+    return row;
+}
+
+LibreSCRS::Secure::String somePin()
+{
+    return LibreSCRS::Secure::String{std::string_view{"1234"}};
 }
 
 bool isSelectAid(const APDUCommand& cmd)
@@ -532,9 +579,9 @@ TEST(OpenscOperationPin, NoDepositedPinRunsAnOrdinaryKeysOperationAsBefore)
     EXPECT_TRUE(operated);
 }
 
-// CardPlugin::setCredentials: a key the card wants the PIN for per operation
+// CardPlugin::depositPin: a key the card wants the PIN for per operation
 // is never used without a deposited PIN -- the sign that follows an erase
-// (an empty "pin") fails before anything reaches the card. Driven through the
+// (an empty deposit) fails before anything reaches the card. Driven through the
 // plugin's own gate with an unbound session: a gate that let the operation
 // through would run it here.
 TEST(OpenscOperationPin, PerOperationKeyWithoutADepositedPinNeverRuns)
@@ -543,13 +590,14 @@ TEST(OpenscOperationPin, PerOperationKeyWithoutADepositedPinNeverRuns)
         SCOPED_TRACE(erased ? "PIN deposited, then erased" : "no PIN ever deposited");
         OpenSCSession session;
         if (erased) {
-            session.operationPin = LibreSCRS::Secure::String{std::string_view{"1234"}};
-            session.operationPin = LibreSCRS::Secure::String{};
+            session.pinDeposits.insert_or_assign(rowPin(), somePin());
+            session.pinDeposits.erase(rowPin());
         }
         sc_pkcs15_object_t key{};
         key.user_consent = 1; // the PIV Digital Signature key (9C)
         bool operated = false;
-        const auto refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, key, [&] { operated = true; });
+        const auto refused =
+            LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, pinRow(), key, [&] { operated = true; });
         EXPECT_FALSE(operated) << "a per-operation key signed without its PIN";
         ASSERT_TRUE(refused.has_value());
         EXPECT_EQ(LibreSCRS::OpenSc::signOutcomeForRefusedPin(refused->rc),
@@ -563,7 +611,8 @@ TEST(OpenscOperationPin, PerOperationKeyWithoutADepositedPinNeverRuns)
     OpenSCSession session;
     sc_pkcs15_object_t key{};
     bool operated = false;
-    EXPECT_FALSE(LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, key, [&] { operated = true; }).has_value());
+    EXPECT_FALSE(
+        LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, pinRow(), key, [&] { operated = true; }).has_value());
     EXPECT_TRUE(operated);
 }
 
@@ -581,14 +630,16 @@ TEST(OpenscOperationPin, KeyWithoutAPinRunsWithADepositedPinAndNoVerify)
     sc_pkcs15_card_t noObjects{};
     OpenSCSession session;
     session.p15card = &noObjects;
-    session.operationPin = LibreSCRS::Secure::String{std::string_view{"1234"}};
+    session.pinDeposits.insert_or_assign(rowPin(), somePin());
     sc_pkcs15_object_t key{}; // auth_id.len == 0, user_consent == 0
     bool operated = false;
-    const auto refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, key, [&] { operated = true; });
+    const auto refused =
+        LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, noPinRow(), key, [&] { operated = true; });
     session.p15card = nullptr; // not a binding of OpenSC's: nothing to unbind at teardown
     EXPECT_FALSE(refused.has_value()) << "a key without a PIN was refused over the deposited PIN";
     EXPECT_TRUE(operated);
-    EXPECT_EQ(session.operationPin.view(), std::string_view{"1234"}) << "the deposit is the host's to erase";
+    ASSERT_EQ(session.pinDeposits.size(), 1U) << "the deposit is the host's to erase";
+    EXPECT_EQ(session.pinDeposits.begin()->second.view(), std::string_view{"1234"});
 }
 
 namespace {
@@ -681,13 +732,13 @@ TEST(OpenscOperationPin, NothingReachesTheCardBetweenVerifyAndTheOperation)
     using Sent = std::vector<std::string>;
     RawSessionFixture f;
     LockHookCard piv(f.owner.context(), &f.s->bridge->reader);
-    f.s->operationPin = LibreSCRS::Secure::String{std::string_view{"1234"}};
+    f.s->pinDeposits.insert_or_assign(rowPin(), somePin());
 
     std::optional<LibreSCRS::OpenSc::RefusedPin> refused;
     bool heldDuringOperation = false;
     (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
         session.p15card = &piv.p15card;
-        refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, piv.key, [&] {
+        refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, pinRow(), piv.key, [&] {
             heldDuringOperation = f.conn.isTransactionHeld();
             piv.operate();
         });
@@ -704,7 +755,7 @@ TEST(OpenscOperationPin, NothingReachesTheCardBetweenVerifyAndTheOperation)
     piv.verifyAnswer = SC_ERROR_PIN_CODE_INCORRECT;
     (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
         session.p15card = &piv.p15card;
-        refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, piv.key, [&] { piv.operate(); });
+        refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, pinRow(), piv.key, [&] { piv.operate(); });
         session.p15card = nullptr;
     });
     ASSERT_TRUE(refused.has_value());
@@ -718,7 +769,7 @@ TEST(OpenscOperationPin, NothingReachesTheCardBetweenVerifyAndTheOperation)
     (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
         session.p15card = &piv.p15card;
         try {
-            (void)LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, piv.key,
+            (void)LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, pinRow(), piv.key,
                                                                [] { throw std::runtime_error("operation"); });
         } catch (const std::runtime_error&) {
         }
@@ -742,6 +793,70 @@ TEST(OpenscOperationPin, NothingReachesTheCardBetweenVerifyAndTheOperation)
         << "rig regression: the driver's lock hook no longer fires between two libopensc calls";
 }
 
+// A key whose PIN could not be told is not a key without a PIN: its operation
+// does not run, deposited PIN or not, and nothing is presented.
+TEST(OpenscOperationPin, KeyWithUnknownProtectionNeverRuns)
+{
+    for (const bool deposited : {false, true}) {
+        SCOPED_TRACE(deposited ? "a PIN is deposited" : "nothing is deposited");
+        RawSessionFixture f;
+        LockHookCard piv(f.owner.context(), &f.s->bridge->reader);
+        piv.key.user_consent = 0;
+        f.s->p15card = &piv.p15card;
+        if (deposited)
+            f.s->pinDeposits.insert_or_assign(rowPin(), somePin());
+        bool operated = false;
+        const auto refused =
+            LibreSCRS::OpenSc::verifyDepositedPinThenRun(*f.s, unknownRow(), piv.key, [&] { operated = true; });
+        f.s->p15card = nullptr;
+        EXPECT_FALSE(operated);
+        ASSERT_TRUE(refused.has_value());
+        EXPECT_EQ(LibreSCRS::OpenSc::signOutcomeForRefusedPin(refused->rc),
+                  LibreSCRS::Plugin::SignResultOutcome::PluginError);
+        EXPECT_TRUE(piv.sent.empty()) << "nothing may reach the card";
+
+        // Control: the same key and the same deposit under a row that names
+        // the PIN run, so it is the row that stopped it.
+        f.s->p15card = &piv.p15card;
+        const auto ran =
+            LibreSCRS::OpenSc::verifyDepositedPinThenRun(*f.s, pinRow(), piv.key, [&] { operated = true; });
+        f.s->p15card = nullptr;
+        EXPECT_FALSE(ran.has_value());
+        EXPECT_TRUE(operated);
+    }
+}
+
+// The deposit is looked up under the PIN the key's row names and under no
+// other: a value deposited for another PIN is never presented to this key's
+// PIN object. A key the card wants the PIN for per operation then does not
+// run; an ordinary key runs with no VERIFY, as it does with nothing deposited.
+TEST(OpenscOperationPin, DepositForAnotherPinIsNeverPresented)
+{
+    const PinId another{0x02, LibreSCRS::Plugin::PinScope::Df, {0x3F, 0x00, 0x50, 0x16}};
+    for (const bool perOperation : {true, false}) {
+        SCOPED_TRACE(perOperation ? "per-operation key" : "ordinary key");
+        RawSessionFixture f;
+        LockHookCard piv(f.owner.context(), &f.s->bridge->reader);
+        piv.key.user_consent = perOperation ? 1 : 0;
+        f.s->p15card = &piv.p15card;
+        f.s->pinDeposits.insert_or_assign(another, somePin());
+        bool operated = false;
+        const auto refused =
+            LibreSCRS::OpenSc::verifyDepositedPinThenRun(*f.s, pinRow(), piv.key, [&] { operated = true; });
+        EXPECT_EQ(operated, !perOperation);
+        EXPECT_EQ(refused.has_value(), perOperation);
+        EXPECT_TRUE(piv.sent.empty()) << "the other PIN's value was presented";
+        EXPECT_EQ(f.s->pinDeposits.size(), 1U) << "a lookup must not write a deposit";
+
+        // Control: deposited under the row's own PIN, it is presented.
+        f.s->pinDeposits.clear();
+        f.s->pinDeposits.emplace(pinRow().pin.value(), somePin());
+        (void)LibreSCRS::OpenSc::verifyDepositedPinThenRun(*f.s, pinRow(), piv.key, [] {});
+        f.s->p15card = nullptr;
+        EXPECT_EQ(piv.sent, (std::vector<std::string>{"lock hook", "VERIFY"}));
+    }
+}
+
 // A refused PIN on the atomic path must say so: a host that sees
 // PluginError cannot tell a wrong PIN from a broken card.
 // The verdict is the one the OpenSC PKCS#11 slot gives the same VERIFY answer.
@@ -761,8 +876,9 @@ TEST(OpenscOperationPin, RefusedPinIsReportedAsAPinOutcome)
     EXPECT_EQ(decipherOutcomeForRefusedPin(SC_ERROR_CARD_CMD_FAILED), DecipherResultOutcome::PluginError);
 }
 
-// The same erase-only-the-PIN contract as the PKCS#15 plugin: an empty "pin"
-// leaves the session's claim (and with it the PACE requirement) in place.
+// The same erase-only-the-PIN contract as the PKCS#15 plugin: an empty
+// deposit leaves the session's claim (and with it the PACE requirement) in
+// place. A session the plugin has no claim on has nowhere to keep a value.
 TEST(OpenscOperations, EmptyPinCredentialKeepsTheSessionClaim)
 {
     PluginHandle h;
@@ -770,9 +886,13 @@ TEST(OpenscOperations, EmptyPinCredentialKeepsTheSessionClaim)
     live.channel->transmitHandler = [](const APDUCommand&) { return sw(0x90, 0x00); };
     ASSERT_TRUE(h.plugin->canHandleConnection(kTestAtr, *live.session));
 
-    h.plugin->setCredentials(*live.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
-    h.plugin->setCredentials(*live.session, "pin", LibreSCRS::Secure::String{});
+    EXPECT_TRUE(h.plugin->depositPin(*live.session, rowPin(), somePin()));
+    EXPECT_TRUE(h.plugin->depositPin(*live.session, rowPin(), LibreSCRS::Secure::String{}));
     EXPECT_EQ(h.plugin->preReadAuth(*live.session), LibreSCRS::Auth::PreReadAuthMethod::Can);
+
+    auto unclaimed = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("UnclaimedDepositReader");
+    EXPECT_FALSE(h.plugin->depositPin(*unclaimed, rowPin(), somePin())) << "no claim, nowhere to keep it";
+    EXPECT_TRUE(h.plugin->depositPin(*unclaimed, rowPin(), LibreSCRS::Secure::String{})) << "nothing to erase";
 }
 
 // That acquisition is the FIRST PC/SC touch of the operation and it sits
@@ -1110,14 +1230,14 @@ TEST(OpenscOperations, DeferredClaimWithoutChannelOrCanIsTyped)
     // every operation shape (never collapsed into a generic plugin error).
     live.session->clearActiveChannel();
 
-    const auto pinResult =
-        h.plugin->changePIN(*live.session, "", LibreSCRS::Secure::String{"0000"}, LibreSCRS::Secure::String{"1111"});
+    const auto pinResult = h.plugin->changePIN(*live.session, PinId{}, LibreSCRS::Secure::String{"0000"},
+                                               LibreSCRS::Secure::String{"1111"});
     EXPECT_EQ(pinResult.outcome, LibreSCRS::Plugin::PINResultOutcome::MissingFields);
 
     const auto readResult = h.plugin->readCard(*live.session);
     EXPECT_EQ(readResult.status, LibreSCRS::Plugin::ReadResult::Status::AuthenticationFailed);
 
-    const auto signResult = h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(32, 0xAB),
+    const auto signResult = h.plugin->sign(*live.session, KeyId{}, std::vector<std::uint8_t>(32, 0xAB),
                                            LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
     EXPECT_EQ(signResult.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
 
@@ -1175,13 +1295,13 @@ TEST(OpenscOperations, EcdsaInputOfAWrongLengthIsRefusedBeforeAnyChannelWork)
         return LibreSCRS::Auth::CredentialResult::cancelled();
     });
 
-    const auto wrongLength = h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(20, 0xAB),
+    const auto wrongLength = h.plugin->sign(*live.session, KeyId{}, std::vector<std::uint8_t>(20, 0xAB),
                                             LibreSCRS::Plugin::SignMechanism::ECDSA_SHA256);
     EXPECT_EQ(wrongLength.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
     EXPECT_EQ(providerCalls, 0) << "no channel activation for a SHA-1 length";
 
     // Control: the same session does activate for a well-formed request.
-    (void)h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(32, 0xAB),
+    (void)h.plugin->sign(*live.session, KeyId{}, std::vector<std::uint8_t>(32, 0xAB),
                          LibreSCRS::Plugin::SignMechanism::ECDSA_SHA256);
     EXPECT_GT(providerCalls, 0) << "the control must reach activation, or the assertion above proves nothing";
 }
@@ -1208,14 +1328,14 @@ TEST(OpenscOperations, PssInputThatIsNotItsHashsDigestIsRefusedBeforeAnyChannelW
     });
 
     for (const std::size_t wrong : {std::size_t{31}, std::size_t{33}, std::size_t{20}}) {
-        const auto refused = h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(wrong, 0xAB),
+        const auto refused = h.plugin->sign(*live.session, KeyId{}, std::vector<std::uint8_t>(wrong, 0xAB),
                                             LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256);
         EXPECT_EQ(refused.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
         EXPECT_EQ(providerCalls, 0) << "no channel activation for " << wrong << " bytes under SHA-256";
     }
 
     // Control: the same session does activate for a SHA-256 digest.
-    (void)h.plugin->sign(*live.session, 0x47, std::vector<std::uint8_t>(32, 0xAB),
+    (void)h.plugin->sign(*live.session, KeyId{}, std::vector<std::uint8_t>(32, 0xAB),
                          LibreSCRS::Plugin::SignMechanism::RSA_PSS_SHA256);
     EXPECT_GT(providerCalls, 0) << "the control must reach activation, or the assertions above prove nothing";
 }
@@ -1390,39 +1510,125 @@ TEST(OpenscPluginContextDeathTest, ASessionThatOutlivesItsPluginStopsTheProcess)
 
 // ── EC surface: mechanism-family key filter, lengths, family mapping ───────
 
-TEST(OpenscEcSurface, ReferenceCollisionResolvesByMechanismFamily)
+// A key is asked for by its identity, and the mechanism must be of the key's
+// family: an EC key signs no RSA mechanism and an RSA key no ECDSA one, an RSA
+// key agrees no ECDH secret and an EC key decrypts nothing. Neither reaches
+// the PIN or the card -- the session here has no card to reach.
+TEST(OpenscEcSurface, KeyOfAnotherFamilyThanTheMechanismIsRefused)
 {
-    // Same key reference on an RSA and an EC key (references are only
-    // unique within a family on some cards); three objects, the target in
-    // the MIDDLE, so a first-match or off-by-one bug cannot pass.
-    sc_pkcs15_prkey_info_t rsaOther{};
-    rsaOther.key_reference = 0x46;
-    rsaOther.modulus_length = 3072;
-    sc_pkcs15_object_t rsaOtherObj{};
-    rsaOtherObj.type = SC_PKCS15_TYPE_PRKEY_RSA;
-    rsaOtherObj.data = &rsaOther;
-
+    using LibreSCRS::Plugin::DecipherMechanism;
+    using LibreSCRS::Plugin::SignMechanism;
     sc_pkcs15_prkey_info_t ecInfo{};
-    ecInfo.key_reference = 0x47;
     ecInfo.field_length = 384;
+    ecInfo.usage = SC_PKCS15_PRKEY_USAGE_SIGN | SC_PKCS15_PRKEY_USAGE_DERIVE;
     sc_pkcs15_object_t ecObj{};
     ecObj.type = SC_PKCS15_TYPE_PRKEY_EC;
     ecObj.data = &ecInfo;
-
     sc_pkcs15_prkey_info_t rsaInfo{};
-    rsaInfo.key_reference = 0x47;
-    rsaInfo.modulus_length = 3072;
+    rsaInfo.modulus_length = 2048;
+    rsaInfo.usage = SC_PKCS15_PRKEY_USAGE_SIGN | SC_PKCS15_PRKEY_USAGE_DECRYPT;
     sc_pkcs15_object_t rsaObj{};
     rsaObj.type = SC_PKCS15_TYPE_PRKEY_RSA;
     rsaObj.data = &rsaInfo;
 
-    sc_pkcs15_object_t* objs[] = {&rsaOtherObj, &ecObj, &rsaObj};
+    // Each row says of its key what the key's usage above says.
+    KeyData ecRow = pinRow();
+    ecRow.id.bytes.fill(0xEC);
+    ecRow.publicKey = {0x30, 0x00};
+    ecRow.canDerive = true;
+    KeyData rsaRow = pinRow();
+    rsaRow.id.bytes.fill(0x5A);
+    rsaRow.publicKey = {0x30, 0x00};
+    rsaRow.canDecipher = true;
+    OpenSCSession session;
+    session.keyTable = LibreSCRS::Plugin::Internal::PairingTable{{ecRow, rsaRow}, {0, 1}, {}};
+    session.keyObjects = {&ecObj, &rsaObj};
 
-    EXPECT_EQ(LibreSCRS::OpenSc::selectKeyByReferenceAndType(objs, 3, 0x47, SC_PKCS15_TYPE_PRKEY_EC), &ecObj);
-    EXPECT_EQ(LibreSCRS::OpenSc::selectKeyByReferenceAndType(objs, 3, 0x47, SC_PKCS15_TYPE_PRKEY_RSA), &rsaObj);
-    EXPECT_EQ(LibreSCRS::OpenSc::selectKeyByReferenceAndType(objs, 3, 0x46, SC_PKCS15_TYPE_PRKEY_RSA), &rsaOtherObj);
-    EXPECT_EQ(LibreSCRS::OpenSc::selectKeyByReferenceAndType(objs, 3, 0x46, SC_PKCS15_TYPE_PRKEY_EC), nullptr);
-    EXPECT_EQ(LibreSCRS::OpenSc::selectKeyByReferenceAndType(objs, 3, 0x48, SC_PKCS15_TYPE_PRKEY_EC), nullptr);
+    const std::vector<std::uint8_t> hash(48, 0x11);
+    LibreSCRS::Plugin::SignResult signature;
+    auto run = LibreSCRS::OpenSc::signWithKey(session, ecRow.id, SignMechanism::RSA_PKCS, hash, signature);
+    EXPECT_FALSE(signature.ok());
+    EXPECT_FALSE(run.refusedPin.has_value());
+    EXPECT_TRUE(run.publicKey.empty()) << "an EC key was taken for an RSA mechanism";
+    run = LibreSCRS::OpenSc::signWithKey(session, rsaRow.id, SignMechanism::ECDSA_SHA384, hash, signature);
+    EXPECT_FALSE(signature.ok());
+    EXPECT_TRUE(run.publicKey.empty()) << "an RSA key was taken for an ECDSA mechanism";
+
+    // Control: with the mechanism of its family each key is taken -- and then
+    // stopped where the bound-key path stops a per-operation key with nothing
+    // deposited, which is past the family check.
+    ecObj.user_consent = 1;
+    rsaObj.user_consent = 1;
+    run = LibreSCRS::OpenSc::signWithKey(session, ecRow.id, SignMechanism::ECDSA_SHA384, hash, signature);
+    EXPECT_FALSE(run.publicKey.empty());
+    EXPECT_TRUE(run.refusedPin.has_value());
+    run = LibreSCRS::OpenSc::signWithKey(session, rsaRow.id, SignMechanism::RSA_PKCS, hash, signature);
+    EXPECT_FALSE(run.publicKey.empty());
+    EXPECT_TRUE(run.refusedPin.has_value());
+
+    // Decipher: the per-operation refusal is again the mark of a key taken.
+    LibreSCRS::Plugin::DecipherResult plain;
+    std::vector<std::uint8_t> point(97, 0x3C);
+    point[0] = 0x04;
+    EXPECT_FALSE(
+        LibreSCRS::OpenSc::decipherWithKey(session, rsaRow.id, DecipherMechanism::ECDH_RAW, point, plain).has_value())
+        << "an RSA key was taken for key agreement";
+    EXPECT_FALSE(LibreSCRS::OpenSc::decipherWithKey(session, ecRow.id, DecipherMechanism::RSA_PKCS1_V15, point, plain)
+                     .has_value())
+        << "an EC key was taken for RSA decryption";
+    EXPECT_FALSE(plain.ok());
+    EXPECT_TRUE(LibreSCRS::OpenSc::decipherWithKey(session, rsaRow.id, DecipherMechanism::RSA_PKCS1_V15,
+                                                   std::vector<std::uint8_t>(256, 0x01), plain)
+                    .has_value());
+}
+
+// An identity names a key only when exactly one key of the table carries it
+// and that key's protection is known. Anything else is refused -- by the
+// table the session keeps, before any channel, and again where the key is
+// resolved.
+TEST(OpenscEcSurface, IdentityThatNamesNoSingleKnownKeyIsRefused)
+{
+    using LibreSCRS::Plugin::SignMechanism;
+    sc_pkcs15_prkey_info_t info{};
+    info.modulus_length = 2048;
+    info.usage = SC_PKCS15_PRKEY_USAGE_SIGN;
+    sc_pkcs15_object_t object{};
+    object.type = SC_PKCS15_TYPE_PRKEY_RSA;
+    object.user_consent = 1; // so that a key taken is seen: refused for its PIN
+    object.data = &info;
+
+    KeyData known = pinRow();
+    known.id.bytes.fill(0x01);
+    known.publicKey = {0x30, 0x00};
+    KeyData twin = known;
+    KeyData unknown = unknownRow();
+    unknown.id.bytes.fill(0x02);
+    unknown.publicKey = {0x30, 0x00};
+    KeyId absent;
+    absent.bytes.fill(0x7F);
+
+    OpenSCSession session;
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(session, absent)) << "no table kept: the card has to be read";
+    session.keyTable = LibreSCRS::Plugin::Internal::PairingTable{{known, unknown}, {0, 1}, {}};
+    session.keyObjects = {&object, &object};
+    const std::vector<std::uint8_t> digestInfo(51, 0x11);
+    const auto taken = [&](const KeyId& id) {
+        LibreSCRS::Plugin::SignResult result;
+        const auto run = LibreSCRS::OpenSc::signWithKey(session, id, SignMechanism::RSA_PKCS, digestInfo, result);
+        EXPECT_FALSE(result.ok());
+        return run.refusedPin.has_value();
+    };
+
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(session, known.id));
+    EXPECT_TRUE(taken(known.id)) << "control: the one known key is taken";
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(session, absent));
+    EXPECT_FALSE(taken(absent));
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(session, unknown.id));
+    EXPECT_FALSE(taken(unknown.id)) << "a key whose PIN is unknown ran";
+
+    session.keyTable = LibreSCRS::Plugin::Internal::PairingTable{{known, twin}, {0, 1}, {}};
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(session, known.id));
+    EXPECT_FALSE(taken(known.id)) << "one of two keys under one identity was guessed";
 }
 
 TEST(OpenscEcSurface, EcdsaSignatureLengthIsTwiceCeilFieldBytes)
@@ -1555,9 +1761,9 @@ TEST(OpenscEcdh, EcdhRawIsNotRefusedAsAnUnknownMechanism)
     using LibreSCRS::Plugin::DecipherResultOutcome;
     const auto point = uncompressedPoint(48);
 
-    EXPECT_EQ(h.plugin->decipher(*session, 0x01, point, DecipherMechanism::ECDH_RAW).outcome,
+    EXPECT_EQ(h.plugin->decipher(*session, KeyId{}, point, DecipherMechanism::ECDH_RAW).outcome,
               DecipherResultOutcome::PluginError);
-    EXPECT_EQ(h.plugin->decipher(*session, 0x01, point, static_cast<DecipherMechanism>(0x7F)).outcome,
+    EXPECT_EQ(h.plugin->decipher(*session, KeyId{}, point, static_cast<DecipherMechanism>(0x7F)).outcome,
               DecipherResultOutcome::NotImplemented)
         << "a mechanism this plugin does not know";
 }
@@ -1595,7 +1801,7 @@ TEST(OpenscEcdh, DerivesWithCdhRawIntoAFieldWideBuffer)
     LibreSCRS::Plugin::DecipherResult result;
 
     const auto refused =
-        LibreSCRS::OpenSc::deriveEcdhBound(session, key.object, kCardEcdh, point, result,
+        LibreSCRS::OpenSc::deriveEcdhBound(session, pinRow(), key.object, kCardEcdh, point, result,
                                            [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength,
                                                std::uint8_t* out, std::size_t* outLength) {
                                                seenFlags = flags;
@@ -1629,13 +1835,14 @@ TEST(OpenscEcdh, BadPointOrUnknownFieldNeverReachesTheCard)
     compressed[0] = 0x02;
     LibreSCRS::Plugin::DecipherResult result;
     EXPECT_FALSE(
-        LibreSCRS::OpenSc::deriveEcdhBound(session, key.object, kCardEcdh, compressed, result, derive).has_value());
+        LibreSCRS::OpenSc::deriveEcdhBound(session, pinRow(), key.object, kCardEcdh, compressed, result, derive)
+            .has_value());
     EXPECT_FALSE(called);
     EXPECT_FALSE(result.ok());
 
     EcKeyObject unknownField(0);
-    EXPECT_FALSE(LibreSCRS::OpenSc::deriveEcdhBound(session, unknownField.object, kCardEcdh, uncompressedPoint(48),
-                                                    result, derive)
+    EXPECT_FALSE(LibreSCRS::OpenSc::deriveEcdhBound(session, pinRow(), unknownField.object, kCardEcdh,
+                                                    uncompressedPoint(48), result, derive)
                      .has_value());
     EXPECT_FALSE(called) << "no field length: refused before the card";
     EXPECT_FALSE(result.ok());
@@ -1656,7 +1863,7 @@ TEST(OpenscEcdh, SizeQueryOrShortSecretIsNeverOk)
         OpenSCSession session;
         LibreSCRS::Plugin::DecipherResult result;
         (void)LibreSCRS::OpenSc::deriveEcdhBound(
-            session, key.object, kCardEcdh, uncompressedPoint(48), result,
+            session, pinRow(), key.object, kCardEcdh, uncompressedPoint(48), result,
             [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t* outLength) {
                 *outLength = answer.length;
                 return answer.rc;
@@ -1674,7 +1881,7 @@ TEST(OpenscEcdh, PerOperationKeyWithoutAPinNeverDerives)
     LibreSCRS::Plugin::DecipherResult result;
 
     const auto refused = LibreSCRS::OpenSc::deriveEcdhBound(
-        session, key.object, kCardEcdh, uncompressedPoint(48), result,
+        session, pinRow(), key.object, kCardEcdh, uncompressedPoint(48), result,
         [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t*) {
             called = true;
             return 48;
@@ -1697,7 +1904,7 @@ TEST(OpenscEcdh, DeriveRunsInsideTheCardTransaction)
 
     (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& s) {
         (void)LibreSCRS::OpenSc::deriveEcdhBound(
-            s, key.object, kCardEcdh, uncompressedPoint(48), result,
+            s, pinRow(), key.object, kCardEcdh, uncompressedPoint(48), result,
             [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t* out, std::size_t* outLength) {
                 held = f.conn.isTransactionHeld();
                 std::fill_n(out, *outLength, std::uint8_t{0x5A});
@@ -1725,19 +1932,150 @@ TEST(OpenscEcdh, KeyTheCardCannotDeriveWithNeverReachesThePin)
 
     EcKeyObject signOnly(384, /*userConsent=*/1);
     signOnly.info.usage = SC_PKCS15_PRKEY_USAGE_SIGN;
-    EXPECT_FALSE(
-        LibreSCRS::OpenSc::deriveEcdhBound(session, signOnly.object, kCardEcdh, uncompressedPoint(48), result, derive)
-            .has_value())
+    EXPECT_FALSE(LibreSCRS::OpenSc::deriveEcdhBound(session, pinRow(), signOnly.object, kCardEcdh,
+                                                    uncompressedPoint(48), result, derive)
+                     .has_value())
         << "no derive bit";
 
     EcKeyObject key(384, /*userConsent=*/1);
-    EXPECT_FALSE(LibreSCRS::OpenSc::deriveEcdhBound(session, key.object, SC_ALGORITHM_ECDSA_RAW, uncompressedPoint(48),
-                                                    result, derive)
+    EXPECT_FALSE(LibreSCRS::OpenSc::deriveEcdhBound(session, pinRow(), key.object, SC_ALGORITHM_ECDSA_RAW,
+                                                    uncompressedPoint(48), result, derive)
                      .has_value())
         << "no raw ECDH on the card";
 
     EXPECT_FALSE(called);
     EXPECT_FALSE(result.ok());
+}
+
+namespace {
+
+/// One EC key of a card whose driver agrees keys over the key's field, in a
+/// session whose table row for it is made as the plugin makes it. A PIN
+/// object guards the key, and the session's PKCS#15 binding holds no object:
+/// a key taken as far as its PIN is refused there, for a PIN not found.
+/// Nothing stands behind the card, so nothing can be sent to it.
+struct EcKeySession
+{
+    explicit EcKeySession(unsigned int usage) : key(384)
+    {
+        key.info.usage = usage;
+        key.object.auth_id.len = 1;
+        key.object.auth_id.value[0] = 0x01;
+        pinInfo.auth_id = key.object.auth_id;
+        pinObject.type = SC_PKCS15_TYPE_AUTH_PIN;
+        pinObject.data = &pinInfo;
+        algorithm.algorithm = SC_ALGORITHM_EC;
+        algorithm.key_length = 384;
+        algorithm.flags = SC_ALGORITHM_ECDSA_RAW | SC_ALGORITHM_ECDH_CDH_RAW;
+        card.algorithms = &algorithm;
+        card.algorithm_count = 1;
+        cardEcFlags = LibreSCRS::OpenSc::ecAlgorithmFlags(&card, 384);
+        const LibreSCRS::OpenSc::PinTableRow pins[]{{rowPin(), &pinObject}};
+        row = LibreSCRS::OpenSc::keyPolicyOf(key.object, pins, cardEcFlags, /*cardRsaFlags=*/0);
+        row.id.bytes.fill(0xEC);
+        row.publicKey = {0x30, 0x00};
+        session.card = &card;
+        session.p15card = &noObjects;
+        session.keyTable = LibreSCRS::Plugin::Internal::PairingTable{{row}, {0}, {}};
+        session.keyObjects = {&key.object};
+    }
+    ~EcKeySession()
+    {
+        // Not bindings of OpenSC's: nothing to unbind at teardown.
+        session.card = nullptr;
+        session.p15card = nullptr;
+    }
+    EcKeySession(const EcKeySession&) = delete;
+    EcKeySession& operator=(const EcKeySession&) = delete;
+
+    EcKeyObject key;
+    sc_pkcs15_auth_info_t pinInfo{};
+    sc_pkcs15_object_t pinObject{};
+    sc_algorithm_info_t algorithm{};
+    sc_card_t card{};
+    sc_pkcs15_card_t noObjects{};
+    unsigned long cardEcFlags = 0;
+    KeyData row;
+    OpenSCSession session;
+};
+
+} // namespace
+
+// A key the card lets sign and nothing else is described as one that agrees
+// on no key, and never does: by the table the session keeps, before any
+// channel, and again where the key is resolved, before its PIN is looked for.
+// The PIN deposited for it stays where it was.
+TEST(OpenscEcdh, KeyWithoutADeriveUsageNeverDerives)
+{
+    using LibreSCRS::OpenSc::KeyOperation;
+    using LibreSCRS::Plugin::DecipherMechanism;
+    EcKeySession card(SC_PKCS15_PRKEY_USAGE_SIGN);
+    ASSERT_EQ(card.row.protection, KeyProtection::Pin);
+    ASSERT_TRUE(card.row.pin.has_value());
+    EXPECT_FALSE(card.row.canDerive);
+    EXPECT_TRUE(card.row.canSign);
+    card.session.pinDeposits.insert_or_assign(*card.row.pin, somePin());
+
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(card.session, card.row.id, KeyOperation::Derive));
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(card.session, card.row.id, KeyOperation::Sign));
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(card.session, card.row.id))
+        << "the key is there, and its PIN known";
+
+    LibreSCRS::Plugin::DecipherResult result;
+    EXPECT_FALSE(LibreSCRS::OpenSc::decipherWithKey(card.session, card.row.id, DecipherMechanism::ECDH_RAW,
+                                                    uncompressedPoint(48), result)
+                     .has_value())
+        << "the key was taken as far as its PIN";
+    EXPECT_FALSE(result.ok());
+
+    // The row the host was shown decides: a key object that by itself would
+    // pass is refused all the same, and no PIN is looked for.
+    card.key.info.usage |= SC_PKCS15_PRKEY_USAGE_DERIVE;
+    ASSERT_TRUE(LibreSCRS::OpenSc::canDeriveWith(card.key.object, card.cardEcFlags));
+    EXPECT_FALSE(LibreSCRS::OpenSc::decipherWithKey(card.session, card.row.id, DecipherMechanism::ECDH_RAW,
+                                                    uncompressedPoint(48), result)
+                     .has_value())
+        << "the key was taken as far as its PIN";
+    EXPECT_FALSE(result.ok());
+
+    ASSERT_EQ(card.session.pinDeposits.size(), 1U);
+    EXPECT_EQ(card.session.pinDeposits.at(*card.row.pin).view(), somePin().view());
+}
+
+// Control: the derive bit alone makes a key that agrees on a key -- and one
+// that does not sign.
+TEST(OpenscEcdh, KeyWithOnlyADeriveUsageDerives)
+{
+    using LibreSCRS::OpenSc::KeyOperation;
+    using LibreSCRS::Plugin::DecipherMechanism;
+    EcKeySession card(SC_PKCS15_PRKEY_USAGE_DERIVE);
+    ASSERT_TRUE(card.row.pin.has_value());
+    EXPECT_TRUE(card.row.canDerive);
+    EXPECT_FALSE(card.row.canSign);
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(card.session, card.row.id, KeyOperation::Derive));
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(card.session, card.row.id, KeyOperation::Sign));
+
+    // With its row the key derives.
+    LibreSCRS::Plugin::DecipherResult result;
+    const auto refused = LibreSCRS::OpenSc::deriveEcdhBound(
+        card.session, card.row, card.key.object, card.cardEcFlags, uncompressedPoint(48), result,
+        [](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t* out, std::size_t* outLength) {
+            std::fill_n(out, 48, std::uint8_t{0xC3});
+            *outLength = 48;
+            return 48;
+        });
+    EXPECT_FALSE(refused.has_value());
+    ASSERT_EQ(result.outcome, LibreSCRS::Plugin::DecipherResultOutcome::Ok);
+    EXPECT_EQ(result.plaintext, std::vector<std::uint8_t>(48, 0xC3));
+
+    // And by its identity it is taken as far as its PIN, which this card has
+    // no object for.
+    card.session.pinDeposits.insert_or_assign(*card.row.pin, somePin());
+    LibreSCRS::Plugin::DecipherResult taken;
+    EXPECT_TRUE(LibreSCRS::OpenSc::decipherWithKey(card.session, card.row.id, DecipherMechanism::ECDH_RAW,
+                                                   uncompressedPoint(48), taken)
+                    .has_value());
+    EXPECT_FALSE(taken.ok());
 }
 
 // ── RSA: every PKCS#1 v1.5 mechanism the module's slot signs ─────────────
@@ -1775,7 +2113,7 @@ TEST(OpenscRsa, RawMessageMechanismsAreNotRefusedAsUnknown)
     for (const auto mechanism :
          {SignMechanism::RSA_SHA1, SignMechanism::RSA_SHA256, SignMechanism::RSA_SHA384, SignMechanism::RSA_SHA512}) {
         SCOPED_TRACE(static_cast<int>(mechanism));
-        EXPECT_EQ(h.plugin->sign(*session, 0x01, message, mechanism).outcome, SignResultOutcome::PluginError);
+        EXPECT_EQ(h.plugin->sign(*session, KeyId{}, message, mechanism).outcome, SignResultOutcome::PluginError);
     }
     // RSASSA-PSS is signed too; its input is the digest of its hash.
     for (const auto mechanism :
@@ -1783,9 +2121,9 @@ TEST(OpenscRsa, RawMessageMechanismsAreNotRefusedAsUnknown)
         SCOPED_TRACE(static_cast<int>(mechanism));
         const std::vector<std::uint8_t> digest(LibreSCRS::Plugin::Internal::rsaPssDigestLength(mechanism).value(),
                                                0xAB);
-        EXPECT_EQ(h.plugin->sign(*session, 0x01, digest, mechanism).outcome, SignResultOutcome::PluginError);
+        EXPECT_EQ(h.plugin->sign(*session, KeyId{}, digest, mechanism).outcome, SignResultOutcome::PluginError);
     }
-    EXPECT_EQ(h.plugin->sign(*session, 0x01, message, static_cast<SignMechanism>(0x7F)).outcome,
+    EXPECT_EQ(h.plugin->sign(*session, KeyId{}, message, static_cast<SignMechanism>(0x7F)).outcome,
               SignResultOutcome::NotImplemented)
         << "a mechanism this plugin does not know";
 }
@@ -1817,7 +2155,7 @@ TEST(OpenscRsa, RawMessageReachesTheCardAsTheDigestInfoOverItsHash)
         std::size_t seenCapacity = 0;
         LibreSCRS::Plugin::SignResult result;
 
-        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, kCardRsaRaw, c.mechanism, message, result,
+        (void)LibreSCRS::OpenSc::signRsaBound(session, pinRow(), key.object, kCardRsaRaw, c.mechanism, message, result,
                                               [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength,
                                                   std::uint8_t* out, std::size_t outLength) {
                                                   seenFlags = flags;
@@ -1877,7 +2215,7 @@ TEST(OpenscRsaPss, DigestReachesTheCardUnchangedWithThePssFlagsOfItsHash)
         std::size_t seenCapacity = 0;
         LibreSCRS::Plugin::SignResult result;
 
-        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, kCardRsaRaw, c.mechanism, digest, result,
+        (void)LibreSCRS::OpenSc::signRsaBound(session, pinRow(), key.object, kCardRsaRaw, c.mechanism, digest, result,
                                               [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength,
                                                   std::uint8_t* out, std::size_t outLength) {
                                                   seenFlags = flags;
@@ -1908,8 +2246,8 @@ TEST(OpenscRsaPss, WhatCannotBeSignedNeverReachesThePinOrTheCard)
     const auto sign = [&](const RsaKeyObject& key, unsigned long cardRsaFlags, SignMechanism mechanism,
                           std::size_t inputBytes) {
         called = false; // each refusal is judged on its own
-        (void)LibreSCRS::OpenSc::signRsaBound(session, key.object, cardRsaFlags, mechanism, countingDigest(inputBytes),
-                                              result, compute);
+        (void)LibreSCRS::OpenSc::signRsaBound(session, pinRow(), key.object, cardRsaFlags, mechanism,
+                                              countingDigest(inputBytes), result, compute);
     };
 
     RsaKeyObject key(2048);
@@ -2087,7 +2425,7 @@ TEST(OpenscRsaDecipher, DecryptsWithType02PaddingIntoABlockSizedBuffer)
     LibreSCRS::Plugin::DecipherResult result;
 
     const auto refused =
-        LibreSCRS::OpenSc::decipherRsaBound(session, key.object, ciphertext, result,
+        LibreSCRS::OpenSc::decipherRsaBound(session, pinRow(), key.object, ciphertext, result,
                                             [&](unsigned long flags, const std::uint8_t* in, std::size_t inLength,
                                                 std::uint8_t* out, std::size_t outLength) {
                                                 seenFlags = flags;
@@ -2119,7 +2457,7 @@ TEST(OpenscRsaDecipher, KeyWithoutAModulusNeverReachesThePinOrTheCard)
     LibreSCRS::Plugin::DecipherResult result;
 
     const auto refused = LibreSCRS::OpenSc::decipherRsaBound(
-        session, key.object, std::vector<std::uint8_t>(256, 0x6B), result,
+        session, pinRow(), key.object, std::vector<std::uint8_t>(256, 0x6B), result,
         [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) {
             called = true;
             return 0;
@@ -2138,7 +2476,7 @@ TEST(OpenscRsaDecipher, AnErrorOrACountTheBufferCannotHoldIsNeverOk)
         OpenSCSession session;
         LibreSCRS::Plugin::DecipherResult result;
         (void)LibreSCRS::OpenSc::decipherRsaBound(
-            session, key.object, std::vector<std::uint8_t>(256, 0x6B), result,
+            session, pinRow(), key.object, std::vector<std::uint8_t>(256, 0x6B), result,
             [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) { return answer; });
         EXPECT_FALSE(result.ok());
         EXPECT_TRUE(result.plaintext.empty());
@@ -2154,7 +2492,7 @@ TEST(OpenscRsaDecipher, PerOperationKeyWithoutAPinNeverDeciphers)
     LibreSCRS::Plugin::DecipherResult result;
 
     const auto refused = LibreSCRS::OpenSc::decipherRsaBound(
-        session, key.object, std::vector<std::uint8_t>(256, 0x6B), result,
+        session, pinRow(), key.object, std::vector<std::uint8_t>(256, 0x6B), result,
         [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) {
             called = true;
             return 16;
@@ -2176,12 +2514,13 @@ TEST(OpenscEcdsa, UnknownFieldLengthOrNonHashNeverSigns)
     LibreSCRS::Plugin::SignResult result;
 
     EcKeyObject unknownField(0);
-    (void)LibreSCRS::OpenSc::signEcdsaBound(session, unknownField.object, std::vector<std::uint8_t>(48, 0x01), result,
-                                            compute);
+    (void)LibreSCRS::OpenSc::signEcdsaBound(session, pinRow(), unknownField.object, std::vector<std::uint8_t>(48, 0x01),
+                                            result, compute);
     EXPECT_FALSE(called) << "the buffer would be empty";
 
     EcKeyObject key(384);
-    (void)LibreSCRS::OpenSc::signEcdsaBound(session, key.object, std::vector<std::uint8_t>(20, 0x01), result, compute);
+    (void)LibreSCRS::OpenSc::signEcdsaBound(session, pinRow(), key.object, std::vector<std::uint8_t>(20, 0x01), result,
+                                            compute);
     EXPECT_FALSE(called) << "a SHA-1 length is no ECDSA_SHA* input";
     EXPECT_FALSE(result.ok());
 }
@@ -2195,7 +2534,7 @@ TEST(OpenscEcdsa, SignsTheHashIntoAFixedWidthBuffer)
     LibreSCRS::Plugin::SignResult result;
 
     (void)LibreSCRS::OpenSc::signEcdsaBound(
-        session, key.object, std::vector<std::uint8_t>(48, 0x01), result,
+        session, pinRow(), key.object, std::vector<std::uint8_t>(48, 0x01), result,
         [&](unsigned long flags, const std::uint8_t*, std::size_t, std::uint8_t* out, std::size_t outLength) {
             seenFlags = flags;
             seenCapacity = outLength;
@@ -2222,7 +2561,7 @@ TEST(OpenscEcdsa, SignatureOfAnotherLengthIsNeverOk)
         LibreSCRS::Plugin::SignResult result;
 
         (void)LibreSCRS::OpenSc::signEcdsaBound(
-            session, key.object, std::vector<std::uint8_t>(48, 0x01), result,
+            session, pinRow(), key.object, std::vector<std::uint8_t>(48, 0x01), result,
             [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t* out, std::size_t outLength) {
                 std::fill_n(out, outLength, std::uint8_t{0x77});
                 return rc;
@@ -2240,7 +2579,7 @@ TEST(OpenscEcdsa, ZeroReturnOverAFilledBufferIsTheSignature)
     LibreSCRS::Plugin::SignResult result;
 
     (void)LibreSCRS::OpenSc::signEcdsaBound(
-        session, key.object, std::vector<std::uint8_t>(48, 0x01), result,
+        session, pinRow(), key.object, std::vector<std::uint8_t>(48, 0x01), result,
         [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t* out, std::size_t outLength) {
             std::fill_n(out, outLength, std::uint8_t{0x77});
             return 0;
@@ -2268,7 +2607,7 @@ TEST(OpenscEcdsa, HalfTheDriverDidNotWriteIsNeverASignature)
         LibreSCRS::Plugin::SignResult result;
 
         (void)LibreSCRS::OpenSc::signEcdsaBound(
-            session, key.object, std::vector<std::uint8_t>(48, 0x01), result,
+            session, pinRow(), key.object, std::vector<std::uint8_t>(48, 0x01), result,
             [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t* out, std::size_t) {
                 std::fill_n(out + answer.from, answer.count, std::uint8_t{0x77});
                 return answer.rc;
@@ -2411,7 +2750,7 @@ TEST(OpenscSrbeidConsent, SigningKeyDoesNotRunWithoutADepositedPin)
     LibreSCRS::OpenSc::supplementSrbeidSigningConsent(b.p15);
     OpenSCSession session;
     int operated = 0;
-    const auto refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, sig, [&] { ++operated; });
+    const auto refused = LibreSCRS::OpenSc::verifyDepositedPinThenRun(session, pinRow(), sig, [&] { ++operated; });
     EXPECT_EQ(operated, 0);
     EXPECT_TRUE(refused.has_value());
 }
@@ -2499,16 +2838,90 @@ public:
             cmap[rec * 86 + 85] = 0x08;
         }
         files[kCmapFid] = cmap;
-        // CardEdge certificate file: 2-byte little-endian length, then the DER.
-        std::vector<std::uint8_t> certFile{static_cast<std::uint8_t>(sizeof kCardEdgeCertDer & 0xFF),
-                                           static_cast<std::uint8_t>(sizeof kCardEdgeCertDer >> 8)};
-        certFile.insert(certFile.end(), std::begin(kCardEdgeCertDer), std::end(kCardEdgeCertDer));
-        files[kKxcFid] = certFile;
-        files[kKscFid] = certFile;
+        files[kKxcFid] = certFileOf(kCardEdgeCertDer);
+        files[kKscFid] = certFileOf(kCardEdgeCertDer);
+    }
+
+    /// The key file of the key-exchange key (container 0) and of the
+    /// signature key (container 1), as MANAGE SECURITY ENVIRONMENT names them.
+    static constexpr std::uint16_t kKeyExchangeKeyFid = 0x6005;
+    static constexpr std::uint16_t kSignatureKeyFid = 0x6019;
+
+    /// Replaces the certificate of the signature key (container 1).
+    void setSigningCertificate(std::span<const std::uint8_t> der)
+    {
+        files[kKscFid] = certFileOf(der);
+    }
+
+    /// Replaces the certificate of the key-exchange key (container 0).
+    void setKeyExchangeCertificate(std::span<const std::uint8_t> der)
+    {
+        files[kKxcFid] = certFileOf(der);
+    }
+
+    /// The private key (borrowed) the card holds in the key file @p keyFid.
+    /// With one set, the card takes MANAGE SECURITY ENVIRONMENT and answers
+    /// PERFORM SECURITY OPERATION with what that key makes of the input: the
+    /// PKCS#1 v1.5 signature of a DigestInfo it pads (algorithm 0x02), or
+    /// the raw private-key operation on a block (algorithm 0x00).
+    void setKey(std::uint16_t keyFid, const LibreSCRS::TestSupport::RsaTestKey* key)
+    {
+        keys[keyFid] = key;
+    }
+
+    /// The PIN a VERIFY carrying one is accepted for; any other value is
+    /// refused (63C2). Unset, VERIFY is answered as every other command the
+    /// script does not know.
+    std::optional<std::string> acceptedPin;
+    /// Answer a signature as a number: without its leading zero bytes.
+    bool dropsLeadingZeros = false;
+    /// Every command the card saw, in order.
+    std::vector<APDUCommand> log;
+    /// The key file the last MANAGE SECURITY ENVIRONMENT named.
+    std::uint16_t chosenKey = 0;
+    /// How long the last PERFORM SECURITY OPERATION answer was.
+    std::size_t lastReplyLength = 0;
+
+    [[nodiscard]] std::size_t count(bool (*matches)(const APDUCommand&)) const
+    {
+        return static_cast<std::size_t>(std::count_if(log.begin(), log.end(), matches));
     }
 
     APDUResponse operator()(const APDUCommand& cmd)
     {
+        log.push_back(cmd);
+        if (cmd.ins == 0x20 && !cmd.data.empty() && acceptedPin) { // VERIFY carrying a PIN, zero-padded
+            std::string presented(cmd.data.begin(), cmd.data.end());
+            while (!presented.empty() && presented.back() == '\0')
+                presented.pop_back();
+            return presented == *acceptedPin ? sw(0x90, 0x00) : sw(0x63, 0xC2);
+        }
+        if (cmd.ins == 0x22 && cmd.p1 == 0x41 && cmd.data.size() == 7 && !keys.empty()) { // MSE SET
+            algorithm = cmd.data[2];
+            chosenKey = static_cast<std::uint16_t>((cmd.data[5] << 8) | cmd.data[6]);
+            return keys.contains(chosenKey) ? sw(0x90, 0x00) : sw(0x6A, 0x88);
+        }
+        if (cmd.ins == 0x2A && !keys.empty()) { // PSO
+            const auto key = keys.find(chosenKey);
+            if (key == keys.end())
+                return sw(0x69, 0x85);
+            std::vector<std::uint8_t> reply;
+            if (algorithm == 0x02) {
+                reply = key->second->signPkcs1(nullptr, cmd.data);
+            } else {
+                // A whole block does not fit a short command: its first byte rides in P2.
+                std::vector<std::uint8_t> block(cmd.data);
+                if (block.size() == 255)
+                    block.insert(block.begin(), cmd.p2);
+                reply = rawRsaPrivate(key->second->key.get(), block);
+            }
+            if (reply.empty())
+                return sw(0x6A, 0x80);
+            while (dropsLeadingZeros && reply.size() > 1 && reply.front() == 0x00)
+                reply.erase(reply.begin());
+            lastReplyLength = reply.size();
+            return sw(0x90, 0x00, std::move(reply));
+        }
         if (cmd.ins == 0xA4 && cmd.p1 == 0x04)
             return sw(0x90, 0x00); // SELECT applet by AID
         if (cmd.ins == 0xA4 && cmd.p1 == 0x00 && cmd.data.size() == 2) {
@@ -2544,6 +2957,15 @@ private:
     static constexpr std::uint16_t kKxcFid = 0x7003;
     static constexpr std::uint16_t kKscFid = 0x7004;
 
+    // CardEdge certificate file: 2-byte little-endian length, then the DER.
+    static std::vector<std::uint8_t> certFileOf(std::span<const std::uint8_t> der)
+    {
+        std::vector<std::uint8_t> file{static_cast<std::uint8_t>(der.size() & 0xFF),
+                                       static_cast<std::uint8_t>(der.size() >> 8)};
+        file.insert(file.end(), der.begin(), der.end());
+        return file;
+    }
+
     static void appendEntry(std::vector<std::uint8_t>& dir, const char* name, std::uint16_t fid, bool isDir)
     {
         std::string padded(name);
@@ -2556,8 +2978,25 @@ private:
     }
 
     std::map<std::uint16_t, std::vector<std::uint8_t>> files;
+    std::map<std::uint16_t, const LibreSCRS::TestSupport::RsaTestKey*> keys;
+    std::uint8_t algorithm = 0;
     std::uint16_t selected = 0;
 };
+
+bool carriesAPin(const APDUCommand& cmd)
+{
+    return cmd.ins == 0x20 && !cmd.data.empty();
+}
+
+bool isManageSecurityEnvironment(const APDUCommand& cmd)
+{
+    return cmd.ins == 0x22;
+}
+
+bool isSecurityOperation(const APDUCommand& cmd)
+{
+    return cmd.ins == 0x2A;
+}
 
 /// ISO 7816-4 short APDU (cases 1-4) back into the typed command the script reads.
 APDUCommand parseShortApdu(std::span<const std::uint8_t> b)
@@ -2598,8 +3037,13 @@ struct BoundCardEdge
         s->bridge->data.conn = &conn;
         s->bridge->readerName = s->readerName;
         LibreSCRS::OpenSc::Bridge::initBridgeReader(ctx, *s->bridge, atr);
-        if (!bindNow)
-            return;
+        if (bindNow)
+            bind();
+    }
+
+    /// Binds the scripted card as it stands now.
+    void bind()
+    {
         // The bridge ships raw bytes (transmitRaw), which bypass the typed filter.
         conn.setDetachedRawResponder(
             [this](std::span<const std::uint8_t> bytes) { return script(parseShortApdu(bytes)); });
@@ -2666,18 +3110,32 @@ const std::vector<std::uint8_t> kCardEdgeAtr{0x3B, 0xFF, 0x94, 0x00, 0x00, 0x81,
                                              0x80, 0x31, 0x80, 0x65, 0xB0, 0x85, 0x02, 0x01, 0xF3,
                                              0x12, 0x0F, 0xFF, 0x82, 0x90, 0x00, 0x79};
 
-/// What a consumer reads: the certificates the plugin lists, keyed by label.
-void expectOnlyTheSigningCertificateAsksForItsPin(const std::vector<LibreSCRS::Plugin::CertificateData>& certs)
+/// The key readKeys describes for @p cert; nullptr when it names none.
+const LibreSCRS::Plugin::KeyData* keyOf(const std::vector<LibreSCRS::Plugin::KeyData>& keys,
+                                        const LibreSCRS::Plugin::CertificateData& cert)
+{
+    if (!cert.key)
+        return nullptr;
+    const auto key = std::find_if(keys.begin(), keys.end(), [&](const auto& k) { return k.id == *cert.key; });
+    return key == keys.end() ? nullptr : &*key;
+}
+
+/// What a consumer reads: the key each certificate the plugin lists names,
+/// the certificates keyed by label.
+void expectOnlyTheSigningKeyAsksForItsPin(const std::vector<LibreSCRS::Plugin::KeyData>& keys,
+                                          const std::vector<LibreSCRS::Plugin::CertificateData>& certs)
 {
     bool sawSigning = false;
     bool sawKeyExchange = false;
     for (const auto& cert : certs) {
+        const auto* key = keyOf(keys, cert);
+        ASSERT_NE(key, nullptr) << cert.label << " names no key readKeys describes";
         if (cert.label == "Digital Signature Certificate") {
             sawSigning = true;
-            EXPECT_TRUE(cert.alwaysAuthenticate) << "the signing certificate's key signs without a PIN";
+            EXPECT_TRUE(key->alwaysAuthenticate) << "the signing certificate's key signs without a PIN";
         } else if (cert.label == "Key Exchange Certificate") {
             sawKeyExchange = true;
-            EXPECT_FALSE(cert.alwaysAuthenticate) << "the key-exchange key must stay lease-governed";
+            EXPECT_FALSE(key->alwaysAuthenticate) << "the key-exchange key must stay lease-governed";
         }
     }
     EXPECT_TRUE(sawSigning) << "the signing certificate was not listed: the script is wrong";
@@ -2687,46 +3145,55 @@ void expectOnlyTheSigningCertificateAsksForItsPin(const std::vector<LibreSCRS::P
 } // namespace
 
 // Probe-time binding (canHandleConnection, no live secure channel): the
-// consumer's view of the card is what readCertificates lists afterwards.
+// consumer's view of the card is what readKeys and readCertificates list
+// afterwards.
 TEST(OpenscSrbeidConsent, ProbeBindingReachesTheCertificatesConsumersRead)
 {
     PluginHandle h;
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("CardEdgeReader");
     CardEdgeScript script;
+    // One certificate per key, or no key is described.
+    script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("signing").certDer);
     LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(
         [&](std::span<const std::uint8_t> bytes) { return script(parseShortApdu(bytes)); });
 
     ASSERT_TRUE(h.plugin->canHandleConnection(kCardEdgeAtr, *session));
-    expectOnlyTheSigningCertificateAsksForItsPin(h.plugin->readCertificates(*session));
+    expectOnlyTheSigningKeyAsksForItsPin(h.plugin->readKeys(*session), h.plugin->readCertificates(*session));
 }
 
-// The same card through readCertificates: its driver offers raw RSA for the
-// 2048-bit keys and no PSS of its own, and both keys may sign, so both
-// certificates are reported as signing RSASSA-PSS (canSignPssWith).
+// The same card through readKeys and readCertificates: its driver offers raw
+// RSA for the 2048-bit keys and no PSS of its own, and both keys may sign, so
+// the key of either certificate is reported as signing RSASSA-PSS
+// (canSignPssWith).
 TEST(OpenscRsaPss, CertificatesOfACardWithRawRsaAreReportedAsSigningPss)
 {
     PluginHandle h;
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("CardEdgePssReader");
     CardEdgeScript script;
+    // One certificate per key, or no key is described.
+    script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("signing").certDer);
     LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(
         [&](std::span<const std::uint8_t> bytes) { return script(parseShortApdu(bytes)); });
 
     ASSERT_TRUE(h.plugin->canHandleConnection(kCardEdgeAtr, *session));
+    const auto keys = h.plugin->readKeys(*session);
     const auto certs = h.plugin->readCertificates(*session);
 
     ASSERT_EQ(certs.size(), 2U) << "the script lists a signing and a key-exchange certificate";
     for (const auto& cert : certs) {
-        EXPECT_TRUE(cert.keyFID.has_value()) << cert.label;
-        EXPECT_TRUE(cert.canSignPss) << cert.label;
+        const auto* key = keyOf(keys, cert);
+        ASSERT_NE(key, nullptr) << cert.label;
+        EXPECT_TRUE(key->canSignPss) << cert.label;
     }
 }
 
 // Deferred binding: the card is claimed behind a live secure channel and bound
 // later, inside the channel run (runWithChannelPtr). The bind APDUs ride the
-// channel; afterwards the keys are read exactly as readCertificates reads them
-// (the key found by the certificate's id, then requiresPerOperationAuth).
-// The plugin's own readCertificates is not reachable here: activating a
-// channel needs a real PACE channel, the injected double does not qualify.
+// channel; afterwards each certificate's key is looked up as the key table
+// finds its candidate (the private key under the certificate's iD) and asked
+// requiresPerOperationAuth, the rule KeyData::alwaysAuthenticate is filled
+// from. The plugin's own readKeys is not reachable here: activating a channel
+// needs a real PACE channel, the injected double does not qualify.
 TEST(OpenscSrbeidConsent, DeferredBindingReachesTheKeysConsumersRead)
 {
     BoundCardEdge card(/*bindNow=*/false);
@@ -2762,4 +3229,848 @@ TEST(OpenscSrbeidConsent, DeferredBindingReachesTheKeysConsumersRead)
     EXPECT_TRUE(sawBoth);
     EXPECT_TRUE(signingAsks) << "the signing key signs without a PIN";
     EXPECT_FALSE(keyExchangeAsks) << "the key-exchange key must stay lease-governed";
+}
+
+// ── Keys and their certificates, through the plugin's entry points ─────────
+
+namespace {
+
+/// The scripted CardEdge card claimed by the plugin, with every command the
+/// card saw recorded by its instruction byte and whether it carried data.
+struct ClaimedCardEdge
+{
+    explicit ClaimedCardEdge(const char* reader)
+        : session(LibreSCRS::SmartCard::Testing::makeDetachedCardSession(reader))
+    {
+        LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(
+            [this](std::span<const std::uint8_t> bytes) {
+                const auto command = parseShortApdu(bytes);
+                commands.emplace_back(command.ins, !command.data.empty());
+                return script(command);
+            });
+    }
+
+    [[nodiscard]] bool claim()
+    {
+        return h.plugin->canHandleConnection(kCardEdgeAtr, *session);
+    }
+
+    /// Commands since the last call that are neither a SELECT, a READ BINARY
+    /// nor a VERIFY without data (the status form, which presents no PIN).
+    [[nodiscard]] std::vector<std::uint8_t> commandsBeyondReading()
+    {
+        std::vector<std::uint8_t> other;
+        for (const auto& [ins, hasData] : commands) {
+            const bool statusVerify = ins == 0x20 && !hasData;
+            if (ins != 0xA4 && ins != 0xB0 && !statusVerify)
+                other.push_back(ins);
+        }
+        commands.clear();
+        return other;
+    }
+
+    PluginHandle h;
+    std::shared_ptr<CardSession> session;
+    CardEdgeScript script;
+    std::vector<std::pair<std::uint8_t, bool>> commands;
+};
+
+} // namespace
+
+// The emulator of this card publishes no public key object, so each key is
+// the one its certificate declares: both keys are described, each certificate
+// names its key, and each key names the PIN the PIN list publishes.
+TEST(OpenscKeyTableOnCard, ReadKeysDescribesTheKeysAnEmulatedCardDeclares)
+{
+    ClaimedCardEdge card("CardEdgeKeysReader");
+    const auto signing = LibreSCRS::TestSupport::makeRsaTestKey("signing");
+    card.script.setSigningCertificate(signing.certDer);
+    ASSERT_TRUE(card.claim());
+    (void)card.commandsBeyondReading();
+
+    const auto keys = card.h.plugin->readKeys(*card.session);
+    const auto certs = card.h.plugin->readCertificates(*card.session);
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    EXPECT_EQ(card.commandsBeyondReading(), std::vector<std::uint8_t>{})
+        << "describing keys and PINs must only select and read";
+
+    ASSERT_EQ(keys.size(), 2U);
+    EXPECT_NE(keys[0].id, keys[1].id);
+    ASSERT_EQ(pins.size(), 1U);
+    EXPECT_EQ(pins[0].id.scope, LibreSCRS::Plugin::PinScope::Application);
+    EXPECT_TRUE(pins[0].id.dfPath.empty());
+    std::size_t perOperation = 0;
+    for (const auto& key : keys) {
+        SCOPED_TRACE(key.label);
+        EXPECT_EQ(key.protection, LibreSCRS::Plugin::KeyProtection::Pin);
+        ASSERT_TRUE(key.pin.has_value());
+        EXPECT_EQ(*key.pin, pins[0].id) << "a key names its PIN by the id the PIN list publishes";
+        EXPECT_TRUE(key.canSign);
+        EXPECT_TRUE(key.canSignPss);
+        EXPECT_FALSE(key.publicKey.empty());
+        EXPECT_FALSE(key.cardId.empty());
+        perOperation += key.alwaysAuthenticate ? 1 : 0;
+        EXPECT_NE(std::find(pins[0].protects.begin(), pins[0].protects.end(), key.id), pins[0].protects.end());
+    }
+    EXPECT_EQ(perOperation, 1U) << "only the signature key asks for its PIN per operation";
+    EXPECT_EQ(pins[0].protects.size(), 2U);
+
+    ASSERT_EQ(certs.size(), 2U);
+    for (const auto& cert : certs) {
+        SCOPED_TRACE(cert.label);
+        EXPECT_EQ(cert.pairing, LibreSCRS::Plugin::Pairing::CardDeclared);
+        ASSERT_TRUE(cert.key.has_value());
+        ASSERT_NE(keyOf(keys, cert), nullptr) << "a certificate names a key readKeys describes";
+        EXPECT_EQ(cert.key.has_value(), LibreSCRS::Plugin::offersKey(cert.pairing));
+    }
+    EXPECT_NE(*certs[0].key, *certs[1].key);
+}
+
+// One certificate served under two keys: a public key two keys would carry
+// names neither, so no key is described and no certificate offers one.
+TEST(OpenscKeyTableOnCard, OneCertificateUnderTwoKeysNamesNeither)
+{
+    ClaimedCardEdge card("CardEdgeSharedCertificateReader");
+    ASSERT_TRUE(card.claim());
+
+    EXPECT_TRUE(card.h.plugin->readKeys(*card.session).empty());
+    const auto certs = card.h.plugin->readCertificates(*card.session);
+    ASSERT_EQ(certs.size(), 2U);
+    for (const auto& cert : certs) {
+        EXPECT_EQ(cert.pairing, LibreSCRS::Plugin::Pairing::NoKey) << cert.label;
+        EXPECT_FALSE(cert.key.has_value()) << cert.label;
+    }
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    ASSERT_EQ(pins.size(), 1U);
+    EXPECT_TRUE(pins[0].protects.empty());
+}
+
+// A complete table stays with the session: the next call answers from it, and
+// it goes with the binding whose objects it names.
+TEST(OpenscKeyTableOnCard, TheSessionKeepsItsTableUntilTheBindingGoes)
+{
+    BoundCardEdge card(/*bindNow=*/false);
+    card.script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("signing").certDer);
+    card.bind();
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+
+    const auto first = LibreSCRS::OpenSc::keyTableOf(*card.s).table;
+    ASSERT_EQ(first.keys.size(), 2U);
+    ASSERT_TRUE(card.s->keyTable.has_value());
+    ASSERT_EQ(card.s->keyObjects.size(), 2U);
+    for (std::size_t i = 0; i < first.keys.size(); ++i) {
+        const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(card.s->keyObjects[i]->data);
+        EXPECT_EQ(first.keys[i].cardId, std::vector<std::uint8_t>(info->id.value, info->id.value + info->id.len))
+            << "the object kept beside a key is that key's";
+    }
+
+    // What the session keeps is what the next call answers.
+    card.s->keyTable->keys.pop_back();
+    const auto kept = LibreSCRS::OpenSc::keyTableOf(*card.s);
+    EXPECT_EQ(kept.table.keys.size(), 1U);
+    EXPECT_TRUE(kept.complete);
+
+    card.s->resetCardState();
+    EXPECT_FALSE(card.s->keyTable.has_value());
+    EXPECT_TRUE(card.s->keyObjects.empty());
+}
+
+// A table with an unjudged read is not kept, but it still describes keys: each
+// of them comes back with its key object, the session keeps neither, and the
+// next call builds again.
+TEST(OpenscKeyTableOnCard, AnIncompleteTableStillHandsEachKeyItsObject)
+{
+    BoundCardEdge card(/*bindNow=*/false);
+    card.script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("signing").certDer);
+    card.bind();
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const auto real = LibreSCRS::OpenSc::keyTableSourcesOf(card.s->p15card);
+    int certificateReads = 0;
+    LibreSCRS::OpenSc::KeyTableSources sources = real;
+    sources.readCertificate = [&](const sc_pkcs15_object_t& object, std::vector<std::uint8_t>& out) {
+        ++certificateReads;
+        if (std::string_view{object.label} == "Digital Signature Certificate")
+            return LibreSCRS::OpenSc::CardRead::NoVerdict;
+        return real.readCertificate(object, out);
+    };
+
+    const auto built = LibreSCRS::OpenSc::keyTableOf(*card.s, sources);
+
+    EXPECT_FALSE(built.complete);
+    ASSERT_EQ(built.table.keys.size(), 1U) << "the key-exchange key is still described";
+    ASSERT_EQ(built.keyObjects.size(), built.table.keys.size()) << "a published key without its object";
+    const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(built.keyObjects[0]->data);
+    EXPECT_EQ(built.table.keys[0].cardId, std::vector<std::uint8_t>(info->id.value, info->id.value + info->id.len));
+    EXPECT_EQ(built.keyObjects[0], card.keyByReference(0x6005));
+    EXPECT_FALSE(card.s->keyTable.has_value());
+    EXPECT_TRUE(card.s->keyObjects.empty());
+
+    // Nothing was kept, so the next call reads the certificates again -- and
+    // with every read judged it keeps what it built.
+    const int readsBefore = certificateReads;
+    (void)LibreSCRS::OpenSc::keyTableOf(*card.s, sources);
+    EXPECT_GT(certificateReads, readsBefore);
+    const auto complete = LibreSCRS::OpenSc::keyTableOf(*card.s, real);
+    EXPECT_TRUE(complete.complete);
+    EXPECT_EQ(complete.table.keys.size(), 2U);
+    EXPECT_EQ(complete.keyObjects.size(), 2U);
+    EXPECT_EQ(card.s->keyObjects, complete.keyObjects);
+}
+
+// A new claim is a new session: its table is read from the card as it is then.
+TEST(OpenscKeyTableOnCard, ANewClaimReadsItsOwnTable)
+{
+    ClaimedCardEdge card("CardEdgeKeyTableClaimReader");
+    card.script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("signing").certDer);
+    ASSERT_TRUE(card.claim());
+    const auto first = card.h.plugin->readKeys(*card.session);
+    ASSERT_EQ(first.size(), 2U);
+    EXPECT_EQ(card.h.plugin->readKeys(*card.session), first);
+
+    card.script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("replaced").certDer);
+    ASSERT_TRUE(card.claim());
+    const auto after = card.h.plugin->readKeys(*card.session);
+    ASSERT_EQ(after.size(), 2U);
+    EXPECT_NE(after, first);
+}
+
+// ── Sign and decipher by the key's identity, the PIN by the PIN's ──────────
+
+namespace {
+
+using LibreSCRS::Plugin::SignMechanism;
+using LibreSCRS::Plugin::SignResultOutcome;
+using LibreSCRS::TestSupport::describedKey;
+using LibreSCRS::TestSupport::keyIdOf;
+using LibreSCRS::TestSupport::RsaTestKey;
+
+const std::vector<std::uint8_t> kCardEdgeMessage{'t', 'o', ' ', 'b', 'e', ' ', 's', 'i', 'g', 'n', 'e', 'd'};
+
+// The two keys of the scripted card, made once: key generation is the slow
+// part of these cases.
+struct CardEdgeKeys
+{
+    RsaTestKey exchange = LibreSCRS::TestSupport::makeRsaTestKey("exchange");
+    RsaTestKey signing = LibreSCRS::TestSupport::makeRsaTestKey("signing");
+};
+
+const CardEdgeKeys& cardEdgeKeys()
+{
+    static const CardEdgeKeys keys;
+    return keys;
+}
+
+// The scripted card with a certificate and a private key of its own for each
+// of its two keys, and a PIN it accepts.
+void makeItSign(CardEdgeScript& script)
+{
+    const auto& keys = cardEdgeKeys();
+    script.setKeyExchangeCertificate(keys.exchange.certDer);
+    script.setSigningCertificate(keys.signing.certDer);
+    script.setKey(CardEdgeScript::kKeyExchangeKeyFid, &keys.exchange);
+    script.setKey(CardEdgeScript::kSignatureKeyFid, &keys.signing);
+    script.acceptedPin = "1234";
+}
+
+std::vector<std::uint8_t> spkiOfCertificate(std::span<const std::uint8_t> certDer)
+{
+    const auto canonical = LibreSCRS::Plugin::CanonicalPublicKey::fromCertificate(certDer);
+    return canonical ? canonical->spki : std::vector<std::uint8_t>{};
+}
+
+} // namespace
+
+// An identity the card has no key for: refused with no PIN presented, no key
+// chosen and nothing signed, though the card's PIN is deposited. The first
+// request reads the card to find that out; once the session keeps its table,
+// the same request costs the card nothing at all.
+TEST(OpenscSignByKeyId, UnknownKeyIdIsRefusedBeforeVerify)
+{
+    ClaimedCardEdge card("CardEdgeUnknownKeyReader");
+    makeItSign(card.script);
+    ASSERT_TRUE(card.claim());
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    ASSERT_EQ(pins.size(), 1U);
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, pins[0].id, somePin()));
+    KeyId absent;
+    absent.bytes.fill(0x7F);
+    card.h.plugin->clearCredentials(*card.session);
+    ASSERT_TRUE(card.claim()); // a claim with no table kept yet
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, pins[0].id, somePin()));
+
+    auto result = card.h.plugin->sign(*card.session, absent, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_TRUE(result.signature.empty());
+
+    ASSERT_EQ(card.h.plugin->readKeys(*card.session).size(), 2U);
+    int transactions = 0;
+    LibreSCRS::SmartCard::Internal::connectionOf(*card.session).setDetachedTransactionReleaseObserver([&transactions] {
+        ++transactions;
+    });
+    const auto before = card.script.log.size();
+    result = card.h.plugin->sign(*card.session, absent, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_EQ(card.script.log.size(), before) << "the kept table answers; the card is not asked";
+    EXPECT_EQ(transactions, 0) << "the kept table answers before any channel work";
+    const auto plain = card.h.plugin->decipher(*card.session, absent, std::vector<std::uint8_t>(256, 0x01),
+                                               LibreSCRS::Plugin::DecipherMechanism::RSA_PKCS1_V15);
+    EXPECT_EQ(plain.outcome, LibreSCRS::Plugin::DecipherResultOutcome::PluginError);
+    EXPECT_EQ(card.script.log.size(), before);
+    EXPECT_EQ(transactions, 0);
+    EXPECT_EQ(card.script.count(carriesAPin), 0U);
+    EXPECT_EQ(card.script.count(isManageSecurityEnvironment), 0U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+
+    // Control: a key the card has is taken to the card, under a transaction.
+    const auto exchange = describedKey(*card.h.plugin, *card.session, keyIdOf(cardEdgeKeys().exchange.certDer));
+    EXPECT_EQ(card.h.plugin->sign(*card.session, exchange.id, kCardEdgeMessage, SignMechanism::RSA_SHA256).outcome,
+              SignResultOutcome::Ok);
+    EXPECT_GT(transactions, 0) << "rig regression: an operation no longer takes a card transaction";
+    LibreSCRS::SmartCard::Internal::connectionOf(*card.session).setDetachedTransactionReleaseObserver({});
+}
+
+// Each key signs under its own identity with the PIN deposited under the id
+// the PIN list publishes, presented once per signature and in the key's own
+// key file -- and what leaves is that key's signature.
+TEST(OpenscSignByKeyId, SignsWithTheNamedKeyAfterOneVerify)
+{
+    ClaimedCardEdge card("CardEdgeSignByKeyReader");
+    makeItSign(card.script);
+    ASSERT_TRUE(card.claim());
+    const auto& keys = cardEdgeKeys();
+    const auto signing = describedKey(*card.h.plugin, *card.session, keyIdOf(keys.signing.certDer));
+    const auto exchange = describedKey(*card.h.plugin, *card.session, keyIdOf(keys.exchange.certDer));
+    ASSERT_TRUE(signing.pin.has_value());
+    EXPECT_TRUE(signing.alwaysAuthenticate);
+    EXPECT_FALSE(exchange.alwaysAuthenticate);
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, *signing.pin, somePin()));
+
+    auto result = card.h.plugin->sign(*card.session, signing.id, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(keys.signing.verifies(EVP_sha256(), kCardEdgeMessage, result.signature));
+    EXPECT_EQ(card.script.chosenKey, CardEdgeScript::kSignatureKeyFid);
+    EXPECT_EQ(card.script.count(carriesAPin), 1U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 1U);
+
+    result = card.h.plugin->sign(*card.session, exchange.id, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(keys.exchange.verifies(EVP_sha256(), kCardEdgeMessage, result.signature));
+    EXPECT_FALSE(keys.signing.verifies(EVP_sha256(), kCardEdgeMessage, result.signature));
+    EXPECT_EQ(card.script.chosenKey, CardEdgeScript::kKeyExchangeKeyFid);
+    EXPECT_EQ(card.script.count(carriesAPin), 2U);
+
+    // An erased deposit: the key that wants its PIN per operation does not run.
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, *signing.pin, LibreSCRS::Secure::String{}));
+    result = card.h.plugin->sign(*card.session, signing.id, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_EQ(card.script.count(carriesAPin), 2U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 2U);
+}
+
+// The card signs with another key than the one its certificate declares: a
+// well-formed signature that the named key's public key does not verify. The
+// card answered, and nothing is returned.
+TEST(OpenscSignByKeyId, SignatureOfAnotherKeyIsKeyMismatch)
+{
+    ClaimedCardEdge card("CardEdgeKeyMismatchReader");
+    makeItSign(card.script);
+    const auto& keys = cardEdgeKeys();
+    card.script.setKey(CardEdgeScript::kSignatureKeyFid, &keys.exchange); // not the certified key
+    ASSERT_TRUE(card.claim());
+    const auto signing = describedKey(*card.h.plugin, *card.session, keyIdOf(keys.signing.certDer));
+    ASSERT_TRUE(signing.pin.has_value());
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, *signing.pin, somePin()));
+
+    const auto result = card.h.plugin->sign(*card.session, signing.id, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::KeyMismatch);
+    EXPECT_TRUE(result.signature.empty());
+    EXPECT_EQ(card.script.count(isSecurityOperation), 1U) << "the card signed; the plugin refused what came back";
+}
+
+// A card that writes the signature as a number drops its leading zero byte:
+// 255 bytes for a 2048-bit key. It is the same integer, so it leaves the
+// plugin at the modulus length, and verified.
+TEST(OpenscSignByKeyId, RsaReplyShorterThanTheModulusIsLeftPadded)
+{
+    ClaimedCardEdge card("CardEdgeShortReplyReader");
+    makeItSign(card.script);
+    card.script.dropsLeadingZeros = true;
+    ASSERT_TRUE(card.claim());
+    const auto& keys = cardEdgeKeys();
+    const auto chosen = LibreSCRS::TestSupport::leadingZeroSignature(keys.signing);
+    ASSERT_EQ(chosen.signature.size(), 256U);
+    const auto signing = describedKey(*card.h.plugin, *card.session, keyIdOf(keys.signing.certDer));
+    ASSERT_TRUE(signing.pin.has_value());
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, *signing.pin, somePin()));
+
+    const auto result = card.h.plugin->sign(*card.session, signing.id, chosen.message, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(card.script.lastReplyLength, 255U) << "rig regression: the card no longer answers a byte short";
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_EQ(result.signature, chosen.signature);
+    EXPECT_TRUE(keys.signing.verifies(EVP_sha256(), chosen.message, result.signature));
+}
+
+// The judge by itself: only an Ok result is judged; what the key verifies
+// leaves at the modulus length; a longer reply, a wrong one and one judged
+// with no usable key are KeyMismatch with nothing in them.
+TEST(OpenscSignByKeyId, JudgeReturnsOnlyWhatTheKeyVerifies)
+{
+    using LibreSCRS::OpenSc::judgedSignature;
+    using LibreSCRS::Plugin::SignResult;
+    const auto& key = cardEdgeKeys().signing;
+    const auto spki = spkiOfCertificate(key.certDer);
+    ASSERT_FALSE(spki.empty());
+    const auto canonical = LibreSCRS::Plugin::CanonicalPublicKey::fromSpki(spki);
+    ASSERT_TRUE(canonical);
+    const auto& keyInfo = canonical->info;
+    const auto chosen = LibreSCRS::TestSupport::leadingZeroSignature(key);
+    const auto okWith = [](std::vector<std::uint8_t> signature) {
+        SignResult r;
+        r.outcome = SignResultOutcome::Ok;
+        r.signature = std::move(signature);
+        return r;
+    };
+
+    auto judged = judgedSignature(okWith(chosen.signature), spki, keyInfo, SignMechanism::RSA_SHA256, chosen.message);
+    EXPECT_EQ(judged.outcome, SignResultOutcome::Ok);
+    EXPECT_EQ(judged.signature, chosen.signature);
+
+    judged = judgedSignature(okWith({chosen.signature.begin() + 1, chosen.signature.end()}), spki, keyInfo,
+                             SignMechanism::RSA_SHA256, chosen.message);
+    EXPECT_EQ(judged.outcome, SignResultOutcome::Ok);
+    EXPECT_EQ(judged.signature, chosen.signature) << "left-padded to the modulus length";
+
+    auto longer = chosen.signature;
+    longer.insert(longer.begin(), std::uint8_t{0x00});
+    judged = judgedSignature(okWith(longer), spki, keyInfo, SignMechanism::RSA_SHA256, chosen.message);
+    EXPECT_EQ(judged.outcome, SignResultOutcome::KeyMismatch);
+    EXPECT_TRUE(judged.signature.empty());
+
+    judged = judgedSignature(okWith(chosen.signature), spki, keyInfo, SignMechanism::RSA_SHA256, kCardEdgeMessage);
+    EXPECT_EQ(judged.outcome, SignResultOutcome::KeyMismatch) << "the key's signature over another message";
+    EXPECT_TRUE(judged.signature.empty());
+
+    judged = judgedSignature(okWith({}), spki, keyInfo, SignMechanism::RSA_SHA256, chosen.message);
+    EXPECT_EQ(judged.outcome, SignResultOutcome::KeyMismatch);
+    judged = judgedSignature(okWith(chosen.signature), {}, keyInfo, SignMechanism::RSA_SHA256, chosen.message);
+    EXPECT_EQ(judged.outcome, SignResultOutcome::KeyMismatch) << "no public key to judge with";
+    EXPECT_TRUE(judged.signature.empty());
+
+    SignResult refused;
+    refused.outcome = SignResultOutcome::PinIncorrect;
+    EXPECT_EQ(judgedSignature(refused, spki, keyInfo, SignMechanism::RSA_SHA256, chosen.message).outcome,
+              SignResultOutcome::PinIncorrect)
+        << "an outcome that is not Ok is not judged";
+}
+
+namespace {
+
+/// The scripted card, signing, bound directly: the key and PIN objects can be
+/// reshaped before the key table is built from them.
+struct SigningBoundCardEdge : BoundCardEdge
+{
+    SigningBoundCardEdge() : BoundCardEdge(/*bindNow=*/false)
+    {
+        makeItSign(script);
+        bind();
+    }
+
+    [[nodiscard]] sc_pkcs15_object_t* key(int reference) const
+    {
+        return const_cast<sc_pkcs15_object_t*>(keyByReference(reference));
+    }
+
+    /// A signature with @p id as the plugin makes it: resolved, run, judged.
+    /// The outcome mapping mirrors the plugin's doSign and must follow it.
+    /// These cases reshape the card's key and PIN objects before the key
+    /// table is built from them, and only a card bound directly gives the
+    /// test those objects: a session the plugin claims binds its own card
+    /// and keeps it to itself, so the request cannot go through the plugin.
+    [[nodiscard]] LibreSCRS::Plugin::SignResult sign(const KeyId& id)
+    {
+        LibreSCRS::Plugin::SignResult result;
+        const auto run = LibreSCRS::OpenSc::signWithKey(*s, id, SignMechanism::RSA_SHA256, kCardEdgeMessage, result);
+        if (run.refusedPin) {
+            LibreSCRS::Plugin::SignResult refused;
+            refused.outcome = LibreSCRS::OpenSc::signOutcomeForRefusedPin(run.refusedPin->rc);
+            return refused;
+        }
+        if (!result.ok()) {
+            LibreSCRS::Plugin::SignResult failed;
+            failed.outcome = SignResultOutcome::PluginError;
+            return failed;
+        }
+        return LibreSCRS::OpenSc::judgedSignature(std::move(result), run.publicKey, run.keyInfo,
+                                                  SignMechanism::RSA_SHA256, kCardEdgeMessage);
+    }
+
+    /// RSA decryption with @p id as the plugin makes it, mapped as its
+    /// doDecipher maps it.
+    [[nodiscard]] LibreSCRS::Plugin::DecipherResult decipher(const KeyId& id, std::span<const std::uint8_t> ciphertext)
+    {
+        LibreSCRS::Plugin::DecipherResult result;
+        const auto refusedPin = LibreSCRS::OpenSc::decipherWithKey(
+            *s, id, LibreSCRS::Plugin::DecipherMechanism::RSA_PKCS1_V15, ciphertext, result);
+        if (refusedPin) {
+            LibreSCRS::Plugin::DecipherResult refused;
+            refused.outcome = LibreSCRS::OpenSc::decipherOutcomeForRefusedPin(refusedPin->rc);
+            return refused;
+        }
+        if (!result.ok()) {
+            LibreSCRS::Plugin::DecipherResult failed;
+            failed.outcome = LibreSCRS::Plugin::DecipherResultOutcome::PluginError;
+            return failed;
+        }
+        return result;
+    }
+
+    /// The table row of the key certified by @p certDer.
+    [[nodiscard]] KeyData row(std::span<const std::uint8_t> certDer)
+    {
+        const auto id = keyIdOf(certDer);
+        for (const auto& k : LibreSCRS::OpenSc::keyTableOf(*s).table.keys) {
+            if (k.id == id)
+                return k;
+        }
+        ADD_FAILURE() << "the key table describes no such key";
+        return {};
+    }
+};
+
+} // namespace
+
+// A key the card names no PIN object for signs with nothing deposited and
+// nothing presented.
+TEST(OpenscSignByKeyId, KeyWithoutAPinSignsWithoutADeposit)
+{
+    SigningBoundCardEdge card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    auto* exchangeKey = card.key(CardEdgeScript::kKeyExchangeKeyFid);
+    ASSERT_NE(exchangeKey, nullptr);
+    exchangeKey->auth_id.len = 0;
+    const auto& keys = cardEdgeKeys();
+    const auto exchange = card.row(keys.exchange.certDer);
+    ASSERT_EQ(exchange.protection, KeyProtection::None);
+    EXPECT_FALSE(exchange.pin.has_value());
+
+    const auto result = card.sign(exchange.id);
+
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(keys.exchange.verifies(EVP_sha256(), kCardEdgeMessage, result.signature));
+    EXPECT_EQ(card.script.count(carriesAPin), 0U);
+    EXPECT_TRUE(card.s->pinDeposits.empty());
+}
+
+// A key that wants its PIN per operation and names no PIN object: which PIN
+// is not known, and "unknown" is not "none". Nothing is presented, no key is
+// chosen and nothing is signed, whatever is deposited.
+TEST(OpenscSignByKeyId, KeyWithUnknownProtectionNeverSigns)
+{
+    SigningBoundCardEdge card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    auto* signatureKey = card.key(CardEdgeScript::kSignatureKeyFid);
+    ASSERT_NE(signatureKey, nullptr);
+    ASSERT_TRUE(LibreSCRS::OpenSc::requiresPerOperationAuth(*signatureKey));
+    // The PIN the key would have named, before the key stops naming it.
+    const auto& keys = cardEdgeKeys();
+    const auto exchange = card.row(keys.exchange.certDer);
+    ASSERT_TRUE(exchange.pin.has_value());
+    card.s->keyTable.reset(); // built again from the reshaped key
+    card.s->keyObjects.clear();
+    signatureKey->auth_id.len = 0;
+    const auto signing = card.row(keys.signing.certDer);
+    ASSERT_EQ(signing.protection, KeyProtection::Unknown);
+    card.s->pinDeposits.insert_or_assign(*exchange.pin, somePin());
+
+    const auto result = card.sign(signing.id);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_TRUE(result.signature.empty());
+    EXPECT_EQ(card.script.count(carriesAPin), 0U);
+    EXPECT_EQ(card.script.count(isManageSecurityEnvironment), 0U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(*card.s, signing.id));
+
+    // Control: the other key of the same card, with the same deposit, signs.
+    EXPECT_EQ(card.sign(exchange.id).outcome, SignResultOutcome::Ok);
+}
+
+// A key whose PIN cannot be told from another PIN of the card -- a second PIN
+// object under the id the key names, or one that comes to the same PinId --
+// has no PIN this plugin may present. The key stays described; nothing is
+// presented, no key is chosen and nothing is signed, whatever is deposited.
+TEST(OpenscSignByKeyId, KeyWhosePinIsAmbiguousNeverSigns)
+{
+    for (const bool sameAuthId : {true, false}) {
+        SCOPED_TRACE(sameAuthId ? "a second PIN object under the same id" : "a second PIN object with the same PinId");
+        SigningBoundCardEdge card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        const auto& keys = cardEdgeKeys();
+        const auto before = card.row(keys.exchange.certDer);
+        ASSERT_EQ(before.protection, KeyProtection::Pin);
+        ASSERT_TRUE(before.pin.has_value());
+        ASSERT_TRUE(before.canSign);
+
+        // The card's PIN object, a second time: same reference and path, so
+        // the same PinId; under the same object id, or under another.
+        sc_pkcs15_object_t* pin = nullptr;
+        for (sc_pkcs15_object_t* o = card.s->p15card->obj_list; o != nullptr; o = o->next) {
+            if (o->type == SC_PKCS15_TYPE_AUTH_PIN)
+                pin = o;
+        }
+        ASSERT_NE(pin, nullptr);
+        sc_pkcs15_auth_info_t twinInfo = *static_cast<const sc_pkcs15_auth_info_t*>(pin->data);
+        if (!sameAuthId)
+            twinInfo.auth_id.value[0] = static_cast<std::uint8_t>(twinInfo.auth_id.value[0] ^ 0x40);
+        sc_pkcs15_object_t twin = *pin;
+        twin.data = &twinInfo;
+        twin.prev = pin;
+        twin.next = pin->next;
+        if (pin->next != nullptr)
+            pin->next->prev = &twin;
+        pin->next = &twin;
+        // The twin is the test's: out of the list again however this scope
+        // ends, before OpenSC frees the list.
+        const auto unlink = [pin](sc_pkcs15_object_t* spliced) {
+            pin->next = spliced->next;
+            if (spliced->next != nullptr)
+                spliced->next->prev = pin;
+        };
+        const std::unique_ptr<sc_pkcs15_object_t, decltype(unlink)> unlinked(&twin, unlink);
+        card.s->keyTable.reset(); // built again from the reshaped PIN objects
+        card.s->keyObjects.clear();
+
+        const auto exchange = card.row(keys.exchange.certDer);
+        EXPECT_EQ(exchange.id, before.id) << "the key stays described";
+        EXPECT_EQ(exchange.protection, KeyProtection::Unknown);
+        EXPECT_FALSE(exchange.pin.has_value());
+        EXPECT_FALSE(exchange.canSign);
+        card.s->pinDeposits.insert_or_assign(*before.pin, somePin());
+
+        const auto result = card.sign(exchange.id);
+
+        EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+        EXPECT_TRUE(result.signature.empty());
+        EXPECT_EQ(card.script.count(carriesAPin), 0U);
+        EXPECT_EQ(card.script.count(isManageSecurityEnvironment), 0U);
+        EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+        const auto plain = card.decipher(exchange.id, std::vector<std::uint8_t>(256, 0x01));
+        EXPECT_EQ(plain.outcome, LibreSCRS::Plugin::DecipherResultOutcome::PluginError);
+        EXPECT_EQ(card.script.count(carriesAPin), 0U);
+        EXPECT_EQ(card.script.count(isManageSecurityEnvironment), 0U);
+        EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+    }
+}
+
+// A key the card lets decrypt and nothing else is described as one that does
+// not sign, and never signs: nothing is presented, no key is chosen, and the
+// PIN deposited for it stays where it was. OpenSC itself would refuse such a
+// key only after the PIN.
+TEST(OpenscSignByKeyId, KeyWithoutASigningUsageNeverSigns)
+{
+    SigningBoundCardEdge card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    auto* exchangeKey = card.key(CardEdgeScript::kKeyExchangeKeyFid);
+    ASSERT_NE(exchangeKey, nullptr);
+    static_cast<sc_pkcs15_prkey_info_t*>(exchangeKey->data)->usage =
+        SC_PKCS15_PRKEY_USAGE_DECRYPT | SC_PKCS15_PRKEY_USAGE_UNWRAP;
+    const auto& keys = cardEdgeKeys();
+    const auto exchange = card.row(keys.exchange.certDer);
+    ASSERT_EQ(exchange.protection, KeyProtection::Pin);
+    ASSERT_TRUE(exchange.pin.has_value());
+    EXPECT_FALSE(exchange.canSign);
+    card.s->pinDeposits.insert_or_assign(*exchange.pin, somePin());
+    const auto commands = card.script.log.size();
+
+    const auto result = card.sign(exchange.id);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_TRUE(result.signature.empty());
+    EXPECT_EQ(card.script.log.size(), commands) << "a command reached the card";
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(*card.s, exchange.id, LibreSCRS::OpenSc::KeyOperation::Sign));
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(*card.s, exchange.id)) << "the key is there, and its PIN known";
+    ASSERT_EQ(card.s->pinDeposits.size(), 1U);
+    EXPECT_EQ(card.s->pinDeposits.at(*exchange.pin).view(), somePin().view());
+
+    // Control: the other key of the same card, with the same deposit, signs.
+    const auto signing = card.row(keys.signing.certDer);
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(*card.s, signing.id, LibreSCRS::OpenSc::KeyOperation::Sign));
+    EXPECT_EQ(card.sign(signing.id).outcome, SignResultOutcome::Ok);
+}
+
+// Control: nonRepudiation alone is a signing usage.
+TEST(OpenscSignByKeyId, KeyWithOnlyNonRepudiationSigns)
+{
+    SigningBoundCardEdge card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    auto* signatureKey = card.key(CardEdgeScript::kSignatureKeyFid);
+    ASSERT_NE(signatureKey, nullptr);
+    static_cast<sc_pkcs15_prkey_info_t*>(signatureKey->data)->usage = SC_PKCS15_PRKEY_USAGE_NONREPUDIATION;
+    const auto& keys = cardEdgeKeys();
+    const auto signing = card.row(keys.signing.certDer);
+    ASSERT_TRUE(signing.pin.has_value());
+    EXPECT_TRUE(signing.canSign);
+    card.s->pinDeposits.insert_or_assign(*signing.pin, somePin());
+
+    const auto result = card.sign(signing.id);
+
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(keys.signing.verifies(EVP_sha256(), kCardEdgeMessage, result.signature));
+}
+
+namespace {
+
+// What a sender encrypts to a key of the scripted card.
+const std::vector<std::uint8_t> kCardEdgeSecret{'a', ' ', 's', 'e', 's', 's', 'i', 'o', 'n', ' ', 'k', 'e', 'y'};
+
+} // namespace
+
+// The card's signature key is one the card does not let decrypt: it is
+// described so, and never decrypts, though the ciphertext is one it could
+// open and its PIN is deposited. The first request reads the card to find
+// that out and stops before the PIN; once the session keeps its table, the
+// same request costs the card nothing at all. The deposit is still there for
+// the signature that follows. OpenSC itself would refuse such a key only
+// after the PIN.
+TEST(OpenscDecipherByKeyId, KeyWithoutADecryptUsageNeverDeciphers)
+{
+    using LibreSCRS::Plugin::DecipherMechanism;
+    using LibreSCRS::Plugin::DecipherResultOutcome;
+    ClaimedCardEdge card("CardEdgeNoDecryptUsageReader");
+    makeItSign(card.script);
+    ASSERT_TRUE(card.claim());
+    const auto& keys = cardEdgeKeys();
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    ASSERT_EQ(pins.size(), 1U);
+    const auto signingId = keyIdOf(keys.signing.certDer);
+    const auto ciphertext = keys.signing.encryptPkcs1(kCardEdgeSecret);
+    ASSERT_EQ(ciphertext.size(), 256U);
+    card.h.plugin->clearCredentials(*card.session);
+    ASSERT_TRUE(card.claim()); // a claim with no table kept yet
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, pins[0].id, somePin()));
+
+    auto plain = card.h.plugin->decipher(*card.session, signingId, ciphertext, DecipherMechanism::RSA_PKCS1_V15);
+    EXPECT_EQ(plain.outcome, DecipherResultOutcome::PluginError);
+    EXPECT_TRUE(plain.plaintext.empty());
+    EXPECT_EQ(card.script.count(carriesAPin), 0U);
+    EXPECT_EQ(card.script.count(isManageSecurityEnvironment), 0U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+
+    const auto signing = describedKey(*card.h.plugin, *card.session, signingId);
+    EXPECT_FALSE(signing.canDecipher);
+    EXPECT_TRUE(signing.canSign);
+    ASSERT_EQ(signing.pin, pins[0].id);
+    int transactions = 0;
+    LibreSCRS::SmartCard::Internal::connectionOf(*card.session).setDetachedTransactionReleaseObserver([&transactions] {
+        ++transactions;
+    });
+    const auto before = card.script.log.size();
+    plain = card.h.plugin->decipher(*card.session, signingId, ciphertext, DecipherMechanism::RSA_PKCS1_V15);
+    EXPECT_EQ(plain.outcome, DecipherResultOutcome::PluginError);
+    EXPECT_TRUE(plain.plaintext.empty());
+    EXPECT_EQ(card.script.log.size(), before) << "the kept table answers; the card is not asked";
+    EXPECT_EQ(transactions, 0) << "the kept table answers before any channel work";
+    LibreSCRS::SmartCard::Internal::connectionOf(*card.session).setDetachedTransactionReleaseObserver({});
+
+    // The deposit survived both refusals: the key wants its PIN for every
+    // signature, and signs.
+    ASSERT_TRUE(signing.alwaysAuthenticate);
+    const auto signature = card.h.plugin->sign(*card.session, signingId, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+    ASSERT_EQ(signature.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(keys.signing.verifies(EVP_sha256(), kCardEdgeMessage, signature.signature));
+    EXPECT_EQ(card.script.count(carriesAPin), 1U);
+}
+
+// Control: the decrypt bit alone makes a key that decrypts -- and one that
+// does not sign.
+TEST(OpenscDecipherByKeyId, KeyWithOnlyADecryptUsageDeciphers)
+{
+    SigningBoundCardEdge card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    auto* exchangeKey = card.key(CardEdgeScript::kKeyExchangeKeyFid);
+    ASSERT_NE(exchangeKey, nullptr);
+    static_cast<sc_pkcs15_prkey_info_t*>(exchangeKey->data)->usage = SC_PKCS15_PRKEY_USAGE_DECRYPT;
+    const auto& keys = cardEdgeKeys();
+    const auto exchange = card.row(keys.exchange.certDer);
+    ASSERT_TRUE(exchange.pin.has_value());
+    EXPECT_TRUE(exchange.canDecipher);
+    EXPECT_FALSE(exchange.canSign);
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(*card.s, exchange.id, LibreSCRS::OpenSc::KeyOperation::Decipher));
+    card.s->pinDeposits.insert_or_assign(*exchange.pin, somePin());
+
+    const auto plain = card.decipher(exchange.id, keys.exchange.encryptPkcs1(kCardEdgeSecret));
+
+    ASSERT_EQ(plain.outcome, LibreSCRS::Plugin::DecipherResultOutcome::Ok);
+    EXPECT_EQ(plain.plaintext, kCardEdgeSecret);
+    EXPECT_EQ(card.script.chosenKey, CardEdgeScript::kKeyExchangeKeyFid);
+    EXPECT_EQ(card.script.count(carriesAPin), 1U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 1U);
+}
+
+// A PIN object whose path is the application's own is published as a PIN of
+// the application, and that published id is the one name a deposit is found
+// under: the key's row carries it, and the operation asks for nothing else.
+// The same value deposited under another name for the same PIN -- the DF form
+// with the application's path -- is never presented.
+TEST(OpenscSignByKeyId, DepositByPublishedPinIdIsFoundForApplicationPathPin)
+{
+    SigningBoundCardEdge card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    // The application directory, and the PIN object placed in it.
+    sc_path_t applicationPath{};
+    sc_format_path("7001", &applicationPath);
+    applicationPath.type = SC_PATH_TYPE_FILE_ID;
+    ASSERT_EQ(card.s->p15card->file_app, nullptr) << "rig: the emulated card declares no application directory";
+    card.s->p15card->file_app = sc_file_new();
+    ASSERT_NE(card.s->p15card->file_app, nullptr);
+    card.s->p15card->file_app->path = applicationPath;
+    sc_pkcs15_object_t* pinObjects[2] = {};
+    ASSERT_EQ(sc_pkcs15_get_objects(card.s->p15card, SC_PKCS15_TYPE_AUTH_PIN, pinObjects, 2), 1);
+    static_cast<sc_pkcs15_auth_info_t*>(pinObjects[0]->data)->path = applicationPath;
+
+    const auto& keys = cardEdgeKeys();
+    const auto signing = card.row(keys.signing.certDer);
+    ASSERT_EQ(signing.protection, KeyProtection::Pin);
+    ASSERT_TRUE(signing.pin.has_value());
+    EXPECT_EQ(signing.pin->scope, LibreSCRS::Plugin::PinScope::Application);
+    EXPECT_TRUE(signing.alwaysAuthenticate);
+
+    // Under another name for the same PIN: not found, so the key that wants
+    // its PIN per operation does not run.
+    const PinId dfForm{signing.pin->reference, LibreSCRS::Plugin::PinScope::Df, {0x70, 0x01}};
+    ASSERT_NE(dfForm, *signing.pin);
+    card.s->pinDeposits.insert_or_assign(dfForm, somePin());
+    auto result = card.sign(signing.id);
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_EQ(card.script.count(carriesAPin), 0U);
+    EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+
+    // Under the published id: presented once, and the key signs.
+    card.s->pinDeposits.clear();
+    card.s->pinDeposits.insert_or_assign(*signing.pin, somePin());
+    result = card.sign(signing.id);
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(keys.signing.verifies(EVP_sha256(), kCardEdgeMessage, result.signature));
+    EXPECT_EQ(card.script.count(carriesAPin), 1U);
+}
+
+// A PIN the card refuses is the card's verdict on the PIN, reported as such,
+// and the key is not used.
+TEST(OpenscSignByKeyId, RefusedPinIsReportedAndNothingIsSigned)
+{
+    ClaimedCardEdge card("CardEdgeRefusedPinReader");
+    makeItSign(card.script);
+    card.script.acceptedPin = "9999";
+    ASSERT_TRUE(card.claim());
+    const auto signing = describedKey(*card.h.plugin, *card.session, keyIdOf(cardEdgeKeys().signing.certDer));
+    ASSERT_TRUE(signing.pin.has_value());
+    ASSERT_TRUE(card.h.plugin->depositPin(*card.session, *signing.pin, somePin()));
+
+    const auto result = card.h.plugin->sign(*card.session, signing.id, kCardEdgeMessage, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PinIncorrect);
+    EXPECT_EQ(card.script.count(carriesAPin), 1U) << "a refused PIN is presented once";
+    EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
 }

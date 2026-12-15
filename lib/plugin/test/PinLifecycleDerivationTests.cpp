@@ -8,10 +8,19 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 using namespace LibreSCRS::Plugin;
 using namespace LibreSCRS::Plugin::Internal;
+
+// The evidence names its PIN by a PinId, like the entry derived from it: a
+// reference of its own beside the id must not come back. The guard sees the
+// member where it is.
+template <typename T>
+concept HasReference = requires(T t) { t.reference; };
+static_assert(!HasReference<PinEvidence>);
+static_assert(HasReference<PinId>);
 
 namespace {
 
@@ -20,7 +29,7 @@ PinEvidence appletSuiteGen1UserPin()
 {
     PinEvidence e;
     e.label = "User PIN";
-    e.reference = 0x86;
+    e.id.reference = 0x86;
     e.ownId = {0x06};
     e.initialized = true;
     // Protected/unblocked by the PUK object (full authId bytes).
@@ -31,7 +40,7 @@ PinEvidence appletSuiteGen1Puk()
 {
     PinEvidence e;
     e.label = "Global PUK";
-    e.reference = 0x93;
+    e.id.reference = 0x93;
     e.ownId = {0x03}; // chain target of the User PIN
     e.soPinFlag = true;
     e.unblockDisabledFlag = true;
@@ -43,7 +52,7 @@ PinEvidence appletSuiteGen1SignPin()
 {
     PinEvidence e;
     e.label = "Signature PIN";
-    e.reference = 0x92;
+    e.id.reference = 0x92;
     e.localScope = true;
     e.inQscdDf = true;
     e.initialized = true;
@@ -53,7 +62,7 @@ PinEvidence appletSuiteGen1Can()
 {
     PinEvidence e;
     e.label = "PACE CAN";
-    e.reference = 0x02;
+    e.id.reference = 0x02;
     e.changeDisabledFlag = true;
     e.unblockDisabledFlag = true;
     e.paceEvidence = true;
@@ -81,7 +90,7 @@ TEST(PinLifecycleDerivation, SoPinAloneIsNotAPuk)
     // An SO PIN that is not an unblocker and no chain target stays Unknown.
     PinEvidence e;
     e.label = "SO PIN";
-    e.reference = 0x01;
+    e.id.reference = 0x01;
     e.soPinFlag = true;
     EXPECT_EQ(derivePinStatus(e, {e}, nullptr).kind, PinKind::Unknown);
 }
@@ -90,7 +99,7 @@ TEST(PinLifecycleDerivation, BareLowReferenceIsNotACan)
 {
     PinEvidence e;
     e.label = "CHV1";
-    e.reference = 0x02; // low ref, but no PACE evidence
+    e.id.reference = 0x02; // low ref, but no PACE evidence
     EXPECT_NE(derivePinStatus(e, {e}, nullptr).kind, PinKind::Can);
 }
 
@@ -109,7 +118,7 @@ TEST(PinLifecycleDerivation, PaceEvidenceDoesNotOverrideAPukOrSoPin)
     // conservative soPin-only default).
     PinEvidence so;
     so.label = "SO PIN";
-    so.reference = 0x01;
+    so.id.reference = 0x01;
     so.soPinFlag = true;
     so.changeDisabledFlag = true;
     so.unblockDisabledFlag = true;
@@ -148,25 +157,25 @@ TEST(PinLifecycleDerivation, TwoUnblockerProfileResolvesTheAddressedPuk)
     // never merely the first unblocker in enumeration order.
     PinEvidence pinA;
     pinA.label = "PIN A";
-    pinA.reference = 0x01;
+    pinA.id.reference = 0x01;
     pinA.ownId = {0x40, 0x01};
     pinA.authIdChainTarget = std::vector<std::uint8_t>{0x40, 0x11};
 
     PinEvidence pukA;
     pukA.label = "PUK A";
-    pukA.reference = 0x11;
+    pukA.id.reference = 0x11;
     pukA.ownId = {0x40, 0x11};
     pukA.unblockingPinFlag = true;
 
     PinEvidence pinB;
     pinB.label = "PIN B";
-    pinB.reference = 0x02;
+    pinB.id.reference = 0x02;
     pinB.ownId = {0x40, 0x02};
     pinB.authIdChainTarget = std::vector<std::uint8_t>{0x40, 0x12};
 
     PinEvidence pukB;
     pukB.label = "PUK B";
-    pukB.reference = 0x12;
+    pukB.id.reference = 0x12;
     pukB.ownId = {0x40, 0x12};
     pukB.unblockingPinFlag = true;
     pukB.blocked = true; // NOT presentable
@@ -197,13 +206,13 @@ TEST(PinLifecycleDerivation, ChainTargetAbsentFromEvidenceIsNotUnblockable)
     // resolve to some other unblocker.
     PinEvidence pin;
     pin.label = "PIN";
-    pin.reference = 0x01;
+    pin.id.reference = 0x01;
     pin.ownId = {0x01};
     pin.authIdChainTarget = std::vector<std::uint8_t>{0x99};
 
     PinEvidence stranger;
     stranger.label = "PUK";
-    stranger.reference = 0x11;
+    stranger.id.reference = 0x11;
     stranger.ownId = {0x03};
     stranger.unblockingPinFlag = true;
 
@@ -312,7 +321,7 @@ TEST(PinLifecycleDerivation, QuirklessFamilyKeepsEvidenceOnlyChangeAdvertisement
     // any non-PUK, non-SO credential without the change-disabled veto.
     PinEvidence user;
     user.label = "PIN1";
-    user.reference = 0x01;
+    user.id.reference = 0x01;
     EXPECT_TRUE(derivePinStatus(user, {user}, nullptr).canChange);
 
     PinEvidence vetoed = user;
@@ -336,7 +345,7 @@ TEST(PinLifecycleDerivation, NeedsChangeImpliesChangeOffered)
     // only the card's own change-disabled veto withholds it.
     PinEvidence e;
     e.label = "PIN1";
-    e.reference = 0x01;
+    e.id.reference = 0x01;
     e.needsChangeSignal = true;
 
     const auto quirkless = derivePinStatus(e, {e}, nullptr);
@@ -360,53 +369,10 @@ TEST(PinLifecycleDerivation, QuirkRowStillGovernsChangeWhenPresent)
     // a driver-reported must-change demand).
     PinEvidence e;
     e.label = "PIN1";
-    e.reference = 0x01;
+    e.id.reference = 0x01;
     FamilyQuirks row;
     row.id = FamilyId::CurrentLkCardEdge; // synthetic: no UserPin change knowledge
     EXPECT_FALSE(derivePinStatus(e, {e}, &row).canChange);
-}
-
-TEST(PinLifecycleDerivation, FamilyKeyActivationGuidanceIsForwarded)
-{
-    // Issuer-tool-only families carry a key-activation guidance text in
-    // their row; the derivation forwards it (display-only). Pending /
-    // holder-activatable stay conservatively off: asserting a
-    // deactivated signing key requires key or certificate state evidence
-    // no plugin reads yet.
-    const auto* q = findFamilyQuirks(FamilyId::AetPosta);
-    ASSERT_NE(q, nullptr);
-    ASSERT_TRUE(q->keyActivationGuidance.has_value());
-
-    PinEvidence user;
-    user.label = "PIN";
-    user.reference = 0x03;
-    const auto s = derivePinStatus(user, {user}, q);
-    ASSERT_TRUE(s.keyActivationGuidance.has_value());
-    EXPECT_EQ(s.keyActivationGuidance->key, q->keyActivationGuidance->key);
-    EXPECT_FALSE(s.keyActivationPending);
-    EXPECT_FALSE(s.keyActivatable);
-}
-
-TEST(PinLifecycleDerivation, KeyActivationGuidanceNotOnPukOrCan)
-{
-    // The guidance concerns the signing key a PIN guards; PUK and CAN
-    // records never own a signing key, so they must not carry it.
-    const auto* q = findFamilyQuirks(FamilyId::AetPosta);
-    ASSERT_NE(q, nullptr);
-
-    PinEvidence puk;
-    puk.label = "PUK";
-    puk.reference = 0x04;
-    puk.unblockingPinFlag = true;
-    EXPECT_FALSE(derivePinStatus(puk, {puk}, q).keyActivationGuidance.has_value());
-
-    PinEvidence can;
-    can.label = "CAN";
-    can.reference = 0x02;
-    can.changeDisabledFlag = true;
-    can.unblockDisabledFlag = true;
-    can.paceEvidence = true;
-    EXPECT_FALSE(derivePinStatus(can, {can}, q).keyActivationGuidance.has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -422,6 +388,45 @@ TEST(PinLifecycleDerivation, KeyActivationGuidanceNotOnPukOrCan)
 // AppletSuiteGen1 row (which deliberately withholds rrcVariantKnown pending
 // hardware verification) and without flipping any [HW-VERIFY] flag on it.
 // ---------------------------------------------------------------------------
+
+// The entry carries the id the evidence names the PIN by, and names the PIN
+// that unblocks it exactly when it is unblockable.
+TEST(PinLifecycleDerivation, UnblockedByNamesThePukExactlyWhenUnblockable)
+{
+    auto all = appletSuiteGen1All();
+    const PinId userId{0x86, PinScope::Global, {}};
+    const PinId pukId{0x93, PinScope::Global, {}};
+    all[0].id = userId;
+    all[1].id = pukId;
+    FamilyQuirks synthetic;
+    synthetic.id = FamilyId::AppletSuiteGen1;
+    auto& userKind = synthetic.kinds[static_cast<std::size_t>(PinKind::UserPin)];
+    userKind.rrcVariantKnown = true;
+    userKind.unblockStyle = UnblockStyle::UnblockAndChange;
+
+    const auto user = derivePinStatus(all[0], all, &synthetic);
+    EXPECT_EQ(user.id, userId);
+    ASSERT_TRUE(user.unblockable);
+    ASSERT_TRUE(user.unblockedBy.has_value());
+    EXPECT_EQ(*user.unblockedBy, pukId);
+
+    // The PUK itself: named by its own id, unblocked by nothing.
+    const auto puk = derivePinStatus(all[1], all, &synthetic);
+    EXPECT_EQ(puk.id, pukId);
+    EXPECT_FALSE(puk.unblockable);
+    EXPECT_FALSE(puk.unblockedBy.has_value());
+
+    // No family row: the chain is there, the unblock is not advertised.
+    const auto unknownFamily = derivePinStatus(all[0], all, nullptr);
+    EXPECT_FALSE(unknownFamily.unblockable);
+    EXPECT_FALSE(unknownFamily.unblockedBy.has_value());
+
+    // The PUK is blocked: nothing can unblock with it.
+    all[1].blocked = true;
+    const auto degraded = derivePinStatus(all[0], all, &synthetic);
+    EXPECT_FALSE(degraded.unblockable);
+    EXPECT_FALSE(degraded.unblockedBy.has_value());
+}
 
 namespace {
 
@@ -469,6 +474,98 @@ TEST(ResolveUnblockApdu, UnblockAndChangeSendsNewPinOnlyWhenCallerSuppliesOne)
     EXPECT_EQ(resetOnlyChoice.p1, quirks.rrcP1[static_cast<std::size_t>(UnblockStyle::UnblockAndChange)]);
     EXPECT_EQ(resetOnlyChoice.puk, "12345678");
     EXPECT_TRUE(resetOnlyChoice.newPin.empty()) << "holder chose reset-only: no new PIN supplied";
+}
+
+// ---------------------------------------------------------------------------
+// unblockRequestRefusal: whether an unblock request fits the PIN it names,
+// decided from the PIN's own entry before anything is sent -- the unblocking
+// PIN must be the one the entry names, and a new PIN value must be present or
+// absent as the entry's unblock style says.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const PinId kUnblockingPin{0x93, PinScope::Global, {}};
+
+// An entry as derivePinStatus leaves an unblockable PIN.
+PinStatusEntry unblockableEntry(UnblockStyle style)
+{
+    PinStatusEntry entry;
+    entry.id = PinId{0x86, PinScope::Global, {}};
+    entry.unblockable = true;
+    entry.unblockedBy = kUnblockingPin;
+    entry.unblockStyle = style;
+    return entry;
+}
+
+} // namespace
+
+TEST(UnblockRequestRefusal, ForeignPukIsRefused)
+{
+    const auto entry = unblockableEntry(UnblockStyle::UnblockAndChange);
+    // Another reference, and the same reference under another scope: neither
+    // is the PIN the entry names.
+    const PinId foreign[] = {PinId{0x94, PinScope::Global, {}}, PinId{0x93, PinScope::Application, {}},
+                             PinId{0x93, PinScope::Df, {0x0D, 0xF5}}, entry.id};
+    for (const auto& puk : foreign) {
+        EXPECT_EQ(unblockRequestRefusal(entry, puk, false), PINResultOutcome::PluginError);
+        EXPECT_EQ(unblockRequestRefusal(entry, puk, true), PINResultOutcome::PluginError);
+    }
+}
+
+TEST(UnblockRequestRefusal, ResetOnlyRefusesANewPin)
+{
+    const auto entry = unblockableEntry(UnblockStyle::ResetOnly);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, true), PINResultOutcome::PluginError);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, false), std::nullopt);
+}
+
+TEST(UnblockRequestRefusal, SetsNewPinRequiresANewPin)
+{
+    const auto entry = unblockableEntry(UnblockStyle::SetsNewPin);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, false), PINResultOutcome::PluginError);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, true), std::nullopt);
+}
+
+TEST(UnblockRequestRefusal, UnblockAndChangeAcceptsBoth)
+{
+    const auto entry = unblockableEntry(UnblockStyle::UnblockAndChange);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, false), std::nullopt);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, true), std::nullopt);
+}
+
+TEST(UnblockRequestRefusal, MatchingRequestIsAccepted)
+{
+    // The entry derivePinStatus gives for a PIN its PUK can unblock, asked
+    // for with the PUK that entry names.
+    auto all = appletSuiteGen1All();
+    all[0].id = PinId{0x86, PinScope::Global, {}};
+    all[1].id = kUnblockingPin;
+    const auto quirks = syntheticUnblockQuirks(UnblockStyle::ResetOnly, 0x01);
+    const auto entry = derivePinStatus(all[0], all, &quirks);
+    ASSERT_TRUE(entry.unblockable);
+
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, false), std::nullopt);
+}
+
+TEST(UnblockRequestRefusal, EntryWithoutUnblockedByIsRefused)
+{
+    // Nothing unblocks this PIN: whatever the request names, there is no
+    // unblock operation for it.
+    PinStatusEntry entry;
+    entry.id = PinId{0x86, PinScope::Global, {}};
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, false), PINResultOutcome::Unsupported);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, true), PINResultOutcome::Unsupported);
+    EXPECT_EQ(unblockRequestRefusal(entry, PinId{}, false), PINResultOutcome::Unsupported);
+}
+
+TEST(UnblockRequestRefusal, UnknownStyleIsRefused)
+{
+    // A PUK is named, how the unblock behaves is not known: no command form
+    // is assumed for it.
+    const auto entry = unblockableEntry(UnblockStyle::Unknown);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, false), PINResultOutcome::Unsupported);
+    EXPECT_EQ(unblockRequestRefusal(entry, kUnblockingPin, true), PINResultOutcome::Unsupported);
 }
 
 // ---------------------------------------------------------------------------

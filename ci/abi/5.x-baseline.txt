@@ -103,19 +103,27 @@ LibreSCRS::Certificate::ParsedCertificate::~ParsedCertificate()@@LM_5
 
 == libLibreSCRS_Plugin.so ==
 LibreSCRS::Plugin::Atr::matches(std::span<unsigned char const, 18446744073709551615ul>) const@@LM_5
-LibreSCRS::Plugin::CardPlugin::activateSigningKey(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Secure::String const&) const@@LM_5
-LibreSCRS::Plugin::CardPlugin::activateTransportPin(LibreSCRS::SmartCard::CardSession&, std::basic_string_view<char, std::char_traits<char> >, LibreSCRS::Secure::String const&, LibreSCRS::Secure::String const&) const@@LM_5
+LibreSCRS::Plugin::CanonicalPublicKey::Error::Error(LibreSCRS::Plugin::CanonicalPublicKey::Error::Kind, LibreSCRS::LocalizedText, std::optional<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >)@@LM_5
+LibreSCRS::Plugin::CanonicalPublicKey::fromCertificate(std::span<unsigned char const, 18446744073709551615ul>)@@LM_5
+LibreSCRS::Plugin::CanonicalPublicKey::fromEcPoint(std::span<unsigned char const, 18446744073709551615ul>, std::span<unsigned char const, 18446744073709551615ul>)@@LM_5
+LibreSCRS::Plugin::CanonicalPublicKey::fromRsaPublicKey(std::span<unsigned char const, 18446744073709551615ul>)@@LM_5
+LibreSCRS::Plugin::CanonicalPublicKey::fromSpki(std::span<unsigned char const, 18446744073709551615ul>)@@LM_5
+LibreSCRS::Plugin::CardPlugin::activateSigningKey(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::KeyId const&, LibreSCRS::Secure::String const&) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::activateTransportPin(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::PinId const&, LibreSCRS::Secure::String const&, LibreSCRS::Secure::String const&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::canHandle(std::span<unsigned char const, 18446744073709551615ul>) const@@LM_5
-LibreSCRS::Plugin::CardPlugin::changePIN(LibreSCRS::SmartCard::CardSession&, std::basic_string_view<char, std::char_traits<char> >, LibreSCRS::Secure::String const&, LibreSCRS::Secure::String const&) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::changePIN(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::PinId const&, LibreSCRS::Secure::String const&, LibreSCRS::Secure::String const&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::cscaAnchorDirectory[abi:cxx11]() const@@LM_5
-LibreSCRS::Plugin::CardPlugin::decipher(LibreSCRS::SmartCard::CardSession&, unsigned short, std::span<unsigned char const, 18446744073709551615ul>, LibreSCRS::Plugin::DecipherMechanism, LibreSCRS::CancelToken) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::decipher(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::KeyId const&, std::span<unsigned char const, 18446744073709551615ul>, LibreSCRS::Plugin::DecipherMechanism, LibreSCRS::CancelToken) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::depositPin(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::PinId const&, LibreSCRS::Secure::String const&)@@LM_5
 LibreSCRS::Plugin::CardPlugin::getPINList(LibreSCRS::SmartCard::CardSession&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::preReadAuth(LibreSCRS::SmartCard::CardSession&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::readCard(LibreSCRS::SmartCard::CardSession&, std::function<void (std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, LibreSCRS::Plugin::CardFieldGroup const&)>, LibreSCRS::CancelToken) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::readCertificates(LibreSCRS::SmartCard::CardSession&) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::readKeys(LibreSCRS::SmartCard::CardSession&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::setCscaAnchorDirectory(std::filesystem::__cxx11::path)@@LM_5
 LibreSCRS::Plugin::CardPlugin::setTrustStore(std::shared_ptr<LibreSCRS::Trust::TrustStore const>)@@LM_5
-LibreSCRS::Plugin::CardPlugin::sign(LibreSCRS::SmartCard::CardSession&, unsigned short, std::span<unsigned char const, 18446744073709551615ul>, LibreSCRS::Plugin::SignMechanism, LibreSCRS::CancelToken) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::sign(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::KeyId const&, std::span<unsigned char const, 18446744073709551615ul>, LibreSCRS::Plugin::SignMechanism, LibreSCRS::CancelToken) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::unblockPIN(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::PinId const&, LibreSCRS::Plugin::PinId const&, LibreSCRS::Secure::String const&, LibreSCRS::Secure::String const&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::~CardPlugin()@@LM_5
 LibreSCRS::Plugin::CardPluginService::CardPluginService(LibreSCRS::Plugin::CardPluginService&&)@@LM_5
 LibreSCRS::Plugin::CardPluginService::CardPluginService(std::filesystem::__cxx11::path, std::shared_ptr<LibreSCRS::Trust::TrustStore const>)@@LM_5
@@ -129,6 +137,7 @@ LibreSCRS::Plugin::CardPluginService::setCscaAnchorDirectory(std::filesystem::__
 LibreSCRS::Plugin::CardPluginService::size() const@@LM_5
 LibreSCRS::Plugin::CardPluginService::~CardPluginService()@@LM_5
 LibreSCRS::Plugin::SecurityStatus::computeOverall()@@LM_5
+LibreSCRS::Plugin::signatureVerifies(std::span<unsigned char const, 18446744073709551615ul>, LibreSCRS::Plugin::SignMechanism, std::span<unsigned char const, 18446744073709551615ul>, std::span<unsigned char const, 18446744073709551615ul>)@@LM_5
 
 == libLibreSCRS_Signing.so ==
 LibreSCRS::Signing::SigningRequest::Builder::Builder()@@LM_5
@@ -137,7 +146,7 @@ LibreSCRS::Signing::SigningRequest::Builder::allowExpiredCert(bool)@@LM_5
 LibreSCRS::Signing::SigningRequest::Builder::buildForBufferSign() &&@@LM_5
 LibreSCRS::Signing::SigningRequest::Builder::documentName(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >)@@LM_5
 LibreSCRS::Signing::SigningRequest::Builder::format(LibreSCRS::Signing::SignatureFormat)@@LM_5
-LibreSCRS::Signing::SigningRequest::Builder::keyId(std::vector<unsigned char, std::allocator<unsigned char> >)@@LM_5
+LibreSCRS::Signing::SigningRequest::Builder::keyId(LibreSCRS::Plugin::KeyId)@@LM_5
 LibreSCRS::Signing::SigningRequest::Builder::level(LibreSCRS::Signing::SignatureLevel)@@LM_5
 LibreSCRS::Signing::SigningRequest::Builder::location(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >)@@LM_5
 LibreSCRS::Signing::SigningRequest::Builder::operator=(LibreSCRS::Signing::SigningRequest::Builder&&)@@LM_5
@@ -164,7 +173,7 @@ LibreSCRS::Signing::SigningService::SigningService(LibreSCRS::Signing::SigningSe
 LibreSCRS::Signing::SigningService::SigningService(std::shared_ptr<LibreSCRS::Trust::TrustStoreService>, LibreSCRS::Signing::TsaProvider)@@LM_5
 LibreSCRS::Signing::SigningService::operator bool() const@@LM_5
 LibreSCRS::Signing::SigningService::operator=(LibreSCRS::Signing::SigningService&&)@@LM_5
-LibreSCRS::Signing::SigningService::sign(LibreSCRS::Signing::SigningRequest const&, std::span<unsigned char const, 18446744073709551615ul>, std::function<LibreSCRS::Auth::CredentialResult (LibreSCRS::Auth::AuthRequirement const&)>, std::shared_ptr<LibreSCRS::Plugin::CardPlugin const> const&, std::shared_ptr<LibreSCRS::SmartCard::CardSession> const&, LibreSCRS::Plugin::CertificateData const&, std::span<LibreSCRS::Plugin::CertificateData const, 18446744073709551615ul>)@@LM_5
+LibreSCRS::Signing::SigningService::sign(LibreSCRS::Signing::SigningRequest const&, std::span<unsigned char const, 18446744073709551615ul>, std::function<LibreSCRS::Auth::CredentialResult (LibreSCRS::Auth::AuthRequirement const&)>, std::shared_ptr<LibreSCRS::Plugin::CardPlugin const> const&, std::shared_ptr<LibreSCRS::SmartCard::CardSession> const&, LibreSCRS::Plugin::CertificateData const&, LibreSCRS::Plugin::KeyData const&, std::span<LibreSCRS::Plugin::CertificateData const, 18446744073709551615ul>)@@LM_5
 LibreSCRS::Signing::SigningService::~SigningService()@@LM_5
 LibreSCRS::Signing::VisualSignatureParams::Builder::Builder()@@LM_5
 LibreSCRS::Signing::VisualSignatureParams::Builder::Builder(LibreSCRS::Signing::VisualSignatureParams::Builder&&)@@LM_5

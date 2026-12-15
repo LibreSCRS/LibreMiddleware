@@ -5,13 +5,24 @@
 #include <LibreSCRS/Certificate/ObjectIdentifier.h>
 #include <LibreSCRS/Certificate/ParsedCertificate.h>
 
+#include <LibreSCRS_internal/Certificate/PublicKeyDescription.h>
+#include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
+
+#include "ec_test_key.h"
+#include "rsa_test_key.h"
+
 #include <gtest/gtest.h>
+
+#include <openssl/crypto.h>
+#include <openssl/x509.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -162,6 +173,51 @@ TEST(ParsedCertificate, PublicKeyInfoForEcdsa)
     auto pk = cert->publicKey();
     EXPECT_EQ(pk.algorithm, PublicKeyAlgorithm::ECDSA);
     EXPECT_FALSE(pk.curveOid.empty());
+}
+
+// The description of a key is one rule: what a bare SubjectPublicKeyInfo says
+// is what the certificate over the same key says.
+TEST(ParsedCertificate, SpkiDescriptionMatchesTheCertificate)
+{
+    const auto ec = LibreSCRS::TestSupport::makeEcTestKey("P-384");
+    const auto rsa = LibreSCRS::TestSupport::makeRsaTestKey();
+    for (const auto& certDer : {ec.certDer, rsa.certDer}) {
+        const auto cert = ParsedCertificate::fromDer(certDer);
+        ASSERT_TRUE(cert.has_value());
+        const auto fromCertificate = cert->publicKey();
+        const auto fromSpki =
+            LibreSCRS::Certificate::detail::publicKeyInfoFromSpki(LibreSCRS::TestSupport::spkiOf(certDer));
+        ASSERT_TRUE(fromSpki.has_value());
+        EXPECT_EQ(fromSpki->algorithm, fromCertificate.algorithm);
+        EXPECT_EQ(fromSpki->bitLength, fromCertificate.bitLength);
+        EXPECT_EQ(fromSpki->algorithmOid, fromCertificate.algorithmOid);
+        EXPECT_EQ(fromSpki->curveOid, fromCertificate.curveOid);
+    }
+    // And the description is not an empty one on both sides.
+    const auto ecInfo =
+        LibreSCRS::Certificate::detail::publicKeyInfoFromSpki(LibreSCRS::TestSupport::spkiOf(ec.certDer));
+    ASSERT_TRUE(ecInfo.has_value());
+    EXPECT_EQ(ecInfo->algorithm, PublicKeyAlgorithm::ECDSA);
+    EXPECT_EQ(ecInfo->bitLength, 384);
+    EXPECT_FALSE(ecInfo->curveOid.empty());
+    const auto rsaInfo =
+        LibreSCRS::Certificate::detail::publicKeyInfoFromSpki(LibreSCRS::TestSupport::spkiOf(rsa.certDer));
+    ASSERT_TRUE(rsaInfo.has_value());
+    EXPECT_EQ(rsaInfo->algorithm, PublicKeyAlgorithm::RSA);
+    EXPECT_EQ(rsaInfo->bitLength, 2048);
+    EXPECT_TRUE(rsaInfo->curveOid.empty());
+}
+
+TEST(ParsedCertificate, SpkiDescriptionRefusesWhatIsNotOneSpki)
+{
+    using LibreSCRS::Certificate::detail::publicKeyInfoFromSpki;
+    EXPECT_FALSE(publicKeyInfoFromSpki({}).has_value());
+    const std::vector<std::uint8_t> emptySequence{0x30, 0x00};
+    EXPECT_FALSE(publicKeyInfoFromSpki(emptySequence).has_value());
+    auto trailing = LibreSCRS::TestSupport::spkiOf(LibreSCRS::TestSupport::makeEcTestKey("P-384").certDer);
+    ASSERT_TRUE(publicKeyInfoFromSpki(trailing).has_value());
+    trailing.push_back(0x00);
+    EXPECT_FALSE(publicKeyInfoFromSpki(trailing).has_value());
 }
 
 // -----------------------------------------------------------------------------

@@ -67,7 +67,7 @@ TEST(CardPluginDecipher, DefaultIsNotImplemented)
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
     ASSERT_NE(session, nullptr);
     const std::array<std::uint8_t, 4> ct{0x01, 0x02, 0x03, 0x04};
-    DecipherResult r = p.decipher(*session, /*keyReference=*/0x42, ct, DecipherMechanism::RSA_PKCS1_V15);
+    DecipherResult r = p.decipher(*session, LibreSCRS::Plugin::KeyId{}, ct, DecipherMechanism::RSA_PKCS1_V15);
     EXPECT_EQ(r.outcome, DecipherResultOutcome::NotImplemented);
 }
 
@@ -80,6 +80,6 @@ TEST(CardPluginDecipher, EcdhRawDefaultIsNotImplemented)
     ASSERT_NE(session, nullptr);
     std::array<std::uint8_t, 97> point{};
     point[0] = 0x04;
-    DecipherResult r = p.decipher(*session, /*keyReference=*/0x47, point, DecipherMechanism::ECDH_RAW);
+    DecipherResult r = p.decipher(*session, LibreSCRS::Plugin::KeyId{}, point, DecipherMechanism::ECDH_RAW);
     EXPECT_EQ(r.outcome, DecipherResultOutcome::NotImplemented);
 }

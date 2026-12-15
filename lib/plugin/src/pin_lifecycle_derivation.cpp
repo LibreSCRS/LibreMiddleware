@@ -48,28 +48,12 @@ void resolveAuthIdChains(std::vector<PinEvidence>& evidence)
     }
 }
 
-std::optional<std::size_t> selectUserPin(const std::vector<PinEvidence>& evidence)
-{
-    std::optional<std::size_t> initialized;
-    for (std::size_t i = 0; i < evidence.size(); ++i) {
-        if (!evidence[i].initialized)
-            continue;
-        if (derivePinStatus(evidence[i], evidence, nullptr).kind != PinKind::UserPin)
-            continue;
-        if (evidence[i].localScope)
-            return i;
-        if (!initialized)
-            initialized = i;
-    }
-    return initialized;
-}
-
 PinStatusEntry derivePinStatus(const PinEvidence& e, const std::vector<PinEvidence>& allEvidence,
                                const FamilyQuirks* quirks)
 {
     PinStatusEntry out;
+    out.id = e.id;
     out.label = e.label;
-    out.reference = e.reference;
 
     // ---- kind (evidence rules) ----
     // Note: "is the chain target of another PIN" is folded into
@@ -88,7 +72,7 @@ PinStatusEntry derivePinStatus(const PinEvidence& e, const std::vector<PinEviden
         out.kind = PinKind::Puk;
     } else if (e.localScope && e.inQscdDf) {
         out.kind = PinKind::SignPin;
-    } else if (!e.soPinFlag && e.reference != 0) {
+    } else if (!e.soPinFlag && e.id.reference != 0) {
         out.kind = PinKind::UserPin;
     } // soPin-only, non-unblocker → stays Unknown
 
@@ -121,23 +105,12 @@ PinStatusEntry derivePinStatus(const PinEvidence& e, const std::vector<PinEviden
     const bool pukPresentable = puk && !puk->blocked;
     if (puk && quirks && quirks->rrcVariantKnown(out.kind) && !e.unblockDisabledFlag && pukPresentable) {
         out.unblockable = true;
+        out.unblockedBy = puk->id;
         out.unblockStyle = quirks->unblockStyle(out.kind);
         out.recovery = PinRecovery::HolderViaPuk;
     } else if (quirks) {
         out.recovery = quirks->blockedRecovery(out.kind);
         out.blockedGuidance = quirks->blockedGuidance(out.kind);
-    }
-
-    // ---- key activation (family knowledge; display-only this increment) --
-    // keyActivationPending / keyActivatable keep their conservative false
-    // defaults: asserting a deactivated signing key requires key or
-    // certificate state evidence no plugin reads yet. The family's
-    // guidance text IS forwarded — on credentials that could guard
-    // signing, never on PUK/CAN records — so hosts can explain
-    // issuer-tool-only activation once a pending state becomes
-    // assertable.
-    if (quirks && quirks->keyActivationGuidance.has_value() && out.kind != PinKind::Puk && out.kind != PinKind::Can) {
-        out.keyActivationGuidance = quirks->keyActivationGuidance;
     }
 
     // ---- counters & probe safety ----
@@ -161,6 +134,27 @@ UnblockApdu resolveUnblockApdu(UnblockStyle style, const FamilyQuirks& quirks, s
         out.newPin = newPin;
     }
     return out;
+}
+
+std::optional<PINResultOutcome> unblockRequestRefusal(const PinStatusEntry& entry, const PinId& puk,
+                                                      bool hasNewPin) noexcept
+{
+    if (!entry.unblockedBy.has_value())
+        return PINResultOutcome::Unsupported;
+    if (puk != *entry.unblockedBy)
+        return PINResultOutcome::PluginError;
+    switch (entry.unblockStyle) {
+    case UnblockStyle::ResetOnly:
+        return hasNewPin ? std::optional{PINResultOutcome::PluginError} : std::nullopt;
+    case UnblockStyle::SetsNewPin:
+        return hasNewPin ? std::nullopt : std::optional{PINResultOutcome::PluginError};
+    case UnblockStyle::UnblockAndChange:
+        return std::nullopt;
+    case UnblockStyle::Unknown:
+        break;
+    }
+    // No known style: no command form is assumed for this PIN.
+    return PINResultOutcome::Unsupported;
 }
 
 TransportChangeApdu resolveTransportChangeApdu(std::uint8_t transportChangeP1, std::string_view transport,

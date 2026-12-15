@@ -5,26 +5,13 @@
 
 #include <ber.h>
 
-#include <LibreSCRS_internal/Crypto/EcdsaSig.h>
-#include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
-
-#include <openssl/bn.h>
-#include <openssl/crypto.h>
-#include <openssl/ec.h>
-#include <openssl/evp.h>
-#include <openssl/x509.h>
-
 #include <algorithm>
-#include <climits>
 #include <cstddef>
 #include <utility>
 
 namespace pkcs15 {
 
 namespace {
-
-using LibreSCRS::Internal::Crypto::EvpPkeyCtxPtr;
-using LibreSCRS::Internal::Crypto::X509Ptr;
 
 // The widest field a card's curve has: P-521, 66 bytes.
 constexpr std::size_t kMaxFieldBytes = 66;
@@ -106,37 +93,6 @@ std::optional<std::vector<std::uint8_t>> ecdsaRawFromCardReply(std::span<const s
     if (acceptedCount != 1)
         return std::nullopt; // nothing verifies, or two readings both claim to
     return accepted;
-}
-
-bool ecdsaRawVerifiesWithCertificate(std::span<const std::uint8_t> certDer, std::span<const std::uint8_t> hash,
-                                     std::span<const std::uint8_t> rawRs) noexcept
-{
-    if (certDer.empty() || certDer.size() > static_cast<std::size_t>(LONG_MAX) || hash.empty() || rawRs.empty() ||
-        rawRs.size() % 2 != 0 || rawRs.size() / 2 > static_cast<std::size_t>(INT_MAX))
-        return false;
-    const unsigned char* p = certDer.data();
-    const X509Ptr cert(d2i_X509(nullptr, &p, static_cast<long>(certDer.size())));
-    if (!cert)
-        return false;
-    EVP_PKEY* publicKey = X509_get0_pubkey(cert.get());
-    if (publicKey == nullptr || EVP_PKEY_get_base_id(publicKey) != EVP_PKEY_EC)
-        return false;
-    const int half = static_cast<int>(rawRs.size() / 2);
-    // Leading zeros do not change r or s, so a signature at another width
-    // would verify all the same; the halves must be the curve's width.
-    if (half != (EVP_PKEY_get_bits(publicKey) + 7) / 8)
-        return false;
-    std::vector<std::uint8_t> der;
-    try {
-        der = LibreSCRS::Internal::Crypto::ecdsaRawToDer(rawRs);
-    } catch (...) {
-        return false; // noexcept: an allocation failure is "does not verify"
-    }
-    if (der.empty())
-        return false;
-    const EvpPkeyCtxPtr ctx(EVP_PKEY_CTX_new(publicKey, nullptr));
-    return ctx && EVP_PKEY_verify_init(ctx.get()) == 1 &&
-           EVP_PKEY_verify(ctx.get(), der.data(), der.size(), hash.data(), hash.size()) == 1;
 }
 
 } // namespace pkcs15

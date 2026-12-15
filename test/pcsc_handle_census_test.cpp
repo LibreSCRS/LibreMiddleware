@@ -193,7 +193,7 @@ LibreSCRS::Signing::SigningResult signOnce(const std::shared_ptr<LibreSCRS::Sign
     static const std::vector<std::uint8_t> document{'t', 'o', ' ', 'b', 'e', ' ', 's', 'i', 'g', 'n', 'e', 'd'};
     const auto certs = plugin->readCertificates(*session);
     return svc->sign(makeBufferRequest(), std::span<const std::uint8_t>{document}, provider, plugin, session,
-                     certs.front(), std::span<const LibreSCRS::Plugin::CertificateData>{certs});
+                     certs.front(), plugin->keyData(), std::span<const LibreSCRS::Plugin::CertificateData>{certs});
 }
 
 void setReaderSet(const std::string& semicolonSeparated)
@@ -283,7 +283,7 @@ TEST_F(PcscHandleCensusTest, ConcurrentOperationOnNeighbourIsUndisturbed)
         return r;
     };
     auto neighbourOperation = std::async(std::launch::async, [&] {
-        return neighbourPlugin->sign(*neighbour, 0x01, std::vector<std::uint8_t>(32, 0x11),
+        return neighbourPlugin->sign(*neighbour, LibreSCRS::Plugin::KeyId{}, std::vector<std::uint8_t>(32, 0x11),
                                      LibreSCRS::Plugin::SignMechanism::ECDSA_SHA256);
     });
     inside.get_future().wait();

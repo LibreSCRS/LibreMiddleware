@@ -1,6 +1,6 @@
 # LibreSCRS public ABI LAYOUT snapshot
 # soversion: 5
-# clang: clang version 22.1.8
+# clang: clang version 23.1.5
 # libstdc++: _GLIBCXX_RELEASE 16
 # host: linux-x86_64
 #
@@ -73,6 +73,14 @@ LibreSCRS::Plugin::ActivationProfile	sizeof=40 align=8
 LibreSCRS::Plugin::Atr	  +0     class std::vector<unsigned char> bytes
 LibreSCRS::Plugin::Atr	  +24    class std::optional<class std::vector<unsigned char> > mask
 LibreSCRS::Plugin::Atr	sizeof=56 align=8
+LibreSCRS::Plugin::CanonicalPublicKey	  +0     struct LibreSCRS::Plugin::KeyId id
+LibreSCRS::Plugin::CanonicalPublicKey	  +32    class std::vector<unsigned char> spki
+LibreSCRS::Plugin::CanonicalPublicKey	  +56    struct LibreSCRS::Certificate::PublicKeyInfo info
+LibreSCRS::Plugin::CanonicalPublicKey	sizeof=128 align=8
+LibreSCRS::Plugin::CanonicalPublicKey::Error	  +0     Kind kind
+LibreSCRS::Plugin::CanonicalPublicKey::Error	  +72    class std::optional<class std::basic_string<char> > diagnosticDetail
+LibreSCRS::Plugin::CanonicalPublicKey::Error	  +8     struct LibreSCRS::LocalizedText userMessage
+LibreSCRS::Plugin::CanonicalPublicKey::Error	sizeof=112 align=8
 LibreSCRS::Plugin::CardData	  +0     class std::basic_string<char> cardType
 LibreSCRS::Plugin::CardData	  +32    class std::vector<struct LibreSCRS::Plugin::CardFieldGroup> groups
 LibreSCRS::Plugin::CardData	sizeof=56 align=8
@@ -96,15 +104,30 @@ LibreSCRS::Plugin::CardPluginService	  +0     class std::unique_ptr<struct Libre
 LibreSCRS::Plugin::CardPluginService	sizeof=8 align=8
 LibreSCRS::Plugin::CertificateData	  +0     class std::basic_string<char> label
 LibreSCRS::Plugin::CertificateData	  +32    class std::vector<unsigned char> derBytes
-LibreSCRS::Plugin::CertificateData	  +56    class std::optional<unsigned short> keyFID
-LibreSCRS::Plugin::CertificateData	  +64    class std::vector<unsigned char> ckaId
-LibreSCRS::Plugin::CertificateData	  +88    _Bool alwaysAuthenticate
-LibreSCRS::Plugin::CertificateData	  +89    _Bool canDerive
-LibreSCRS::Plugin::CertificateData	  +90    _Bool canSignPss
+LibreSCRS::Plugin::CertificateData	  +56    Pairing pairing
+LibreSCRS::Plugin::CertificateData	  +57    class std::optional<struct LibreSCRS::Plugin::KeyId> key
 LibreSCRS::Plugin::CertificateData	sizeof=96 align=8
 LibreSCRS::Plugin::DecipherResult	  +0     class std::vector<unsigned char> plaintext
 LibreSCRS::Plugin::DecipherResult	  +24    DecipherResultOutcome outcome
 LibreSCRS::Plugin::DecipherResult	sizeof=32 align=8
+LibreSCRS::Plugin::KeyData	  +0     struct LibreSCRS::Plugin::KeyId id
+LibreSCRS::Plugin::KeyData	  +128   class std::basic_string<char> label
+LibreSCRS::Plugin::KeyData	  +160   class std::vector<unsigned char> cardId
+LibreSCRS::Plugin::KeyData	  +184   KeyProtection protection
+LibreSCRS::Plugin::KeyData	  +192   class std::optional<struct LibreSCRS::Plugin::PinId> pin
+LibreSCRS::Plugin::KeyData	  +232   class std::optional<struct LibreSCRS::LocalizedText> activationGuidance
+LibreSCRS::Plugin::KeyData	  +304   _Bool canSign
+LibreSCRS::Plugin::KeyData	  +305   _Bool canDecipher
+LibreSCRS::Plugin::KeyData	  +306   _Bool canDerive
+LibreSCRS::Plugin::KeyData	  +307   _Bool canSignPss
+LibreSCRS::Plugin::KeyData	  +308   _Bool alwaysAuthenticate
+LibreSCRS::Plugin::KeyData	  +309   _Bool activationPending
+LibreSCRS::Plugin::KeyData	  +310   _Bool activatable
+LibreSCRS::Plugin::KeyData	  +32    class std::vector<unsigned char> publicKey
+LibreSCRS::Plugin::KeyData	  +56    struct LibreSCRS::Certificate::PublicKeyInfo keyInfo
+LibreSCRS::Plugin::KeyData	sizeof=312 align=8
+LibreSCRS::Plugin::KeyId	  +0     struct std::array<unsigned char, 32> bytes
+LibreSCRS::Plugin::KeyId	sizeof=32 align=1
 LibreSCRS::Plugin::LoadOutcome	  +0     class std::filesystem::path soPath
 LibreSCRS::Plugin::LoadOutcome	  +40    class std::basic_string<char> pluginId
 LibreSCRS::Plugin::LoadOutcome	  +72    Status status
@@ -114,36 +137,40 @@ LibreSCRS::Plugin::PINResult	  +0     class std::optional<int> retriesLeft
 LibreSCRS::Plugin::PINResult	  +8     _Bool blocked
 LibreSCRS::Plugin::PINResult	  +9     PINResultOutcome outcome
 LibreSCRS::Plugin::PINResult	sizeof=12 align=4
-LibreSCRS::Plugin::PinStatusEntry	  +0     class std::basic_string<char> label
-LibreSCRS::Plugin::PinStatusEntry	  +160   PinKind kind
-LibreSCRS::Plugin::PinStatusEntry	  +161   PinState state
-LibreSCRS::Plugin::PinStatusEntry	  +164   class std::optional<int> retriesMax
-LibreSCRS::Plugin::PinStatusEntry	  +172   class std::optional<int> usesLeft
-LibreSCRS::Plugin::PinStatusEntry	  +180   class std::optional<int> usesMax
-LibreSCRS::Plugin::PinStatusEntry	  +188   class std::optional<int> unblocksLeft
-LibreSCRS::Plugin::PinStatusEntry	  +196   UnblockStyle unblockStyle
-LibreSCRS::Plugin::PinStatusEntry	  +197   _Bool activatable
-LibreSCRS::Plugin::PinStatusEntry	  +198   _Bool keyActivationPending
-LibreSCRS::Plugin::PinStatusEntry	  +199   _Bool keyActivatable
-LibreSCRS::Plugin::PinStatusEntry	  +200   PinRecovery recovery
-LibreSCRS::Plugin::PinStatusEntry	  +201   _Bool probeSafe
-LibreSCRS::Plugin::PinStatusEntry	  +208   class std::optional<struct LibreSCRS::LocalizedText> keyActivationGuidance
-LibreSCRS::Plugin::PinStatusEntry	  +32    std::uint8_t reference
-LibreSCRS::Plugin::PinStatusEntry	  +36    class std::optional<int> retriesLeft
-LibreSCRS::Plugin::PinStatusEntry	  +48    class std::optional<unsigned long> minLength
-LibreSCRS::Plugin::PinStatusEntry	  +64    class std::optional<unsigned long> maxLength
-LibreSCRS::Plugin::PinStatusEntry	  +80    _Bool canChange
-LibreSCRS::Plugin::PinStatusEntry	  +81    _Bool unblockable
-LibreSCRS::Plugin::PinStatusEntry	  +88    class std::optional<struct LibreSCRS::LocalizedText> blockedGuidance
-LibreSCRS::Plugin::PinStatusEntry	sizeof=280 align=8
+LibreSCRS::Plugin::PinId	  +0     std::uint8_t reference
+LibreSCRS::Plugin::PinId	  +1     PinScope scope
+LibreSCRS::Plugin::PinId	  +8     class std::vector<unsigned char> dfPath
+LibreSCRS::Plugin::PinId	sizeof=32 align=8
+LibreSCRS::Plugin::PinStatusEntry	  +0     struct LibreSCRS::Plugin::PinId id
+LibreSCRS::Plugin::PinStatusEntry	  +128   class std::optional<int> retriesLeft
+LibreSCRS::Plugin::PinStatusEntry	  +136   class std::optional<unsigned long> minLength
+LibreSCRS::Plugin::PinStatusEntry	  +152   class std::optional<unsigned long> maxLength
+LibreSCRS::Plugin::PinStatusEntry	  +168   _Bool canChange
+LibreSCRS::Plugin::PinStatusEntry	  +169   _Bool unblockable
+LibreSCRS::Plugin::PinStatusEntry	  +176   class std::optional<struct LibreSCRS::LocalizedText> blockedGuidance
+LibreSCRS::Plugin::PinStatusEntry	  +248   PinKind kind
+LibreSCRS::Plugin::PinStatusEntry	  +249   PinState state
+LibreSCRS::Plugin::PinStatusEntry	  +252   class std::optional<int> retriesMax
+LibreSCRS::Plugin::PinStatusEntry	  +260   class std::optional<int> usesLeft
+LibreSCRS::Plugin::PinStatusEntry	  +268   class std::optional<int> usesMax
+LibreSCRS::Plugin::PinStatusEntry	  +276   class std::optional<int> unblocksLeft
+LibreSCRS::Plugin::PinStatusEntry	  +284   UnblockStyle unblockStyle
+LibreSCRS::Plugin::PinStatusEntry	  +285   _Bool activatable
+LibreSCRS::Plugin::PinStatusEntry	  +286   PinRecovery recovery
+LibreSCRS::Plugin::PinStatusEntry	  +287   _Bool probeSafe
+LibreSCRS::Plugin::PinStatusEntry	  +32    class std::optional<struct LibreSCRS::Plugin::PinId> unblockedBy
+LibreSCRS::Plugin::PinStatusEntry	  +72    class std::vector<struct LibreSCRS::Plugin::KeyId> protects
+LibreSCRS::Plugin::PinStatusEntry	  +96    class std::basic_string<char> label
+LibreSCRS::Plugin::PinStatusEntry	sizeof=288 align=8
 LibreSCRS::Plugin::ReadResult	  +0     Status status
 LibreSCRS::Plugin::ReadResult	  +136   class std::optional<class std::basic_string<char> > diagnosticDetail
 LibreSCRS::Plugin::ReadResult	  +72    struct LibreSCRS::LocalizedText userMessage
 LibreSCRS::Plugin::ReadResult	  +8     class std::optional<struct LibreSCRS::Plugin::CardData> data
 LibreSCRS::Plugin::ReadResult	sizeof=176 align=8
 LibreSCRS::Plugin::ScopedPinDeposit	  +0     CardPlugin * plugin
+LibreSCRS::Plugin::ScopedPinDeposit	  +16    struct LibreSCRS::Plugin::PinId pin
 LibreSCRS::Plugin::ScopedPinDeposit	  +8     LibreSCRS::SmartCard::CardSession & session
-LibreSCRS::Plugin::ScopedPinDeposit	sizeof=16 align=8
+LibreSCRS::Plugin::ScopedPinDeposit	sizeof=48 align=8
 LibreSCRS::Plugin::SecurityCheck	  +0     class std::basic_string<char> checkId
 LibreSCRS::Plugin::SecurityCheck	  +104   class std::basic_string<char> errorDetail
 LibreSCRS::Plugin::SecurityCheck	  +32    SecurityCategory category
@@ -261,8 +288,8 @@ Vtable for 'VtProbe'
    7 | LibreSCRS::Plugin::ReadResult VtProbe::doReadCard(LibreSCRS::SmartCard::CardSession &, GroupCallback) const
    8 | std::vector<CertificateData> LibreSCRS::Plugin::CardPlugin::doReadCertificates(LibreSCRS::SmartCard::CardSession &) const
    9 | std::vector<PinStatusEntry> LibreSCRS::Plugin::CardPlugin::doGetPINList(LibreSCRS::SmartCard::CardSession &) const
-  10 | PINResult LibreSCRS::Plugin::CardPlugin::doChangePIN(LibreSCRS::SmartCard::CardSession &, std::string_view, const LibreSCRS::Secure::String &, const LibreSCRS::Secure::String &) const
-  11 | SignResult LibreSCRS::Plugin::CardPlugin::doSign(LibreSCRS::SmartCard::CardSession &, std::uint16_t, std::span<const std::uint8_t>, SignMechanism) const
+  10 | PINResult LibreSCRS::Plugin::CardPlugin::doChangePIN(LibreSCRS::SmartCard::CardSession &, const PinId &, const LibreSCRS::Secure::String &, const LibreSCRS::Secure::String &) const
+  11 | SignResult LibreSCRS::Plugin::CardPlugin::doSign(LibreSCRS::SmartCard::CardSession &, const KeyId &, std::span<const std::uint8_t>, SignMechanism) const
   12 | CardFieldGroup LibreSCRS::Plugin::CardPlugin::readTokenInfo(LibreSCRS::SmartCard::CardSession &) const
   13 | void LibreSCRS::Plugin::CardPlugin::setCredentials(LibreSCRS::SmartCard::CardSession &, std::string_view, const LibreSCRS::Secure::String &)
   14 | void LibreSCRS::Plugin::CardPlugin::clearCredentials(LibreSCRS::SmartCard::CardSession &)
@@ -270,9 +297,12 @@ Vtable for 'VtProbe'
   16 | void LibreSCRS::Plugin::CardPlugin::seedCredentials(LibreSCRS::SmartCard::CardSession &, const ActivationProfile &) const
   17 | Auth::PreReadAuthMethod LibreSCRS::Plugin::CardPlugin::preReadAuth(LibreSCRS::SmartCard::CardSession &) const
   18 | void LibreSCRS::Plugin::CardPlugin::doSetTrustStore(std::shared_ptr<const LibreSCRS::Trust::TrustStore>)
-  19 | DecipherResult LibreSCRS::Plugin::CardPlugin::doDecipher(LibreSCRS::SmartCard::CardSession &, std::uint16_t, std::span<const std::uint8_t>, DecipherMechanism) const
-  20 | PINResult LibreSCRS::Plugin::CardPlugin::doActivateTransportPin(LibreSCRS::SmartCard::CardSession &, std::string_view, const LibreSCRS::Secure::String &, const LibreSCRS::Secure::String &) const
-  21 | PINResult LibreSCRS::Plugin::CardPlugin::doActivateSigningKey(LibreSCRS::SmartCard::CardSession &, const LibreSCRS::Secure::String &) const
+  19 | DecipherResult LibreSCRS::Plugin::CardPlugin::doDecipher(LibreSCRS::SmartCard::CardSession &, const KeyId &, std::span<const std::uint8_t>, DecipherMechanism) const
+  20 | PINResult LibreSCRS::Plugin::CardPlugin::doActivateTransportPin(LibreSCRS::SmartCard::CardSession &, const PinId &, const LibreSCRS::Secure::String &, const LibreSCRS::Secure::String &) const
+  21 | PINResult LibreSCRS::Plugin::CardPlugin::doActivateSigningKey(LibreSCRS::SmartCard::CardSession &, const KeyId &, const LibreSCRS::Secure::String &) const
+  22 | std::vector<KeyData> LibreSCRS::Plugin::CardPlugin::doReadKeys(LibreSCRS::SmartCard::CardSession &) const
+  23 | PINResult LibreSCRS::Plugin::CardPlugin::doUnblockPIN(LibreSCRS::SmartCard::CardSession &, const PinId &, const PinId &, const LibreSCRS::Secure::String &, const LibreSCRS::Secure::String &) const
+  24 | bool LibreSCRS::Plugin::CardPlugin::doDepositPin(LibreSCRS::SmartCard::CardSession &, const PinId &, const LibreSCRS::Secure::String &)
 
 == plugin ABI sentinel ==
 inline constexpr std::uint32_t kCardPluginAbiVersion = 9;

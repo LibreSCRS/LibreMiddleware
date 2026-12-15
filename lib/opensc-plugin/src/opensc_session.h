@@ -11,7 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -21,15 +23,20 @@
 #include <vector>
 
 #include <LibreSCRS/CancelToken.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Plugin/ReadResult.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SecureChannel/ChannelErrors.h>
+#include <LibreSCRS/SmartCard/TransportError.h>
 #include <LibreSCRS_internal/Crypto/CleanseGuard.h>
 
 #include <libopensc/opensc.h>
 #include <libopensc/pkcs15.h>
 
+#include "key_pairing.h"
+#include "opensc_pin_classification.h"
 #include "opensc_reader_bridge.h"
 #include "opensc_user_consent.h"
 #include "pin_family_quirks.h" // FamilyId
@@ -156,12 +163,27 @@ struct OpenSCSession
     /// @ref runUnderChannel).
     std::mutex opMutex;
 
-    /// The PIN a host deposited with CardPlugin::setCredentials("pin") for the
-    /// next key operation on this session. Presented to the card inside that
-    /// operation's own card transaction (verifyThenRun), never in a separate
-    /// call. Empty when none is deposited.
+    /// The PIN values a host deposited with CardPlugin::depositPin for the key
+    /// operations on this session, each under the PIN it belongs to. A value
+    /// is presented to the card inside the operation's own card transaction
+    /// (verifyThenRun), never in a separate call, and only for a key whose
+    /// table row names that PIN. No entry holds an empty value.
     /// @guarded_by opMutex
-    LibreSCRS::Secure::String operationPin;
+    std::map<LibreSCRS::Plugin::PinId, LibreSCRS::Secure::String> pinDeposits;
+
+    /// The keys of the bound card and its certificates, paired by public key
+    /// (@ref keyTableOf): what readKeys and readCertificates answer from, and
+    /// where the PIN list reads the keys each PIN protects. Engaged once a
+    /// build judged every object it read; a build that could not is handed to
+    /// its caller and not kept, so the next call reads the card again. Gone
+    /// with the binding it was read from (@ref resetCardState).
+    /// @guarded_by opMutex
+    std::optional<LibreSCRS::Plugin::Internal::PairingTable> keyTable;
+
+    /// The key object of each @c keyTable->keys entry, in the same order.
+    /// They point into @ref p15card and die with it.
+    /// @guarded_by opMutex
+    std::vector<sc_pkcs15_object_t*> keyObjects;
 
     /// Single-session bridge: owns the librescrs-bridge sc_reader + its
     /// private data at a stable heap address. Holds no connection of its
@@ -198,18 +220,6 @@ struct ContextCounts
 /// bind to fail without a driver.
 [[nodiscard]] bool driverPresent(const sc_context_t* ctx, std::string_view shortName) noexcept;
 
-/// Resolve the on-card key object addressed by @p keyReference among the
-/// enumerated PRKEY objects, restricted to @p keyType (the PKCS#15 object
-/// type matching the requested mechanism family — e.g.
-/// @c SC_PKCS15_TYPE_PRKEY_RSA for RSA_PKCS, @c SC_PKCS15_TYPE_PRKEY_EC for
-/// the ECDSA mechanisms). Key references are only unique WITHIN a key
-/// family on some cards, so an unfiltered reference lookup could address an
-/// RSA key with an ECDSA request (or vice versa) when the references
-/// collide.
-[[nodiscard]] sc_pkcs15_object_t* selectKeyByReferenceAndType(sc_pkcs15_object_t* const* keyObjs, int keyCount,
-                                                              std::uint16_t keyReference,
-                                                              unsigned int keyType) noexcept;
-
 /// ECDSA signature buffer length for a key over a @p fieldLengthBits-bit
 /// field: EXACTLY 2*ceil(field/8) bytes (96 for P-384). Drivers write a
 /// fixed-width r||s into the WHOLE buffer, r and s right-aligned in its
@@ -237,7 +247,7 @@ struct ContextCounts
 /// and no peer-point width), on a card whose driver offers raw ECDH for that
 /// field (@p cardEcFlags, from ecAlgorithmFlags, includes
 /// SC_ALGORITHM_ECDH_CDH_RAW; without it sc_pkcs15_derive answers
-/// NOT_SUPPORTED -- after the PIN). What CertificateData::canDerive reports.
+/// NOT_SUPPORTED -- after the PIN). What KeyData::canDerive reports.
 [[nodiscard]] bool canDeriveWith(const sc_pkcs15_object_t& key, unsigned long cardEcFlags) noexcept;
 
 /// The algorithm flags the card's driver advertises for an RSA key with a
@@ -253,8 +263,230 @@ struct ContextCounts
 /// with a salt as long as the hash, and the card only exponentiates. Without
 /// raw RSA sc_pkcs15_compute_signature answers NOT_SUPPORTED -- after the
 /// PIN; a driver that pads PSS itself is handed the digest and picks the salt.
-/// What CertificateData::canSignPss reports.
+/// What KeyData::canSignPss reports.
 [[nodiscard]] bool canSignPssWith(const sc_pkcs15_object_t& key, unsigned long cardRsaFlags) noexcept;
+
+/// The plugin signs with @p key: an RSA or EC key the card lets sign, whose
+/// size is known (it sizes the signature buffer). What KeyData::canSign
+/// reports for a key whose protection the plugin can honour.
+[[nodiscard]] bool canSignWith(const sc_pkcs15_object_t& key) noexcept;
+
+/// The plugin deciphers with @p key: an RSA key the card lets decrypt or
+/// unwrap, with a known modulus (the block size). An EC key agrees on keys
+/// and deciphers nothing (@ref canDeriveWith). What KeyData::canDecipher
+/// reports.
+[[nodiscard]] bool canDecipherWith(const sc_pkcs15_object_t& key) noexcept;
+
+/// The public key object @p pubkey holds the card's own copy of its key --
+/// one that was not made from a certificate -- so a certificate can be checked
+/// against it. A structural rule, with no driver named:
+///  - an object an emulator made (@c emulated set) never is;
+///  - a value carried in the object itself (@c direct.raw or @c direct.spki)
+///    is, on a card OpenSC read as PKCS#15: its decoder took the value from
+///    the card's public key directory. On an emulated card (@p cardEmulated,
+///    SC_PKCS15_CARD_FLAG_EMULATED) the emulator filled it, from the
+///    certificate;
+///  - otherwise a path is, unless it is the path of a certificate
+///    (@p certificatePaths: of every X.509 object of the card).
+[[nodiscard]] bool isIndependentPublicKey(const sc_pkcs15_object_t& pubkey, bool cardEmulated,
+                                          std::span<const sc_path_t> certificatePaths) noexcept;
+
+/// What reading one object of the card for the key table came to.
+enum class CardRead : std::uint8_t {
+    Read,        ///< The object was read and decoded.
+    Absent,      ///< The card says the file does not exist.
+    Undecodable, ///< The card answered; what it holds is not the object.
+    NoVerdict,   ///< The card refused, or the read failed: nothing is known about the object.
+};
+
+/// The outcome a step that ASKS THE CARD -- selecting a file, reading it, a
+/// driver's own public key read -- stands for when it returned @p rc. Only a
+/// missing file is @c Absent. Everything else that is not success is
+/// @c NoVerdict: a refusal (a security status, a blocked or failed command),
+/// a reader failure, and also a code that elsewhere means "cannot decode"
+/// (not supported, invalid data), because from this step it describes the
+/// driver or the exchange, not what the card holds. A key must not be
+/// described from a certificate on the strength of any of them.
+[[nodiscard]] CardRead cardReadOutcome(int rc) noexcept;
+
+/// The outcome a step that only DECODES bytes already read stands for when it
+/// returned @p rc: the bytes are the object, or they are not
+/// (@c Undecodable). Running out of memory says nothing about the bytes.
+[[nodiscard]] CardRead decodeOutcome(int rc) noexcept;
+
+/// Reads the file at @p path whole into @p out; returns an OpenSC code. The
+/// one step of the key table that asks the card.
+using CardFileRead = std::function<int(const sc_path_t& path, bool privateObject, std::vector<std::uint8_t>& out)>;
+
+/// The public key of the public key object @p object as a DER
+/// SubjectPublicKeyInfo, with the card step and the decode step judged apart
+/// (@ref cardReadOutcome, @ref decodeOutcome). A value the object carries is
+/// only decoded. A key in a file is read through @p readFile and then decoded
+/// the way OpenSC decodes that file. Where the card's driver reads public
+/// keys itself the two steps cannot be told apart, so any failure but a
+/// missing file is @c NoVerdict. A key type OpenSC does not decode is
+/// @c Undecodable before anything is asked of the card or its driver; an
+/// object with neither a value nor a path is @c Absent. An EC-family key
+/// file OpenSC refuses -- it decodes a curve only by its name -- is handed
+/// out as the card holds it when it opens with one whole SEQUENCE, that
+/// element alone: @c Read, and whether those bytes are a key is for
+/// CanonicalPublicKey::fromSpki to say. Zero filling behind the key of a
+/// file is dropped in silence; anything else behind it is dropped with a
+/// warning in the log, and the key in front of it is still the card's copy.
+[[nodiscard]] CardRead readPublicKeySpki(sc_pkcs15_card_t* p15card, const sc_pkcs15_object_t& object,
+                                         const CardFileRead& readFile, std::vector<std::uint8_t>& out);
+
+/// The certificate of the certificate object @p object, DER as OpenSC parses
+/// it, with the card step and the decode step judged apart like
+/// @ref readPublicKeySpki. An object with neither a value nor a path is
+/// @c Absent. Bytes the card holds that OpenSC does not parse are
+/// @c Undecodable and are left in @p out as read; an empty file is
+/// @c Undecodable with nothing in @p out. OpenSC takes the first object of
+/// the file whatever follows it: zero filling is dropped in silence, anything
+/// else with a warning in the log that names the certificate.
+[[nodiscard]] CardRead readCertificateDer(sc_pkcs15_card_t* p15card, const sc_pkcs15_object_t& object,
+                                          const CardFileRead& readFile, std::vector<std::uint8_t>& out);
+
+/// What the card says about the private key @p key apart from its identity:
+/// label, the card's iD, how it is protected and what the plugin does with
+/// it. @c id, @c publicKey and @c keyInfo stay empty.
+///
+/// Protection: a key that names no PIN object and is not asked for per
+/// operation is @c None; a key whose auth_id is the id of a row of @p pins is
+/// @c Pin, with that row's @c PinId; a key that names a PIN the card does not
+/// have, or wants its PIN per operation and names none, is @c Unknown and is
+/// offered for nothing (every capability flag false). So is a key whose
+/// auth_id more than one row carries, or whose row has a @c PinId another row
+/// has too: a PIN that cannot be told from another is not presented.
+/// @param pins          @ref pinTableOf of the card.
+/// @param cardEcFlags   @ref ecAlgorithmFlags for the key's field.
+/// @param cardRsaFlags  @ref rsaAlgorithmFlags for the key's modulus.
+[[nodiscard]] LibreSCRS::Plugin::KeyData keyPolicyOf(const sc_pkcs15_object_t& key, std::span<const PinTableRow> pins,
+                                                     unsigned long cardEcFlags, unsigned long cardRsaFlags);
+
+/// The parsed objects of a bound card the key table is built from.
+struct CardObjects
+{
+    std::span<sc_pkcs15_object_t* const> keys;         ///< SC_PKCS15_TYPE_PRKEY
+    std::span<sc_pkcs15_object_t* const> publicKeys;   ///< SC_PKCS15_TYPE_PUBKEY
+    std::span<sc_pkcs15_object_t* const> certificates; ///< SC_PKCS15_TYPE_CERT_X509
+    std::span<sc_pkcs15_object_t* const> pins;         ///< SC_PKCS15_TYPE_AUTH_PIN
+};
+
+/// The two card reads the key table makes. Each fills @c out for
+/// CardRead::Read; @c readCertificate also for CardRead::Undecodable, with
+/// the bytes the card holds when it holds any.
+struct KeyTableSources
+{
+    /// The public key of a public key object, as a DER SubjectPublicKeyInfo.
+    std::function<CardRead(const sc_pkcs15_object_t& publicKey, std::vector<std::uint8_t>& out)> readPublicKey;
+    /// A certificate object's certificate, DER.
+    std::function<CardRead(const sc_pkcs15_object_t& certificate, std::vector<std::uint8_t>& out)> readCertificate;
+};
+
+/// A key table and whether it may be kept.
+struct KeyTableBuild
+{
+    LibreSCRS::Plugin::Internal::PairingTable table;
+    /// The key object of each @c table.keys entry, in the same order.
+    std::vector<sc_pkcs15_object_t*> keyObjects;
+    /// False when a read came to CardRead::NoVerdict: the table then names
+    /// fewer keys than the card may hold, and must be built again.
+    bool complete = true;
+};
+
+/// Builds the key table of a card: one piece of evidence per private key, one
+/// per certificate that could be read, paired by public key
+/// (LibreSCRS::Plugin::Internal::pairKeysAndCertificates).
+///
+/// A key's independent public key is the one public key object under its iD,
+/// when @ref isIndependentPublicKey accepts it and it reads and decodes. No
+/// such object, more than one, a missing file or undecodable content leave
+/// the key to be described by its certificates. A read that came to
+/// CardRead::NoVerdict leaves the key out altogether: it is not described
+/// from a certificate the card may contradict. Likewise a certificate whose
+/// read came to no verdict is left out, and with it every key under its iD
+/// that has no independent public key -- whether the certificates under that
+/// iD agree is not known. A certificate that is absent is left out and
+/// nothing else; one whose bytes do not decode is listed with them and pairs
+/// with no key.
+///
+/// @param card  The connected card, for what its driver offers per key size;
+///              may be nullptr (nothing is offered then).
+[[nodiscard]] KeyTableBuild buildKeyTable(const sc_pkcs15_card_t& p15card, sc_card_t* card, const CardObjects& objects,
+                                          const KeyTableSources& sources);
+
+/// The reads of the bound card @p p15card: @ref readPublicKeySpki and
+/// @ref readCertificateDer over sc_pkcs15_read_file.
+[[nodiscard]] KeyTableSources keyTableSourcesOf(sc_pkcs15_card_t* p15card);
+
+/// The key table of the bound session @p session, inside the caller's
+/// runUnderChannel callback: the one the session keeps, or a newly built one
+/// (kept when complete). Every key of the returned table comes with its key
+/// object, kept or not -- a caller that resolves a key it was just told about
+/// finds the object in the same answer. Building the table selects and reads
+/// files -- the card's public keys and certificates -- and presents no PIN:
+/// OpenSC's PIN cache is off (@ref bindWithoutPinCache), so a read never
+/// replays one.
+[[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session);
+
+/// @copydoc keyTableOf(OpenSCSession&)
+/// @param sources  The card reads to build with.
+[[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session, const KeyTableSources& sources);
+
+/// One key of a key table: its row and the key object the row was made from.
+struct TableKey
+{
+    LibreSCRS::Plugin::KeyData policy;
+    sc_pkcs15_object_t* object = nullptr;
+};
+
+/// The one key of @p build that carries the identity @p key. Nothing when the
+/// table has no such key, or more than one.
+[[nodiscard]] std::optional<TableKey> tableKeyOf(const KeyTableBuild& build, const LibreSCRS::Plugin::KeyId& key);
+
+/// Whether the table @p session keeps already answers a request for @p key
+/// with a refusal, without the card: it has no key under that identity, or
+/// the key's protection is unknown. False when the session keeps no table --
+/// the card has to be read to tell.
+/// @pre The caller holds @c session.opMutex.
+[[nodiscard]] bool keptTableRefuses(const OpenSCSession& session, const LibreSCRS::Plugin::KeyId& key);
+
+/// What a key is asked to do.
+enum class KeyOperation : std::uint8_t {
+    Sign,     ///< A signature: KeyData::canSign.
+    Decipher, ///< RSA decryption: KeyData::canDecipher.
+    Derive,   ///< EC key agreement: KeyData::canDerive.
+};
+
+/// The operation a decipher request for @p mechanism is: key agreement for
+/// @c ECDH_RAW, decryption otherwise.
+[[nodiscard]] constexpr KeyOperation keyOperationOf(LibreSCRS::Plugin::DecipherMechanism mechanism) noexcept
+{
+    return mechanism == LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW ? KeyOperation::Derive : KeyOperation::Decipher;
+}
+
+/// Whether the key @p policy describes is offered for @p operation: the card
+/// lets it and the plugin can do it. A key that is not is refused before its
+/// PIN is presented -- OpenSC would say so only afterwards.
+[[nodiscard]] constexpr bool keyOffers(const LibreSCRS::Plugin::KeyData& policy, KeyOperation operation) noexcept
+{
+    switch (operation) {
+    case KeyOperation::Sign:
+        return policy.canSign;
+    case KeyOperation::Decipher:
+        return policy.canDecipher;
+    case KeyOperation::Derive:
+        return policy.canDerive;
+    }
+    return false;
+}
+
+/// @ref keptTableRefuses for @p operation: also when the table describes the
+/// key as one not offered for it (@ref keyOffers).
+/// @pre The caller holds @c session.opMutex.
+[[nodiscard]] bool keptTableRefuses(const OpenSCSession& session, const LibreSCRS::Plugin::KeyId& key,
+                                    KeyOperation operation);
 
 /// What sc_pkcs15_compute_signature is told for RSASSA-PSS over a digest of
 /// @p hash: PSS padding, that hash, and MGF1 over the same hash. With no
@@ -338,16 +570,24 @@ struct RefusedPin
     int rc = SC_SUCCESS;
 };
 
-/// Present the PIN deposited on @p session to the PIN object guarding
-/// @p key, then run @p operation -- both inside the caller's
-/// runUnderChannel callback, so in one card transaction. With no PIN
-/// deposited, @p operation runs unchanged for an ordinary key and not at all
-/// for a key the card wants the PIN for per operation. A key no PIN guards
-/// (an empty auth_id: the PIV Card Authentication key, 9E; a PrKDF entry
-/// without an authId) runs without a VERIFY whether or not a PIN is
-/// deposited -- there is no PIN object to present it to, and OpenSC's own
-/// C_Sign presents none. The deposit stays where the host put it, for its
-/// next operation with a guarded key.
+/// Present the PIN deposited on @p session for the PIN the key's table row
+/// @p policy names to the PIN object guarding @p key, then run @p operation
+/// -- both inside the caller's runUnderChannel callback, so in one card
+/// transaction.
+///
+/// What the row says of the key's protection decides, and nothing is
+/// recomputed from the object here:
+///  - @c None (the card names no PIN object for the key: the PIV Card
+///    Authentication key, 9E; a PrKDF entry without an authId): @p operation
+///    runs without a VERIFY whether or not anything is deposited -- there is
+///    no PIN object to present a PIN to, and OpenSC's own C_Sign presents
+///    none. Deposits stay where the host put them.
+///  - @c Pin: the deposit is looked up under @c *policy.pin, the id the PIN
+///    list publishes for that PIN, and under no other. With one, VERIFY then
+///    @p operation. Without one, @p operation runs unchanged for an ordinary
+///    key (the card decides whether the session is verified) and not at all
+///    for a key the card wants the PIN for per operation.
+///  - @c Unknown: @p operation does not run.
 ///
 /// OpenSC's card lock is held from before the VERIFY until @p operation
 /// returns. Every libopensc call takes that lock for itself and drops it, and
@@ -359,18 +599,26 @@ struct RefusedPin
 /// already held the hook does not run, so nothing separates the two.
 /// @return std::nullopt when @p operation ran; otherwise why it did not.
 template <typename Operation>
-[[nodiscard]] std::optional<RefusedPin> verifyDepositedPinThenRun(OpenSCSession& session, const sc_pkcs15_object_t& key,
-                                                                  Operation&& operation)
+[[nodiscard]] std::optional<RefusedPin> verifyDepositedPinThenRun(OpenSCSession& session,
+                                                                  const LibreSCRS::Plugin::KeyData& policy,
+                                                                  const sc_pkcs15_object_t& key, Operation&& operation)
 {
-    if (key.auth_id.len == 0 && !requiresPerOperationAuth(key)) {
-        // No PIN object guards this key: a lookup by its empty auth_id finds
-        // none, so a VERIFY here could only refuse an operation the card
-        // runs without one.
+    using LibreSCRS::Plugin::KeyProtection;
+    if (policy.protection == KeyProtection::None) {
         operation();
         return std::nullopt;
     }
+    if (policy.protection != KeyProtection::Pin || !policy.pin)
+        return RefusedPin{SC_ERROR_SECURITY_STATUS_NOT_SATISFIED};
+    // find, never operator[]: a lookup must not write an empty deposit.
+    static const LibreSCRS::Secure::String noDeposit;
+    const auto deposit = session.pinDeposits.find(*policy.pin);
+    const LibreSCRS::Secure::String& depositedPin = deposit == session.pinDeposits.end() ? noDeposit : deposit->second;
+
     sc_pkcs15_object_t* pinObject = nullptr;
     auto verify = [&](const LibreSCRS::Secure::String& pin) {
+        // The PIN object is OpenSC's argument only; which deposit is
+        // presented was decided by the row above.
         if (sc_pkcs15_find_pin_by_auth_id(session.p15card, &key.auth_id, &pinObject) != SC_SUCCESS ||
             pinObject == nullptr)
             return SC_ERROR_OBJECT_NOT_FOUND;
@@ -380,13 +628,13 @@ template <typename Operation>
     };
     // The card whose OpenSC lock (sc_lock) is held until this goes away.
     std::unique_ptr<sc_card_t, decltype(&sc_unlock)> held(nullptr, &sc_unlock);
-    if (!session.operationPin.empty() && session.p15card != nullptr && session.p15card->card != nullptr) {
+    if (!depositedPin.empty() && session.p15card != nullptr && session.p15card->card != nullptr) {
         // sc_pkcs15_verify_pin would meet the same failure on its own lock.
         if (const int locked = sc_lock(session.p15card->card); locked != SC_SUCCESS)
             return RefusedPin{locked};
         held.reset(session.p15card->card);
     }
-    const int rc = verifyThenRun(session.operationPin, requiresPerOperationAuth(key), verify, operation);
+    const int rc = verifyThenRun(depositedPin, requiresPerOperationAuth(key), verify, operation);
     if (rc == SC_SUCCESS)
         return std::nullopt;
     return RefusedPin{rc};
@@ -409,8 +657,9 @@ template <typename Operation>
 /// @return As verifyDepositedPinThenRun. @p result is Ok only with Z in it.
 template <typename Derive>
 [[nodiscard]] std::optional<RefusedPin>
-deriveEcdhBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned long cardEcFlags,
-                std::span<const std::uint8_t> peerPoint, LibreSCRS::Plugin::DecipherResult& result, Derive&& derive)
+deriveEcdhBound(OpenSCSession& session, const LibreSCRS::Plugin::KeyData& policy, const sc_pkcs15_object_t& key,
+                unsigned long cardEcFlags, std::span<const std::uint8_t> peerPoint,
+                LibreSCRS::Plugin::DecipherResult& result, Derive&& derive)
 {
     if (!canDeriveWith(key, cardEcFlags))
         return std::nullopt; // result stays Unspecified: PluginError at the caller, no PIN, nothing sent
@@ -429,7 +678,7 @@ deriveEcdhBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned 
             result.outcome = LibreSCRS::Plugin::DecipherResultOutcome::Ok;
         }
     };
-    return verifyDepositedPinThenRun(session, key, operation);
+    return verifyDepositedPinThenRun(session, policy, key, operation);
 }
 
 /// ECDSA over the caller's hash with @p key, inside the caller's
@@ -444,9 +693,9 @@ deriveEcdhBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned 
 /// and neither r nor s of a signature is 0, so such a half was never written.
 /// @return As verifyDepositedPinThenRun. @p result is Ok only with a signature.
 template <typename Compute>
-[[nodiscard]] std::optional<RefusedPin> signEcdsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key,
-                                                       std::span<const std::uint8_t> hash,
-                                                       LibreSCRS::Plugin::SignResult& result, Compute&& compute)
+[[nodiscard]] std::optional<RefusedPin>
+signEcdsaBound(OpenSCSession& session, const LibreSCRS::Plugin::KeyData& policy, const sc_pkcs15_object_t& key,
+               std::span<const std::uint8_t> hash, LibreSCRS::Plugin::SignResult& result, Compute&& compute)
 {
     const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(key.data);
     if (info == nullptr || info->field_length == 0 || !LibreSCRS::Plugin::Internal::isEcdsaDigestLength(hash.size()))
@@ -464,7 +713,7 @@ template <typename Compute>
         result.signature = std::move(sig);
         result.outcome = LibreSCRS::Plugin::SignResultOutcome::Ok;
     };
-    return verifyDepositedPinThenRun(session, key, operation);
+    return verifyDepositedPinThenRun(session, policy, key, operation);
 }
 
 /// An RSA signature with the RSA key @p key, inside the caller's
@@ -488,8 +737,8 @@ template <typename Compute>
 /// @return As verifyDepositedPinThenRun. @p result is Ok only with a signature.
 template <typename Compute>
 [[nodiscard]] std::optional<RefusedPin>
-signRsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned long cardRsaFlags,
-             LibreSCRS::Plugin::SignMechanism mechanism, std::span<const std::uint8_t> data,
+signRsaBound(OpenSCSession& session, const LibreSCRS::Plugin::KeyData& policy, const sc_pkcs15_object_t& key,
+             unsigned long cardRsaFlags, LibreSCRS::Plugin::SignMechanism mechanism, std::span<const std::uint8_t> data,
              LibreSCRS::Plugin::SignResult& result, Compute&& compute)
 {
     const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(key.data);
@@ -520,7 +769,7 @@ signRsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned lon
         result.signature = std::move(sig);
         result.outcome = LibreSCRS::Plugin::SignResultOutcome::Ok;
     };
-    return verifyDepositedPinThenRun(session, key, operation);
+    return verifyDepositedPinThenRun(session, policy, key, operation);
 }
 
 /// RSA PKCS#1 v1.5 decryption with the RSA key @p key, inside the caller's
@@ -536,9 +785,10 @@ signRsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key, unsigned lon
 /// returned are copied to @p result; a count it cannot hold is not a result.
 /// @return As verifyDepositedPinThenRun. @p result is Ok only with plaintext.
 template <typename Decipher>
-[[nodiscard]] std::optional<RefusedPin> decipherRsaBound(OpenSCSession& session, const sc_pkcs15_object_t& key,
-                                                         std::span<const std::uint8_t> ciphertext,
-                                                         LibreSCRS::Plugin::DecipherResult& result, Decipher&& decipher)
+[[nodiscard]] std::optional<RefusedPin>
+decipherRsaBound(OpenSCSession& session, const LibreSCRS::Plugin::KeyData& policy, const sc_pkcs15_object_t& key,
+                 std::span<const std::uint8_t> ciphertext, LibreSCRS::Plugin::DecipherResult& result,
+                 Decipher&& decipher)
 {
     const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(key.data);
     if (info == nullptr || info->modulus_length == 0)
@@ -553,8 +803,59 @@ template <typename Decipher>
         result.plaintext.assign(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(rc));
         result.outcome = LibreSCRS::Plugin::DecipherResultOutcome::Ok;
     };
-    return verifyDepositedPinThenRun(session, key, operation);
+    return verifyDepositedPinThenRun(session, policy, key, operation);
 }
+
+/// What a signature by identity left behind for its caller.
+struct SignRun
+{
+    /// Why the key's PIN stopped the operation, when it did.
+    std::optional<RefusedPin> refusedPin;
+    /// The public key the key's table row describes it by: what the
+    /// signature is judged with (@ref judgedSignature). Empty when no key was
+    /// resolved.
+    std::vector<std::uint8_t> publicKey;
+    /// The description of that public key, from the same table row
+    /// (@c KeyData::keyInfo): where the width of an RSA signature comes from.
+    LibreSCRS::Certificate::PublicKeyInfo keyInfo;
+};
+
+/// A signature with the key the identity @p key names in the bound session's
+/// key table, inside the caller's runUnderChannel callback. Reading the
+/// card's public keys and certificates to resolve the identity is all that
+/// reaches the card for a request that is refused: an identity that names no
+/// key or more than one, a key whose protection is unknown, a key of another
+/// family than @p mechanism's. The resolved key's row then decides the PIN
+/// (verifyDepositedPinThenRun) and its object signs (signRsaBound,
+/// signEcdsaBound over sc_pkcs15_compute_signature).
+/// @return @p result is Ok only with a signature; it has not been judged.
+[[nodiscard]] SignRun signWithKey(OpenSCSession& session, const LibreSCRS::Plugin::KeyId& key,
+                                  LibreSCRS::Plugin::SignMechanism mechanism, std::span<const std::uint8_t> data,
+                                  LibreSCRS::Plugin::SignResult& result);
+
+/// RSA decryption or ECDH with the key the identity @p key names, inside the
+/// caller's runUnderChannel callback; resolved and refused as @ref signWithKey
+/// (decipherRsaBound over sc_pkcs15_decipher, deriveEcdhBound over
+/// sc_pkcs15_derive).
+/// @return As verifyDepositedPinThenRun. @p result is Ok only with a result.
+[[nodiscard]] std::optional<RefusedPin> decipherWithKey(OpenSCSession& session, const LibreSCRS::Plugin::KeyId& key,
+                                                        LibreSCRS::Plugin::DecipherMechanism mechanism,
+                                                        std::span<const std::uint8_t> input,
+                                                        LibreSCRS::Plugin::DecipherResult& result);
+
+/// The signature of an Ok @p result, judged with @p publicKey (a canonical
+/// SubjectPublicKeyInfo): returned only when it verifies as @p mechanism over
+/// @p data. An RSA signature shorter than the modulus of the key @p keyInfo
+/// describes (the key's @c KeyData::keyInfo) is the same integer without its
+/// leading zero bytes and is left-padded to the modulus length first
+/// (RFC 8017 4.1, I2OSP); a longer one is no signature of the key. What
+/// does not verify comes back as KeyMismatch with no signature. A @p result
+/// that is not Ok is returned as it is.
+[[nodiscard]] LibreSCRS::Plugin::SignResult judgedSignature(LibreSCRS::Plugin::SignResult result,
+                                                            std::span<const std::uint8_t> publicKey,
+                                                            const LibreSCRS::Certificate::PublicKeyInfo& keyInfo,
+                                                            LibreSCRS::Plugin::SignMechanism mechanism,
+                                                            std::span<const std::uint8_t> data);
 
 /// The outcome a key operation reports when VERIFY of its deposited PIN
 /// failed with @p rc. The card's verdict on the PIN is

@@ -8,6 +8,7 @@
 
 #include <LibreSCRS/Auth/ErrorKeys.h>
 
+#include <LibreSCRS_internal/Certificate/PublicKeyDescription.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 
 #include <openssl/asn1.h>
@@ -342,47 +343,9 @@ std::span<const std::uint8_t> ParsedCertificate::derBytes() const noexcept
 
 PublicKeyInfo ParsedCertificate::publicKey() const
 {
-    PublicKeyInfo info;
     if (!d)
-        return info;
-
-    EVP_PKEY* pkey = X509_get0_pubkey(d->x509.get());
-    if (!pkey)
-        return info;
-
-    int nid = EVP_PKEY_get_base_id(pkey);
-    info.bitLength = EVP_PKEY_get_bits(pkey);
-
-    char oidBuf[128] = {};
-    OBJ_obj2txt(oidBuf, sizeof(oidBuf), OBJ_nid2obj(nid), 1);
-    info.algorithmOid = ObjectIdentifier(std::string(oidBuf));
-
-    switch (nid) {
-    case EVP_PKEY_RSA:
-    case EVP_PKEY_RSA_PSS:
-        info.algorithm = PublicKeyAlgorithm::RSA;
-        break;
-    case EVP_PKEY_EC: {
-        info.algorithm = PublicKeyAlgorithm::ECDSA;
-        char curveName[80] = {};
-        std::size_t curveLen = 0;
-        if (EVP_PKEY_get_utf8_string_param(pkey, "group", curveName, sizeof(curveName), &curveLen) == 1) {
-            // OpenSSL returns the curve's short or long friendly name here
-            // (e.g. "prime256v1" or "secp384r1"). Acceptable for display
-            // and consistent with `openssl ec -text` output.
-            info.curveOid = curveName;
-        }
-        break;
-    }
-    case EVP_PKEY_ED25519:
-    case EVP_PKEY_ED448:
-        info.algorithm = PublicKeyAlgorithm::EdDSA;
-        break;
-    default:
-        info.algorithm = PublicKeyAlgorithm::Other;
-        break;
-    }
-    return info;
+        return {};
+    return detail::publicKeyInfoOf(X509_get0_pubkey(d->x509.get()));
 }
 
 std::optional<std::vector<KeyUsageBit>> ParsedCertificate::keyUsage() const

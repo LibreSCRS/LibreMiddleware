@@ -1,25 +1,26 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 
-// pkcs15-plugin changePIN selector correctness, driven end-to-end (plugin
-// .so via the registry, real PKCS15Card parser path) against a scripted
-// PKCS#15 card behind the PCSCConnection transmit filter on a detached
-// CardSession — no hardware, no PC/SC (the Pkcs15PinLifecycleTests
-// harness). The scripted card additionally answers CHANGE REFERENCE DATA
-// (INS 0x24) so the default-PIN regression guard can observe the mutation
-// reaching the wire. Every APDU is recorded BY VALUE — assertions scan
-// value snapshots only and never hold pointers into the filter's state
-// across transmits.
+// How the pkcs15-plugin finds the PIN a PIN operation names, driven
+// end-to-end (plugin .so via the registry, real PKCS15Card parser path)
+// against a scripted PKCS#15 card behind the PCSCConnection transmit filter
+// on a detached CardSession -- no hardware, no PC/SC (the
+// Pkcs15PinLifecycleTests harness). The scripted card additionally answers
+// CHANGE REFERENCE DATA (INS 0x24) so a change reaching the wire is seen.
+// Every APDU is recorded BY VALUE -- assertions scan value snapshots only
+// and never hold pointers into the filter's state across transmits.
 //
-// Contract under test: a NON-EMPTY selector that matches no AODF object
-// must be refused as PluginError with ZERO card mutation — resolving the
-// selector requires reading the profile (read-only SELECT / READ BINARY),
-// but no mutating or consuming APDU may reach the wire. An EMPTY selector
-// keeps the legacy default-PIN fallback.
+// Contract under test: a PIN operation works on the one PIN whose published
+// id (PinStatusEntry::id) the caller names. An id that names no PIN of the
+// card, or more than one, is refused as PluginError: finding the PIN reads
+// the profile (SELECT / READ BINARY), and nothing else reaches the card.
 
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/CardPluginService.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
+#include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -39,41 +40,85 @@
 #include <cstdint>
 #include <filesystem>
 #include <ios>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 using LibreSCRS::Plugin::CardPlugin;
 using LibreSCRS::Plugin::CardPluginService;
+using LibreSCRS::Plugin::PinId;
+using LibreSCRS::Plugin::PINResult;
 using LibreSCRS::Plugin::PINResultOutcome;
+using LibreSCRS::Plugin::PinScope;
 using LibreSCRS::SecureChannel::PlainChannel;
 using LibreSCRS::SmartCard::CardSession;
 using LibreSCRS::SmartCard::detail::ChannelInjector;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
 using LibreSCRS::SmartCard::Testing::makeDetachedCardSession;
+using LibreSCRS::TestSupport::joined;
+using LibreSCRS::TestSupport::kPinFlagInitialized;
+using LibreSCRS::TestSupport::kPinFlagLocal;
 using LibreSCRS::TestSupport::odfPointingAtAodf;
+using LibreSCRS::TestSupport::pinRecord;
 using LibreSCRS::TestSupport::pkcs15Aid;
 using LibreSCRS::TestSupport::plainPinAodf;
 using LibreSCRS::TestSupport::ScriptedPkcs15Card;
 using LibreSCRS::TestSupport::tokenInfoWithLabel;
 
+// A PIN operation takes the PIN's id and nothing a string converts to: there
+// is no selector left for "the card's default PIN" to hide behind.
+template <typename Selector>
+concept NamesAPinToChange =
+    requires(const CardPlugin& plugin, CardSession& session, Selector selector,
+             const LibreSCRS::Secure::String& value) { plugin.changePIN(session, selector, value, value); };
+template <typename Selector>
+concept NamesAPinToActivate =
+    requires(const CardPlugin& plugin, CardSession& session, Selector selector,
+             const LibreSCRS::Secure::String& value) { plugin.activateTransportPin(session, selector, value, value); };
+template <typename Selector>
+concept NamesAPinToUnblock =
+    requires(const CardPlugin& plugin, CardSession& session, Selector selector, const PinId& puk,
+             const LibreSCRS::Secure::String& value) { plugin.unblockPIN(session, selector, puk, value, value); };
+template <typename Selector>
+concept NamesAnUnblockingPin =
+    requires(const CardPlugin& plugin, CardSession& session, const PinId& pin, Selector selector,
+             const LibreSCRS::Secure::String& value) { plugin.unblockPIN(session, pin, selector, value, value); };
+static_assert(NamesAPinToChange<const PinId&> && NamesAPinToActivate<const PinId&>);
+static_assert(NamesAPinToUnblock<const PinId&> && NamesAnUnblockingPin<const PinId&>);
+static_assert(!NamesAPinToUnblock<std::string_view> && !NamesAPinToUnblock<const char*> &&
+              !NamesAPinToUnblock<std::string>);
+static_assert(!NamesAnUnblockingPin<std::string_view> && !NamesAnUnblockingPin<const char*> &&
+              !NamesAnUnblockingPin<std::string>);
+static_assert(!NamesAPinToChange<std::string_view> && !NamesAPinToChange<const char*> &&
+              !NamesAPinToChange<std::string>);
+static_assert(!NamesAPinToActivate<std::string_view> && !NamesAPinToActivate<const char*> &&
+              !NamesAPinToActivate<std::string>);
+
 // ---------------------------------------------------------------------------
 // Scripted PKCS#15 card (the transmit-funnel test double).
 // ---------------------------------------------------------------------------
 
-/// The shared scripted card that also accepts CHANGE REFERENCE DATA.
+/// The shared scripted card that also accepts CHANGE REFERENCE DATA, and
+/// remembers which file was selected when each one arrived.
 struct ChangePinCard : ScriptedPkcs15Card
 {
+    std::vector<std::uint16_t> selectedAtChange;
+
 protected:
     std::optional<APDUResponse> answer(const APDUCommand& cmd) override
     {
-        if (cmd.ins == 0x24) // CHANGE REFERENCE DATA — accepted as scripted
+        if (cmd.ins == 0x24) { // CHANGE REFERENCE DATA -- accepted as scripted
+            selectedAtChange.push_back(selectedFid);
             return APDUResponse{{}, 0x90, 0x00};
+        }
         return std::nullopt;
     }
 };
@@ -83,12 +128,14 @@ bool isChangeReferenceData(const APDUCommand& cmd)
     return cmd.ins == 0x24;
 }
 
-/// Read-only whitelist: SELECT and READ BINARY are the only APDUs a
-/// refused changePIN may legitimately emit (profile resolution).
+/// SELECT and READ BINARY: all that finding a PIN may send.
 bool isReadOnlyApdu(const APDUCommand& cmd)
 {
     return cmd.ins == 0xA4 || cmd.ins == 0xB0;
 }
+
+constexpr std::uint16_t kApplicationDf = 0x5015;
+constexpr std::uint16_t kOtherDf = 0x0DF5;
 
 // ---------------------------------------------------------------------------
 // Harness.
@@ -100,13 +147,15 @@ struct FakeCardRig
     std::shared_ptr<ChangePinCard> card;
 };
 
-FakeCardRig makeRigWithAodf(const char* readerName, std::vector<std::uint8_t> aodf)
+FakeCardRig makeRigWithAodf(const std::string& readerName, std::vector<std::uint8_t> aodf,
+                            const std::string& tokenLabel = "PKI Token")
 {
     FakeCardRig rig;
     rig.session = makeDetachedCardSession(readerName);
     rig.card = std::make_shared<ChangePinCard>();
     rig.card->files = {
-        {0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel("PKI Token")}, {0x4408, std::move(aodf)}};
+        {0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel(tokenLabel)}, {0x4408, std::move(aodf)}};
+    rig.card->selectableDfs = {0x3F00, kApplicationDf, kOtherDf};
 
     auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
     conn.setTransmitFilter([card = rig.card](const APDUCommand& cmd) { return (*card)(cmd); });
@@ -118,61 +167,28 @@ FakeCardRig makeRigWithAodf(const char* readerName, std::vector<std::uint8_t> ao
     return rig;
 }
 
-// Generic PKCS#15 card with the single plain "PIN" object (ref 0x01) —
-// the default-PIN fallback target.
-FakeCardRig makeRig(const char* readerName)
+// Reference 0x06 twice: a PIN of the whole card and a local PIN of DF 0DF5.
+std::vector<std::uint8_t> sameReferenceTwoScopesAodf()
 {
-    return makeRigWithAodf(readerName, plainPinAodf());
+    return joined({pinRecord("Card PIN", {0x01}, 0x06, kPinFlagInitialized, {0x3F, 0x00}),
+                   pinRecord("DF PIN", {0x02}, 0x06, kPinFlagLocal | kPinFlagInitialized, {0x3F, 0x00, 0x0D, 0xF5})});
 }
 
-// The plain "PIN" object (ref 0x01) followed by a second auth object
-// whose CommonObjectAttributes carries NO label (ref 0x05).
-std::vector<std::uint8_t> emptyLabelSecondPinAodf()
+// Two records that name the same PIN: reference 0x06 of the whole card.
+std::vector<std::uint8_t> duplicatePinAodf()
 {
-    auto out = plainPinAodf();
-    const std::vector<std::uint8_t> second = {0x30, 0x24, // SEQUENCE (36)
-                                              0x30, 0x00, //   CommonObjectAttributes: empty (no label)
-                                              0x30, 0x03, 0x04, 0x01, 0x05, //   CommonAuthObjectAttributes: id 05
-                                              0xA1, 0x1B, 0x30, 0x19,       //   [1] { PinAttributes
-                                              0x03, 0x02, 0x00, 0x08,       //     pinFlags 0x08 (initialized)
-                                              0x0A, 0x01, 0x01,             //     pinType ascii
-                                              0x02, 0x01, 0x04,             //     minLength 4
-                                              0x02, 0x01, 0x04,             //     storedLength 4
-                                              0x02, 0x01, 0x08,             //     maxLength 8
-                                              0x80, 0x01, 0x05,             //     pinReference 0x05
-                                              0x30, 0x04, 0x04, 0x02, 0x3F, 0x00}; //     path 3F00 }
-    out.insert(out.end(), second.begin(), second.end());
-    return out;
+    return joined({pinRecord("First", {0x01}, 0x06, kPinFlagInitialized, {0x3F, 0x00}),
+                   pinRecord("Second", {0x02}, 0x06, kPinFlagInitialized, {0x3F, 0x00})});
 }
 
-// A bare-numeric-label PIN ("4", reference 0x07) plus an EMPTY-label PIN
-// (reference 0x04): the advertised "pin_4" selector must resolve by
-// REFERENCE (0x04), never via the legacy suffix-label form to the record
-// whose label happens to be the digit "4".
-std::vector<std::uint8_t> numericLabelCollisionAodf()
+constexpr std::uint8_t kApplicationPinReference = 0x85;
+
+// One local PIN whose record carries the path of the application itself
+// (3F00/5015, the default this card is worked in).
+std::vector<std::uint8_t> applicationPathPinAodf()
 {
-    std::vector<std::uint8_t> out = {0x30, 0x27,                          // SEQUENCE (39)
-                                     0x30, 0x03, 0x0C, 0x01, 0x34,        //   CommonObjectAttributes label "4"
-                                     0x30, 0x03, 0x04, 0x01, 0x02,        //   CommonAuthObjectAttributes: id 02
-                                     0xA1, 0x1B, 0x30, 0x19,              //   [1] { PinAttributes
-                                     0x03, 0x02, 0x00, 0x08,              //     pinFlags 0x08 (initialized)
-                                     0x0A, 0x01, 0x01,                    //     pinType ascii
-                                     0x02, 0x01, 0x04,                    //     minLength 4
-                                     0x02, 0x01, 0x04,                    //     storedLength 4
-                                     0x02, 0x01, 0x08,                    //     maxLength 8
-                                     0x80, 0x01, 0x07,                    //     pinReference 0x07
-                                     0x30, 0x04, 0x04, 0x02, 0x3F, 0x00}; //     path 3F00 }
-    const std::vector<std::uint8_t> emptyLabelRef4 = {
-        0x30, 0x24,                                           // SEQUENCE (36)
-        0x30, 0x00,                                           //   CommonObjectAttributes: empty
-        0x30, 0x03, 0x04, 0x01, 0x03,                         //   CommonAuthObjectAttributes: id 03
-        0xA1, 0x1B, 0x30, 0x19,                               //   [1] { PinAttributes
-        0x03, 0x02, 0x00, 0x08, 0x0A, 0x01, 0x01,             //     initialized, ascii
-        0x02, 0x01, 0x04, 0x02, 0x01, 0x04, 0x02, 0x01, 0x08, //     4/4/8
-        0x80, 0x01, 0x04,                                     //     pinReference 0x04
-        0x30, 0x04, 0x04, 0x02, 0x3F, 0x00};                  //     path 3F00 }
-    out.insert(out.end(), emptyLabelRef4.begin(), emptyLabelRef4.end());
-    return out;
+    return pinRecord("Application PIN", {0x01}, kApplicationPinReference, kPinFlagLocal | kPinFlagInitialized,
+                     {0x3F, 0x00, 0x50, 0x15});
 }
 
 std::shared_ptr<CardPlugin> loadPkcs15Plugin(CardPluginService& registry)
@@ -184,130 +200,252 @@ std::shared_ptr<CardPlugin> loadPkcs15Plugin(CardPluginService& registry)
     return nullptr;
 }
 
+// The ids the plugin publishes for the card's PINs, in the list's order.
+std::vector<PinId> publishedPinIds(const CardPlugin& plugin, CardSession& session)
+{
+    std::vector<PinId> ids;
+    for (const auto& entry : plugin.getPINList(session))
+        ids.push_back(entry.id);
+    return ids;
+}
+
+std::vector<APDUCommand> changesSince(const std::vector<APDUCommand>& log, std::size_t mark)
+{
+    std::vector<APDUCommand> changes;
+    std::copy_if(log.begin() + static_cast<std::ptrdiff_t>(mark), log.end(), std::back_inserter(changes),
+                 isChangeReferenceData);
+    return changes;
+}
+
+// Nothing but reading reached the card from @p mark on.
+void expectOnlyReadingSince(const std::vector<APDUCommand>& log, std::size_t mark)
+{
+    for (std::size_t i = mark; i < log.size(); ++i)
+        EXPECT_TRUE(isReadOnlyApdu(log[i]))
+            << "non-read-only APDU reached the card: ins=0x" << std::hex << static_cast<int>(log[i].ins);
+}
+
+PINResult change(const CardPlugin& plugin, CardSession& session, const PinId& pin)
+{
+    const LibreSCRS::Secure::String oldPin{"1234"};
+    const LibreSCRS::Secure::String newPin{"5678"};
+    return plugin.changePIN(session, pin, oldPin, newPin);
+}
+
+PINResult activateTransport(const CardPlugin& plugin, CardSession& session, const PinId& pin)
+{
+    const LibreSCRS::Secure::String transport{"8765"};
+    const LibreSCRS::Secure::String newPin{"5678"};
+    return plugin.activateTransportPin(session, pin, transport, newPin);
+}
+
+// The unblocking code is named by an id the card does not have: a request
+// that gets as far as that code is refused for it, so the outcome tells how
+// far the request got.
+PINResult unblock(const CardPlugin& plugin, CardSession& session, const PinId& pin)
+{
+    const LibreSCRS::Secure::String pukValue{"87654321"};
+    const LibreSCRS::Secure::String newPin{"5678"};
+    return plugin.unblockPIN(session, pin, PinId{0x77, PinScope::Global, {}}, pukValue, newPin);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
-// A non-empty selector that matches no AODF object is a refusal, not a
-// fallback: PluginError with retriesLeft unset, not blocked, and no
-// mutating APDU on the wire (silently changing a different credential on
-// a multi-PIN card is never acceptable).
+// An id that names no PIN of the card is a refusal, not a fallback:
+// PluginError with retriesLeft unset, not blocked, and nothing but the
+// profile read on the wire (changing a PIN the caller did not name is never
+// acceptable). A reference the card does have, under a scope it does not
+// have it in, names no PIN either.
 // ---------------------------------------------------------------------------
 
-TEST(Pkcs15ChangePinSelector, UnknownSelectorRefusesWithoutMutatingApdu)
+TEST(Pkcs15ChangePinSelector, UnknownPinIdIsRefusedWithoutApdu)
 {
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
-    auto rig = makeRig("Pkcs15 ChangePin Selector Reader 0");
-    const LibreSCRS::Secure::String oldPin{"1234"};
-    const LibreSCRS::Secure::String newPin{"5678"};
-    const auto result = plugin->changePIN(*rig.session, "no-such-pin", oldPin, newPin);
+    // The card's one PIN: reference 0x01, of the whole card.
+    const std::vector<PinId> unknown = {PinId{0x77, PinScope::Global, {}}, PinId{0x01, PinScope::Application, {}},
+                                        PinId{0x01, PinScope::Df, {0x0D, 0xF5}}};
+    int reader = 0;
+    for (const auto& pin : unknown) {
+        auto rig = makeRigWithAodf("Pkcs15 ChangePin Unknown Reader " + std::to_string(reader++), plainPinAodf());
+        const auto result = change(*plugin, *rig.session, pin);
+
+        EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+        EXPECT_EQ(result.retriesLeft, std::nullopt);
+        EXPECT_FALSE(result.blocked);
+        EXPECT_FALSE(rig.card->log.empty()) << "the profile is read to find the PIN";
+        expectOnlyReadingSince(rig.card->log, 0);
+    }
+}
+
+TEST(Pkcs15ChangePinSelector, ActivateTransportPinUnknownPinIdIsRefusedWithoutApdu)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    auto rig = makeRigWithAodf("Pkcs15 Activate Unknown Reader 0", plainPinAodf());
+    const auto result = activateTransport(*plugin, *rig.session, PinId{0x77, PinScope::Global, {}});
+
+    EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+    EXPECT_FALSE(rig.card->log.empty()) << "the profile is read to find the PIN";
+    expectOnlyReadingSince(rig.card->log, 0);
+
+    // Control: the PIN the card does have is found, and only then is the
+    // card family asked what it supports.
+    auto control = makeRigWithAodf("Pkcs15 Activate Unknown Reader 1", plainPinAodf());
+    EXPECT_EQ(activateTransport(*plugin, *control.session, PinId{0x01, PinScope::Global, {}}).outcome,
+              PINResultOutcome::Unsupported);
+}
+
+// ---------------------------------------------------------------------------
+// One reference byte under two scopes is two PINs. Each is changed under its
+// own id only: the command carries the reference, and it is the DF the named
+// PIN lives in that is selected when it arrives.
+// ---------------------------------------------------------------------------
+
+TEST(Pkcs15ChangePinSelector, SameReferenceTwoScopesChangesOnlyTheNamedOne)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    const PinId cardPin{0x06, PinScope::Global, {}};
+    const PinId dfPin{0x06, PinScope::Df, {0x0D, 0xF5}};
+    const struct
+    {
+        PinId pin;
+        std::uint16_t selected;
+    } cases[] = {{dfPin, kOtherDf}, {cardPin, 0x3F00}};
+
+    int reader = 0;
+    for (const auto& c : cases) {
+        auto rig = makeRigWithAodf("Pkcs15 ChangePin TwoScopes Reader " + std::to_string(reader++),
+                                   sameReferenceTwoScopesAodf());
+        ASSERT_EQ(publishedPinIds(*plugin, *rig.session), (std::vector<PinId>{cardPin, dfPin}));
+        const auto mark = rig.card->log.size();
+
+        const auto result = change(*plugin, *rig.session, c.pin);
+
+        EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
+        const auto changes = changesSince(rig.card->log, mark);
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes[0].p2, 0x06);
+        EXPECT_EQ(changes[0].data.size(), 8u); // old + new at the stored length
+        ASSERT_EQ(rig.card->selectedAtChange.size(), 1u);
+        EXPECT_EQ(rig.card->selectedAtChange[0], c.selected) << "the change arrived in another PIN's DF";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two records of the card under one id: the id names both, so it names
+// neither, and no PIN is changed.
+// ---------------------------------------------------------------------------
+
+TEST(Pkcs15ChangePinSelector, DuplicatePinIdIsRefused)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    auto rig = makeRigWithAodf("Pkcs15 ChangePin Duplicate Reader 0", duplicatePinAodf());
+    const PinId both{0x06, PinScope::Global, {}};
+    ASSERT_EQ(publishedPinIds(*plugin, *rig.session), (std::vector<PinId>{both, both}));
+    const auto mark = rig.card->log.size();
+
+    const auto result = change(*plugin, *rig.session, both);
 
     EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
     EXPECT_EQ(result.retriesLeft, std::nullopt);
-    EXPECT_FALSE(result.blocked);
-
-    // Zero card mutation: only the read-only profile resolution may have
-    // reached the wire — no CHANGE REFERENCE DATA, no VERIFY of any form.
-    for (const auto& cmd : rig.card->log)
-        EXPECT_TRUE(isReadOnlyApdu(cmd)) << "non-read-only APDU reached the card: ins=0x" << std::hex
-                                         << static_cast<int>(cmd.ins);
-    EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceData));
+    expectOnlyReadingSince(rig.card->log, mark);
+    EXPECT_EQ(activateTransport(*plugin, *rig.session, both).outcome, PINResultOutcome::PluginError);
+    expectOnlyReadingSince(rig.card->log, mark);
 }
 
 // ---------------------------------------------------------------------------
-// Regression guard for the legacy host path: an EMPTY selector keeps
-// today's default-PIN fallback — the change goes to the resolved User PIN
-// (reference 0x01) and the card's acceptance is reported as Ok.
+// A PIN whose record carries the application's own path is published as a
+// PIN of the application, and every PIN operation finds it under exactly that
+// published id. The same PIN spelled as a PIN of a DF with the application's
+// path is another name: it finds nothing.
 // ---------------------------------------------------------------------------
 
-TEST(Pkcs15ChangePinSelector, EmptySelectorKeepsDefaultPinBehaviour)
+namespace {
+
+struct PinVerb
 {
-    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
-    auto plugin = loadPkcs15Plugin(registry);
-    ASSERT_NE(plugin, nullptr);
+    const char* name;
+    PINResult (*call)(const CardPlugin&, CardSession&, const PinId&);
+    /// What this card answers once the PIN is found.
+    PINResultOutcome found;
+    /// Whether a found PIN means a CHANGE REFERENCE DATA on this card.
+    bool changes;
+    /// The EF.TokenInfo label of the card: what its family is told by.
+    const char* tokenLabel = "PKI Token";
+    /// Whether a found PIN still sends nothing but reads on this card.
+    bool readsOnly = false;
+};
 
-    auto rig = makeRig("Pkcs15 ChangePin Selector Reader 1");
-    const LibreSCRS::Secure::String oldPin{"1234"};
-    const LibreSCRS::Secure::String newPin{"5678"};
-    const auto result = plugin->changePIN(*rig.session, "", oldPin, newPin);
-
-    EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
-    EXPECT_FALSE(result.blocked);
-
-    // Exactly one CHANGE REFERENCE DATA, addressed to the default User
-    // PIN's reference, carrying old+new at the AODF stored length (4+4).
-    std::vector<APDUCommand> changes;
-    std::copy_if(rig.card->log.begin(), rig.card->log.end(), std::back_inserter(changes), isChangeReferenceData);
-    ASSERT_EQ(changes.size(), 1u);
-    EXPECT_EQ(changes[0].p2, 0x01);
-    EXPECT_EQ(changes[0].data.size(), 8u);
+std::ostream& operator<<(std::ostream& os, const PinVerb& verb)
+{
+    return os << verb.name;
 }
 
-// ---------------------------------------------------------------------------
-// An empty-label record must never alias the legacy default-PIN fallback:
-// getPINList advertises it as "pin_<reference>", and addressing THAT
-// selector mutates exactly the empty-label record's reference — while the
-// EMPTY selector still addresses the default User PIN. A mix-up here
-// would burn the retry counter of a credential the host never addressed.
-// ---------------------------------------------------------------------------
+class Pkcs15ChangePinSelectorVerb : public ::testing::TestWithParam<PinVerb>
+{};
 
-// The reference form of the synthesized selector outranks the legacy
-// suffix-label form: on a card carrying BOTH a PIN labeled "4" (ref 0x07)
-// and an empty-label PIN with reference 0x04, "pin_4" is the empty-label
-// record's ADVERTISED selector and must mutate reference 0x04 — hitting
-// the "4"-labeled record would burn a retry counter the host never
-// addressed.
-TEST(Pkcs15ChangePinSelector, ReferenceFormOutranksNumericSuffixLabel)
+} // namespace
+
+TEST_P(Pkcs15ChangePinSelectorVerb, PublishedPinIdResolves)
 {
+    const auto& verb = GetParam();
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
-
-    auto rig = makeRigWithAodf("Pkcs15 ChangePin NumericLabel Reader 0", numericLabelCollisionAodf());
-    const LibreSCRS::Secure::String oldPin{"1234"};
-    const LibreSCRS::Secure::String newPin{"5678"};
-    const auto result = plugin->changePIN(*rig.session, "pin_4", oldPin, newPin);
-    EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
-
-    std::vector<APDUCommand> changes;
-    std::copy_if(rig.card->log.begin(), rig.card->log.end(), std::back_inserter(changes), isChangeReferenceData);
-    ASSERT_EQ(changes.size(), 1u);
-    EXPECT_EQ(changes[0].p2, 0x04) << "pin_4 must resolve by reference, not to the record labeled \"4\"";
-}
-
-TEST(Pkcs15ChangePinSelector, ReferenceSelectorTargetsEmptyLabelRecord)
-{
-    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
-    auto plugin = loadPkcs15Plugin(registry);
-    ASSERT_NE(plugin, nullptr);
-
-    const LibreSCRS::Secure::String oldPin{"1234"};
-    const LibreSCRS::Secure::String newPin{"5678"};
 
     {
-        // Addressed mutation: the advertised "pin_5" selector reaches the
-        // empty-label record (reference 0x05), not the default User PIN.
-        auto rig = makeRigWithAodf("Pkcs15 ChangePin EmptyLabel Reader 0", emptyLabelSecondPinAodf());
-        const auto result = plugin->changePIN(*rig.session, "pin_5", oldPin, newPin);
-        EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
+        auto rig = makeRigWithAodf(std::string{"Pkcs15 Published PinId Reader "} + verb.name, applicationPathPinAodf(),
+                                   verb.tokenLabel);
+        const auto ids = publishedPinIds(*plugin, *rig.session);
+        ASSERT_EQ(ids, (std::vector<PinId>{PinId{kApplicationPinReference, PinScope::Application, {}}}));
+        const auto mark = rig.card->log.size();
 
-        std::vector<APDUCommand> changes;
-        std::copy_if(rig.card->log.begin(), rig.card->log.end(), std::back_inserter(changes), isChangeReferenceData);
-        ASSERT_EQ(changes.size(), 1u);
-        EXPECT_EQ(changes[0].p2, 0x05);
+        const auto result = verb.call(*plugin, *rig.session, ids[0]);
+
+        EXPECT_EQ(result.outcome, verb.found);
+        EXPECT_NE(result.outcome, PINResultOutcome::PluginError) << "the published id named no PIN";
+        const auto changes = changesSince(rig.card->log, mark);
+        if (verb.changes) {
+            ASSERT_EQ(changes.size(), 1u);
+            EXPECT_EQ(changes[0].p2, kApplicationPinReference);
+        } else {
+            EXPECT_TRUE(changes.empty());
+        }
+        if (verb.readsOnly)
+            expectOnlyReadingSince(rig.card->log, mark);
     }
     {
-        // Legacy fallback intact: the EMPTY selector still addresses the
-        // default User PIN (reference 0x01) on the same card shape.
-        auto rig = makeRigWithAodf("Pkcs15 ChangePin EmptyLabel Reader 1", emptyLabelSecondPinAodf());
-        const auto result = plugin->changePIN(*rig.session, "", oldPin, newPin);
-        EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
+        auto rig = makeRigWithAodf(std::string{"Pkcs15 Unpublished PinId Reader "} + verb.name,
+                                   applicationPathPinAodf(), verb.tokenLabel);
+        const PinId dfForm{kApplicationPinReference, PinScope::Df, {0x50, 0x15}};
 
-        std::vector<APDUCommand> changes;
-        std::copy_if(rig.card->log.begin(), rig.card->log.end(), std::back_inserter(changes), isChangeReferenceData);
-        ASSERT_EQ(changes.size(), 1u);
-        EXPECT_EQ(changes[0].p2, 0x01);
+        const auto result = verb.call(*plugin, *rig.session, dfForm);
+
+        EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+        EXPECT_FALSE(rig.card->log.empty()) << "the profile is read to find the PIN";
+        expectOnlyReadingSince(rig.card->log, 0);
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    , Pkcs15ChangePinSelectorVerb,
+    ::testing::Values(PinVerb{"changePIN", &change, PINResultOutcome::Ok, true},
+                      PinVerb{"activateTransportPin", &activateTransport, PINResultOutcome::Unsupported, false},
+                      // A card of a family that has a row, none of whose PINs
+                      // is unblockable: the PIN is found, and the request is
+                      // then refused as one the card has no operation for --
+                      // with no RESET RETRY COUNTER and no VERIFY.
+                      PinVerb{"unblockPIN", &unblock, PINResultOutcome::Unsupported, false, "SSCDv1 PACE MD", true}),
+    [](const ::testing::TestParamInfo<PinVerb>& info) { return std::string{info.param.name}; });

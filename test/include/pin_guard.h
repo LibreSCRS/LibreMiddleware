@@ -15,6 +15,8 @@
 #include <gtest/gtest.h>
 
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
@@ -109,30 +111,54 @@ inline constexpr int kPinTriesNeeded = 3;
     return fewest;
 }
 
-/// Deposits @p pin with @p plugin for the next private-key operation on
-/// @p session -- only when knownPinTriesLeft says at least kPinTriesNeeded.
-/// Otherwise nothing is deposited, g_pinFailed is latched and the answer is
-/// false: no PIN reaches a card whose counter nobody read.
+/// The key @p certificate names among @p keys, when a PIN protects that key
+/// and the key names the PIN -- the only key a real-card case deposits a PIN
+/// for. nullptr otherwise.
+[[nodiscard]] inline const LibreSCRS::Plugin::KeyData*
+pinProtectedKeyOf(const std::vector<LibreSCRS::Plugin::KeyData>& keys,
+                  const LibreSCRS::Plugin::CertificateData& certificate)
+{
+    if (!certificate.key)
+        return nullptr;
+    for (const auto& key : keys) {
+        if (key.id == *certificate.key)
+            return key.protection == LibreSCRS::Plugin::KeyProtection::Pin && key.pin ? &key : nullptr;
+    }
+    return nullptr;
+}
+
+/// Deposits @p pin with @p plugin under @p depositFor -- the PIN the key of
+/// the next private-key operation on @p session names -- only when
+/// knownPinTriesLeft says at least kPinTriesNeeded. Otherwise nothing is
+/// deposited, g_pinFailed is latched and the answer is false: no PIN reaches
+/// a card whose counter nobody read. A plugin that does not take the deposit
+/// answers false the same way.
 [[nodiscard]] inline bool depositPinIfTriesKnown(LibreSCRS::Plugin::CardPlugin& plugin,
                                                  LibreSCRS::SmartCard::CardSession& session,
                                                  const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins,
-                                                 std::string_view pin, const char* operatorCount)
+                                                 const LibreSCRS::Plugin::PinId& depositFor, std::string_view pin,
+                                                 const char* operatorCount)
 {
     const auto triesLeft = knownPinTriesLeft(pins, operatorCount);
     if (!triesLeft || *triesLeft < kPinTriesNeeded) {
         g_pinFailed.store(true, std::memory_order_relaxed);
         return false;
     }
-    plugin.setCredentials(session, "pin", LibreSCRS::Secure::String{pin});
+    if (!plugin.depositPin(session, depositFor, LibreSCRS::Secure::String{pin})) {
+        g_pinFailed.store(true, std::memory_order_relaxed);
+        return false;
+    }
     return true;
 }
 
-/// The one way a real-card case hands its PIN to a plugin. @p operatorCount
+/// The one way a real-card case hands its PIN to a plugin, under the PIN
+/// @p depositFor the key it is about to use names. @p operatorCount
 /// is the text of LIBRESCRS_TEST_PIN_TRIES_LEFT for a case that accepts the
 /// operator's reading, nullptr for one that takes the plugin's counter only.
-#define DEPOSIT_PIN_OR_SKIP(plugin, session, pins, pin, operatorCount)                                                 \
+#define DEPOSIT_PIN_OR_SKIP(plugin, session, pins, depositFor, pin, operatorCount)                                     \
     do {                                                                                                               \
-        if (!::LibreSCRS::Tests::E2E::depositPinIfTriesKnown((plugin), (session), (pins), (pin), (operatorCount)))     \
+        if (!::LibreSCRS::Tests::E2E::depositPinIfTriesKnown((plugin), (session), (pins), (depositFor), (pin),         \
+                                                             (operatorCount)))                                         \
             GTEST_SKIP() << "the PIN's tries left are not known to be at least 3 -- no counter from the plugin "       \
                             "for a PIN the key could ask for, and no usable operator's count where the case "          \
                             "accepts one; no PIN is sent";                                                             \

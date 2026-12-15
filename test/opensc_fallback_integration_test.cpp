@@ -112,13 +112,13 @@ std::string opensslLastError()
     return std::string(buf);
 }
 
-// Sign a fixed SHA-256 DigestInfo("test") with @p keyRef through the (now
+// Sign a fixed SHA-256 DigestInfo("test") with @p key through the (now
 // bridged) opensc plugin and verify the PKCS#1 v1.5 signature against the
 // certificate's RSA public key. Returns an AssertionResult so callers can
 // EXPECT_TRUE it inside a loop with a descriptive message. Mirrors Test06's
 // single-shot logic; reused by the repeat-no-corruption regression (Test07).
 // A refused PIN latches g_pinFailed, as in Test06.
-::testing::AssertionResult signVerifyOnce(CardPlugin& plugin, CardSession& session, std::uint16_t keyRef,
+::testing::AssertionResult signVerifyOnce(CardPlugin& plugin, CardSession& session, const LibreSCRS::Plugin::KeyId& key,
                                           const std::vector<std::uint8_t>& certDer)
 {
     const std::vector<uint8_t> payload = {'t', 'e', 's', 't'};
@@ -145,7 +145,7 @@ std::string opensslLastError()
     signInput.insert(signInput.end(), kSha256DigestInfoPrefix.begin(), kSha256DigestInfoPrefix.end());
     signInput.insert(signInput.end(), digest, digest + 32);
 
-    const auto sigResult = plugin.sign(session, keyRef, signInput, SignMechanism::RSA_PKCS);
+    const auto sigResult = plugin.sign(session, key, signInput, SignMechanism::RSA_PKCS);
     if (sigResult.outcome == SignResultOutcome::PinIncorrect || sigResult.outcome == SignResultOutcome::PinBlocked)
         ::LibreSCRS::Tests::E2E::g_pinFailed.store(true, std::memory_order_relaxed);
     if (!sigResult.ok())
@@ -205,7 +205,7 @@ void printCardIdentity(const CardSession& session, const std::vector<PinStatusEn
     std::printf("atr = %s\n", firstHexBytes(atr, atr.size()).c_str());
     for (const auto& entry : pins)
         std::printf("pin label = %s, kind = %s, pin reference = 0x%02X\n", entry.label.c_str(), pinKindName(entry.kind),
-                    static_cast<unsigned int>(entry.reference));
+                    static_cast<unsigned int>(entry.id.reference));
     std::fflush(stdout);
 }
 
@@ -453,10 +453,11 @@ TEST_F(OpenSCFallbackPKS, Test06SignRSAAuthKeyProducesValidSignature)
 
     const auto certs = plugin->readCertificates(*session);
     ASSERT_FALSE(certs.empty());
-    ASSERT_TRUE(certs.front().keyFID.has_value()) << "the first certificate names no private key";
-    const std::uint16_t firstKeyRef = *certs.front().keyFID;
+    const auto keys = plugin->readKeys(*session);
+    const auto* firstKey = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, certs.front());
+    ASSERT_NE(firstKey, nullptr) << "the first certificate names no key a PIN protects";
     const auto& firstCertDer = certs.front().derBytes;
-    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, pin, nullptr);
+    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, *firstKey->pin, pin, nullptr);
 
     const std::vector<uint8_t> payload = {'t', 'e', 's', 't'};
 
@@ -482,7 +483,7 @@ TEST_F(OpenSCFallbackPKS, Test06SignRSAAuthKeyProducesValidSignature)
     signInput.insert(signInput.end(), kSha256DigestInfoPrefix.begin(), kSha256DigestInfoPrefix.end());
     signInput.insert(signInput.end(), digest, digest + 32);
 
-    const auto sigResult = plugin->sign(*session, firstKeyRef, signInput, SignMechanism::RSA_PKCS);
+    const auto sigResult = plugin->sign(*session, firstKey->id, signInput, SignMechanism::RSA_PKCS);
     if (sigResult.outcome == SignResultOutcome::PinIncorrect || sigResult.outcome == SignResultOutcome::PinBlocked) {
         ::LibreSCRS::Tests::E2E::g_pinFailed.store(true, std::memory_order_relaxed);
         FAIL() << "the card refused the PIN; all subsequent PIN-consuming tests will SKIP";
@@ -518,7 +519,7 @@ TEST_F(OpenSCFallbackPKS, Test06SignRSAAuthKeyProducesValidSignature)
     EXPECT_EQ(vres, 1) << "Signature did not verify. "
                        << "Signature first bytes: " << firstHexBytes(sigResult.signature) << ". "
                        << "Payload: 'test'. "
-                       << "KeyRef: 0x" << std::hex << firstKeyRef << std::dec << ". "
+                       << "Key: " << firstKey->label << ". "
                        << "OpenSSL: " << opensslLastError();
 }
 
@@ -556,17 +557,18 @@ TEST_F(OpenSCFallbackPKS, Test07BridgedSignRepeatsWithoutSessionCorruption)
 
     const auto certs = plugin->readCertificates(*session);
     ASSERT_FALSE(certs.empty());
-    ASSERT_TRUE(certs.front().keyFID.has_value()) << "the first certificate names no private key";
-    const std::uint16_t keyRef = *certs.front().keyFID;
+    const auto keys = plugin->readKeys(*session);
+    const auto* firstKey = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, certs.front());
+    ASSERT_NE(firstKey, nullptr) << "the first certificate names no key a PIN protects";
     const std::vector<std::uint8_t> certDer = certs.front().derBytes;
-    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, pin, nullptr);
+    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, *firstKey->pin, pin, nullptr);
 
     const std::string readerName = session->readerName();
 
     // Five back-to-back signs, each fully verified. Pre-bridge this loop would
     // wedge the card session partway through.
     for (int i = 0; i < 5; ++i) {
-        const auto signedOnce = signVerifyOnce(*plugin, *session, keyRef, certDer);
+        const auto signedOnce = signVerifyOnce(*plugin, *session, firstKey->id, certDer);
         EXPECT_TRUE(signedOnce) << "bridged sign iteration " << i << " of 5 failed";
         if (!signedOnce)
             break;
@@ -582,7 +584,7 @@ TEST_F(OpenSCFallbackPKS, Test07BridgedSignRepeatsWithoutSessionCorruption)
 
 // ---------------------------------------------------------------------------
 // RSASSA-PSS over a SHA-256 digest, with the first key the plugin reports as
-// signing it (CertificateData::canSignPss); the signature is checked with the
+// signing it (KeyData::canSignPss); the signature is checked with the
 // certificate's public key and must carry a salt exactly as long as the hash.
 //
 // Test04's baseline is one a card without a readable retry counter cannot
@@ -605,8 +607,10 @@ TEST_F(OpenSCFallbackPKS, Test08SignRsaPssWithAKeyReportedForIt)
     printCardIdentity(*session, pins);
 
     const auto certs = plugin->readCertificates(*session);
-    const auto chosen = std::ranges::find_if(certs, [](const LibreSCRS::Plugin::CertificateData& cert) {
-        return cert.canSignPss && cert.keyFID.has_value();
+    const auto keys = plugin->readKeys(*session);
+    const auto chosen = std::ranges::find_if(certs, [&keys](const LibreSCRS::Plugin::CertificateData& cert) {
+        const auto* key = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, cert);
+        return key != nullptr && key->canSignPss;
     });
     if (chosen == certs.end())
         GTEST_SKIP() << "no certificate on this card has a key the plugin signs RSASSA-PSS with";
@@ -629,8 +633,10 @@ TEST_F(OpenSCFallbackPKS, Test08SignRsaPssWithAKeyReportedForIt)
     EvpPkeyPtr pkey{X509_get_pubkey(x.get()), &EVP_PKEY_free};
     ASSERT_NE(pkey.get(), nullptr);
 
-    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, pin, std::getenv("LIBRESCRS_TEST_PIN_TRIES_LEFT"));
-    const auto sigResult = plugin->sign(*session, *chosen->keyFID, digest, SignMechanism::RSA_PSS_SHA256);
+    const auto* chosenKey = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, *chosen);
+    ASSERT_NE(chosenKey, nullptr);
+    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, *chosenKey->pin, pin, std::getenv("LIBRESCRS_TEST_PIN_TRIES_LEFT"));
+    const auto sigResult = plugin->sign(*session, chosenKey->id, digest, SignMechanism::RSA_PSS_SHA256);
     if (sigResult.outcome == SignResultOutcome::PinIncorrect || sigResult.outcome == SignResultOutcome::PinBlocked) {
         ::LibreSCRS::Tests::E2E::g_pinFailed.store(true, std::memory_order_relaxed);
         FAIL() << "the card refused the PIN; all subsequent PIN-consuming tests will SKIP";

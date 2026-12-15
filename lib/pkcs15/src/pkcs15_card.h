@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "ecdsa_signature.h"
 #include "pkcs15_types.h"
 
 #include <smartcard/secure_buffer.h>
@@ -38,7 +39,63 @@ public:
 
     PKCS15Profile readProfile();
     TokenInfo readTokenInfo(); // Lightweight: reads only EF(TokenInfo), no certs/keys/PINs
+    /// @brief The certificate one EF.CDF record names, as the card holds it.
+    ///
+    /// @return The file's bytes; empty when the record names no file (an
+    ///         empty path, or one that is not pairs of bytes: no command is
+    ///         sent then), or the card does not have the file or yields
+    ///         nothing from it. Why an answer is empty is in
+    ///         @ref certificateReadStatus.
+    /// @throws std::runtime_error when the reader or the channel fails -- a
+    ///         failed exchange is not an absent certificate.
     std::vector<uint8_t> readCertificate(const CertificateInfo& cert);
+    /// What ended the last @ref readCertificate, read like
+    /// @ref publicKeyReadStatus: @c 9000 when it returned the certificate,
+    /// sent no command because the record names no file, or the file was
+    /// there and held nothing; the card's status word when it refused the
+    /// file's SELECT or its first READ BINARY (@c 6A82: the card has no such
+    /// file); @c 0 when the application could not be selected. Only @c 9000
+    /// and @c 6A82 say the card has no such certificate -- any other refusal
+    /// says nothing about it.
+    [[nodiscard]] uint16_t certificateReadStatus() const noexcept
+    {
+        return lastCertificateStatus;
+    }
+    /// @brief The public key one EF.PuKDF record names, undecoded.
+    ///
+    /// A record that carries the key itself is answered with
+    /// @c PublicKeyInfo::value -- the parser's DER re-encoding of the element
+    /// in the record -- with no command sent. Otherwise the file at
+    /// @c PublicKeyInfo::path is selected and read to its end, the way
+    /// @ref readCertificate reads a certificate, and its bytes are returned as
+    /// read. What encoding the card chose is the caller's to find out.
+    ///
+    /// @return The key's bytes; empty when the record names neither a value
+    ///         nor a file (no command is sent then), or the card does not
+    ///         have the file (e.g. @c 6A82) or yields nothing from it. Why an
+    ///         answer is empty is in @ref publicKeyReadStatus.
+    /// @throws std::runtime_error when the reader or the channel fails -- a
+    ///         failed exchange is not an absent key.
+    [[nodiscard]] std::vector<uint8_t> readPublicKey(const PublicKeyInfo& key);
+    /// What ended the last @ref readPublicKey: @c 9000 when it returned the
+    /// key, sent no command, or the file was there and held nothing; the
+    /// card's status word when it refused the file's SELECT or its first READ
+    /// BINARY (@c 6A82: the card has no such file); @c 0 when the application
+    /// could not be selected. Only @c 6A82 says the card has no copy -- any
+    /// other refusal (@c 6982, @c 6985, @c 6F00 ...) says nothing about it.
+    [[nodiscard]] uint16_t publicKeyReadStatus() const noexcept
+    {
+        return lastPublicKeyStatus;
+    }
+    /// The path of the PKCS#15 application as the card's EF.DIR gave it to
+    /// @ref probe, 3F00 first. Empty when the application is selected by its
+    /// AID -- the card was never asked where it lives -- and so always empty
+    /// on an object @ref probe was not run on, whatever the card's EF.DIR
+    /// holds.
+    [[nodiscard]] const std::vector<uint8_t>& applicationPath() const noexcept
+    {
+        return pkcs15Path;
+    }
     PinResult verifyPIN(const PinInfo& pin, std::string_view pinValue);
     PinResult changePIN(const PinInfo& pin, std::string_view oldPin, std::string_view newPin);
     /// @brief RESET RETRY COUNTER (unblock).
@@ -112,12 +169,21 @@ public:
     // Read the credential's full DOCP counters. Non-9000 / parse miss ⇒ all
     // absent (graceful). Read-only; never decrements a counter.
     CredentialCounters readCounters(const PinInfo& pin);
-    // @p signerCertDer: the key's certificate. When given, an RSA signature
-    // the card returns is accepted only if it verifies with the certificate's
-    // public key; one that does not moves on to the next attempt.
+    // @p accepts judges every signature the card returns, as the card wrote
+    // it: one it refuses is not returned and the next attempt is tried. It is
+    // required -- an empty one throws std::invalid_argument before anything
+    // reaches the card, so no PIN is presented for a signature nobody checks.
     std::vector<uint8_t> sign(const PrivateKeyInfo& key, std::string_view pin, const PinInfo& pinInfo,
                               const std::vector<uint8_t>& digestInfo, const std::vector<uint8_t>& rawData,
-                              SignScheme scheme, std::span<const uint8_t> signerCertDer = {});
+                              SignScheme scheme, const EcdsaRawCheck& accepts);
+    // Whether the last sign() tried every attempt, got at least one signature
+    // from the card, and its judge accepted none. False after a signature the
+    // judge accepted, when the card answered none, and when sign() was cut
+    // short -- a refused PIN, a reader failure, a judge that threw.
+    [[nodiscard]] bool signatureRefused() const noexcept
+    {
+        return lastSignatureRefused;
+    }
     /// The card's refusal of the PIN the last @ref sign presented: a wrong
     /// PIN (63Cx) or a blocked one (6983). @c std::nullopt when the card
     /// accepted it or never answered with a refusal -- so an empty signature
@@ -164,6 +230,12 @@ private:
     std::vector<uint8_t> pkcs15Path;         // Path discovered from EF.DIR (empty = use AID)
     uint8_t fileSelectP2 = 0x00;             // Discovered during probe/first selectByPath
     std::optional<PinResult> lastPinRefusal; // Set by verifyPinInline; see pinRefusal()
+    bool lastSignatureRefused = false;       // Set by sign(); see signatureRefused()
+    // The status word that made the last selectByPath fail (0 for a path it
+    // could not walk), or cut the last readSelectedFile short; 9000 otherwise.
+    uint16_t lastFileStatus = 0x9000;
+    uint16_t lastPublicKeyStatus = 0x9000;   // Set by readPublicKey(); see publicKeyReadStatus()
+    uint16_t lastCertificateStatus = 0x9000; // Set by readCertificate(); see certificateReadStatus()
 };
 
 } // namespace pkcs15

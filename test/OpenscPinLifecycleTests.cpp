@@ -11,6 +11,7 @@
 /// for the reader bridge), so the seam needs no symbol export from the
 /// plugin shared object.
 
+#include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 
 #include <libopensc/opensc.h>
@@ -19,13 +20,16 @@
 #include <gtest/gtest.h>
 
 #include <cstring>
+#include <span>
 #include <vector>
 
 // Internal seam defined in lib/opensc-plugin/src/opensc_card_plugin.cpp
 // (compiled into this test binary).
 namespace LibreSCRS::OpenSc {
-std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(sc_pkcs15_object_t* const* pinObjs, int pinCount,
-                                                                     const char* driverShortName);
+std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
+                                                                     sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                                                     const char* driverShortName,
+                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys);
 } // namespace LibreSCRS::OpenSc
 
 using LibreSCRS::Plugin::PinKind;
@@ -34,6 +38,10 @@ using LibreSCRS::Plugin::PinState;
 using LibreSCRS::Plugin::UnblockStyle;
 
 namespace {
+
+/// A card OpenSC gave no application file: every PIN here is named by its
+/// reference and its flags alone.
+const sc_pkcs15_card_t kCard{};
 
 /// Builds a zeroed AUTH_PIN object wired to @p info (which must outlive
 /// the returned object).
@@ -61,7 +69,7 @@ TEST(OpenscPinLifecycle, NeedsChangePropagates)
     sc_pkcs15_object obj = makeAuthObject("PIN1", info);
     sc_pkcs15_object* objs[] = {&obj};
 
-    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, nullptr);
+    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, nullptr, {});
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(entries[0].state, PinState::NeedsChange);
     // No quirk row for this driver family, but the card demands a change
@@ -84,24 +92,22 @@ TEST(OpenscPinLifecycle, QuirklessFamilyKeepsEvidenceOnlyChangeAdvertisement)
     sc_pkcs15_object* objs[] = {&obj};
 
     {
-        const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, nullptr);
+        const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, nullptr, {});
         ASSERT_EQ(entries.size(), 1u);
         EXPECT_TRUE(entries[0].canChange);
     }
 
     info.attrs.pin.flags |= SC_PKCS15_PIN_FLAG_CHANGE_DISABLED; // card veto
-    const auto vetoed = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, nullptr);
+    const auto vetoed = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, nullptr, {});
     ASSERT_EQ(vetoed.size(), 1u);
     EXPECT_FALSE(vetoed[0].canChange);
 }
 
-TEST(OpenscPinLifecycle, EmptyLabelAdvertisesReferenceSelector)
+TEST(OpenscPinLifecycle, EmptyLabelIsListedAsTheCardCarriesIt)
 {
-    // An empty AODF label must never be advertised verbatim: the
-    // changePIN selector contract reserves the EMPTY selector for the
-    // legacy default-PIN fallback, so "" would alias this record onto a
-    // different credential. The documented "pin_<reference>" form is the
-    // non-aliasing substitute — and a valid selector as advertised.
+    // A label is the card's, byte for byte: an object without one is listed
+    // with an empty label, never with a name made up from its reference. Its
+    // id tells it apart, and that is what a PIN operation names.
     sc_pkcs15_auth_info info{};
     info.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED;
     info.attrs.pin.reference = 0x02;
@@ -110,10 +116,10 @@ TEST(OpenscPinLifecycle, EmptyLabelAdvertisesReferenceSelector)
     sc_pkcs15_object obj = makeAuthObject("", info);
     sc_pkcs15_object* objs[] = {&obj};
 
-    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, nullptr);
+    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, nullptr, {});
     ASSERT_EQ(entries.size(), 1u);
-    EXPECT_EQ(entries[0].label, "pin_2");
-    EXPECT_EQ(entries[0].reference, 0x02);
+    EXPECT_EQ(entries[0].label, "");
+    EXPECT_EQ(entries[0].id.reference, 0x02);
 }
 
 TEST(OpenscPinLifecycle, TwoUnblockersResolvePerPinPuk)
@@ -158,7 +164,7 @@ TEST(OpenscPinLifecycle, TwoUnblockersResolvePerPinPuk)
 
     // PIV row: the RRC command form is verified, so the chain outcome is
     // decided purely by the addressed PUK's presentability.
-    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 4, "PIV-II");
+    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 4, "PIV-II", {});
     ASSERT_EQ(entries.size(), 4u);
 
     EXPECT_TRUE(entries[0].unblockable);
@@ -166,6 +172,16 @@ TEST(OpenscPinLifecycle, TwoUnblockersResolvePerPinPuk)
 
     EXPECT_FALSE(entries[2].unblockable);
     EXPECT_NE(entries[2].recovery, PinRecovery::HolderViaPuk);
+
+    // Each entry is named by its own reference, and the PIN that can be
+    // unblocked names the PUK its chain resolves to -- by that PUK's id.
+    using LibreSCRS::Plugin::PinId;
+    using LibreSCRS::Plugin::PinScope;
+    EXPECT_EQ(entries[0].id, (PinId{0x80, PinScope::Global, {}}));
+    EXPECT_EQ(entries[1].id, (PinId{0x81, PinScope::Global, {}}));
+    EXPECT_EQ(entries[2].id, (PinId{0x82, PinScope::Global, {}}));
+    EXPECT_EQ(entries[0].unblockedBy, entries[1].id);
+    EXPECT_FALSE(entries[2].unblockedBy.has_value());
 }
 
 TEST(OpenscPinLifecycle, UnblockingPinFlagYieldsPukKind)
@@ -178,7 +194,7 @@ TEST(OpenscPinLifecycle, UnblockingPinFlagYieldsPukKind)
     sc_pkcs15_object obj = makeAuthObject("PUK", info);
     sc_pkcs15_object* objs[] = {&obj};
 
-    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, nullptr);
+    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, nullptr, {});
     ASSERT_EQ(entries.size(), 1u);
     EXPECT_EQ(entries[0].kind, PinKind::Puk);
 }
@@ -198,7 +214,7 @@ TEST(OpenscPinLifecycle, SrbeidFamilyCanChangeAndIssuerRecovery)
     sc_pkcs15_object* objs[] = {&obj};
 
     {
-        const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, "srbeid");
+        const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, "srbeid", {});
         ASSERT_EQ(entries.size(), 1u);
         EXPECT_EQ(entries[0].kind, PinKind::UserPin);
         EXPECT_EQ(entries[0].state, PinState::Operational);
@@ -207,7 +223,7 @@ TEST(OpenscPinLifecycle, SrbeidFamilyCanChangeAndIssuerRecovery)
     }
 
     info.tries_left = 0; // exhausted → blocked, issuer recovery
-    const auto blocked = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 1, "srbeid");
+    const auto blocked = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 1, "srbeid", {});
     ASSERT_EQ(blocked.size(), 1u);
     EXPECT_EQ(blocked[0].state, PinState::Blocked);
     EXPECT_FALSE(blocked[0].unblockable);
@@ -240,7 +256,7 @@ TEST(OpenscPinLifecycle, PivFamilyGetsSetsNewPinStyle)
     sc_pkcs15_object puk = makeAuthObject("PIN Unblocking Key", pukInfo);
     sc_pkcs15_object* objs[] = {&pin, &puk};
 
-    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(objs, 2, "PIV-II");
+    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 2, "PIV-II", {});
     ASSERT_EQ(entries.size(), 2u);
 
     // PIV family quirks applied on the UserPin entry: verified RRC form +
@@ -255,4 +271,41 @@ TEST(OpenscPinLifecycle, PivFamilyGetsSetsNewPinStyle)
     EXPECT_EQ(*entries[0].retriesLeft, 3);
 
     EXPECT_EQ(entries[1].kind, PinKind::Puk);
+}
+
+// A local PIN is named with its scope: the application's own when its record
+// carries no path, the DF's when it names another one.
+TEST(OpenscPinLifecycle, EntriesCarryThePinIdentity)
+{
+    using LibreSCRS::Plugin::PinId;
+    using LibreSCRS::Plugin::PinScope;
+    sc_file_t application{};
+    application.path.value[0] = 0x3F;
+    application.path.value[1] = 0x00;
+    application.path.value[2] = 0x50;
+    application.path.value[3] = 0x15;
+    application.path.len = 4;
+    sc_pkcs15_card_t card{};
+    card.file_app = &application;
+
+    sc_pkcs15_auth_info userInfo{};
+    userInfo.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED | SC_PKCS15_PIN_FLAG_LOCAL;
+    userInfo.attrs.pin.reference = 0x92;
+    userInfo.tries_left = 3;
+    userInfo.path = application.path;
+
+    sc_pkcs15_auth_info signInfo = userInfo;
+    signInfo.attrs.pin.reference = 0x93;
+    signInfo.path.value[2] = 0x0D;
+    signInfo.path.value[3] = 0xF5;
+
+    sc_pkcs15_object user = makeAuthObject("User PIN", userInfo);
+    sc_pkcs15_object sign = makeAuthObject("Signature PIN", signInfo);
+    sc_pkcs15_object* objs[] = {&user, &sign};
+
+    const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(card, objs, 2, nullptr, {});
+    ASSERT_EQ(entries.size(), 2u);
+    EXPECT_EQ(entries[0].id, (PinId{0x92, PinScope::Application, {}}));
+    EXPECT_EQ(entries[1].id, (PinId{0x93, PinScope::Df, {0x0D, 0xF5}}));
+    EXPECT_TRUE(entries[0].protects.empty());
 }

@@ -197,13 +197,13 @@ protected:
 > **NVI pattern:** the public `readCard()` is non-virtual; it observes the
 > `CancelToken`, then dispatches to the protected virtual `doReadCard()`
 > that derived classes override. Every card operation has this shape —
-> `readCertificates()`, `getPINList()`, `changePIN()`, `sign()`,
-> `decipher()`,
-> `activateTransportPin()` and `activateSigningKey()` are public wrappers
-> over `doReadCertificates()`, `doGetPINList()` and so on. The wrapper
+> `readCertificates()`, `readKeys()`, `getPINList()`, `changePIN()`,
+> `unblockPIN()`, `sign()`, `decipher()`, `activateTransportPin()` and
+> `activateSigningKey()` — and so has `depositPin()`: eleven public wrappers
+> in all, over `doReadCertificates()`, `doReadKeys()` and so on. The wrapper
 > catches whatever the override throws, logs it, and returns the failure the
-> result type already has (`PluginError`, a communication error, or an empty
-> result), so no exception reaches the host from any plugin. The same idea
+> result type already has (`PluginError`, a communication error, `false`, or
+> an empty result), so no exception reaches the host from any plugin. The same idea
 > applies to detection:
 > `canHandle()` is non-virtual and derives its result from the
 > `supportedAtrs()` override that plugins provide via their manifest.
@@ -243,27 +243,120 @@ sufficient (e.g. multiple card types share an ATR), override
 reading, digital signing), return the appropriate
 `CardCapabilities` bits from `capabilities()` (typically
 `CardCapabilities::PKI | CardCapabilities::PinManagement`) and override the
-optional PKI methods: `doReadCertificates()`, `doChangePIN()`,
-`doGetPINList()`, `doSign()`. The PIN for a signature
-is not verified in a call of its own: the host deposits it with
-`setCredentials("pin", …)` and the plugin presents it inside the `doSign()`
-transaction.
+optional key and PIN methods described next.
+
+#### Keys and PINs
+
+A host never names a key by a label, a file identifier or the card's own key
+iD, and never names a PIN by its label. A key is named by its `KeyId` — the
+SHA-256 of its public key in one canonical encoding — and a PIN by its
+`PinId` — the reference byte the card declares plus the scope it is valid
+in. Your plugin publishes those names and takes them back:
+
+```cpp
+protected:
+    // What the card holds.
+    std::vector<KeyData> doReadKeys(CardSession& session) const override;
+    std::vector<CertificateData> doReadCertificates(CardSession& session) const override;
+    std::vector<PinStatusEntry> doGetPINList(CardSession& session) const override;
+
+    // Operations with a key, named by KeyData::id.
+    SignResult doSign(CardSession& session, const KeyId& key,
+                      std::span<const std::uint8_t> data, SignMechanism mechanism) const override;
+    DecipherResult doDecipher(CardSession& session, const KeyId& key,
+                              std::span<const std::uint8_t> ciphertext,
+                              DecipherMechanism mechanism) const override;
+    PINResult doActivateSigningKey(CardSession& session, const KeyId& key,
+                                   const Secure::String& signPin) const override;
+
+    // Operations on a PIN, named by PinStatusEntry::id.
+    PINResult doChangePIN(CardSession& session, const PinId& pin,
+                          const Secure::String& oldPin, const Secure::String& newPin) const override;
+    PINResult doUnblockPIN(CardSession& session, const PinId& pin, const PinId& puk,
+                           const Secure::String& pukValue, const Secure::String& newPin) const override;
+    PINResult doActivateTransportPin(CardSession& session, const PinId& pin,
+                                     const Secure::String& transportValue,
+                                     const Secure::String& newPin) const override;
+
+    // The PIN a later doSign / doDecipher presents; an empty value erases it.
+    bool doDepositPin(CardSession& session, const PinId& pin, const Secure::String& value) override;
+```
+
+What the plugin MUST return:
+
+- **One `KeyData` per key, from `doReadKeys()`.** `id`, `publicKey` and
+  `keyInfo` come from `CanonicalPublicKey` — `fromSpki`, `fromCertificate`,
+  `fromRsaPublicKey` or `fromEcPoint`, whichever fits the bytes the card
+  gives you. Never hash the card's bytes yourself: the same key reaches you
+  in several encodings, and only the canonical one gives the same `KeyId`
+  every time. A key whose public key you cannot obtain has no name and is
+  not listed; no two entries may carry the same `id`. Set `protection` and
+  `pin` from the key's own record: `KeyProtection::Pin` with the `PinId` of
+  the PIN it names, `None` only when the card names no PIN object for the
+  key, and leave the default `Unknown` when you cannot tell — such a key is
+  described and never used.
+- **Capability flags that are true only for what you will run.** `canSign`,
+  `canDecipher`, `canDerive` and `canSignPss` are what a host offers
+  operations from, and both in-tree plugins enforce them: an operation the
+  flag does not allow is refused with `PluginError` before the PIN is
+  presented. Do the same.
+- **A `pairing` per certificate, from `doReadCertificates()`.** Pair by
+  public key, not by the card's iD: `Proven` when the card holds its own
+  copy of the key's public key (one that was not made from a certificate)
+  and it equals the certificate's; `CardDeclared` when the card has no such
+  copy and the pair is the one it files together; `KeyMismatch` when the
+  card's own copy differs; `NoKey` otherwise. Set `key` to the paired
+  `KeyData::id` exactly when the pairing is `Proven` or `CardDeclared`
+  (`offersKey()`). The `Pairing` documentation says what counts as the
+  card's own copy.
+- **One `PinId` per PIN, computed in one place.** Build it by the rule in the
+  `PinId` documentation (reference byte as declared, local bit included;
+  `Global`, `Application` or `Df` from the PIN's flags and path) and use
+  that one value everywhere: in `PinStatusEntry::id` and `unblockedBy`, in
+  `KeyData::pin`, and when you look a PIN or a deposit up. A `PinId` you
+  publish and a `PinId` you later search by must not be able to differ. An
+  id that names no PIN of the card, or more than one, is `PluginError`
+  before any command that could spend a try — there is no default PIN.
+- **`KeyMismatch` for a signature that does not verify.** After the card
+  answers, bring the reply to the form `SignMechanism` states — ECDSA as raw
+  `r || s`, RSA at exactly the modulus length (left-pad a shorter reply with
+  zeros) — and call `signatureVerifies(key.publicKey, mechanism, data,
+  signature)`. Return the signature only when it says `true`; otherwise
+  return `SignResultOutcome::KeyMismatch` with no signature. A signature
+  that does not verify under the named key never leaves the plugin.
+
+`CanonicalPublicKey` (`<LibreSCRS/Plugin/KeyData.h>`) and
+`signatureVerifies` (`<LibreSCRS/Plugin/SignatureCheck.h>`) are public
+helpers for exactly this; a plugin outside this repository uses the same
+two.
+
+The PIN for a signature or a decryption is not verified in a call of its
+own: the host deposits it with `depositPin(session, *key.pin, value)` and the
+plugin presents the value deposited under that key's `PinId`, and no other,
+inside the `doSign()` / `doDecipher()` transaction. Keep deposits per
+session and per `PinId`; an empty value erases one deposit and nothing else.
 
 PIN / PUK / CAN material is carried by `LibreSCRS::Secure::String` —
 contents are `OPENSSL_cleanse`d on destruction. `doChangePIN`,
-`doActivateTransportPin`, `setCredentials` all take `const Secure::String&` for secret
-parameters; labels (PIN identifiers like `"UserPIN"`) are
-`std::string_view` since they are not secrets.
+`doUnblockPIN`, `doActivateTransportPin`, `doActivateSigningKey`,
+`doDepositPin` and `setCredentials` all take `const Secure::String&` for
+secret parameters; a `PinId` and a `KeyId` are names, not secrets.
 
 `doGetPINList()` reports each credential's lifecycle counters in its
 `PinStatusEntry` (retries / uses / unblocks, each `std::optional<int>` —
-leave `std::nullopt` for anything the card cannot report). Cards with
-transport PINs or activatable signing keys should also override
-`doActivateTransportPin()` and `doActivateSigningKey()`.
+leave `std::nullopt` for anything the card cannot report), the PIN that
+unblocks it (`unblockedBy`, engaged exactly when `unblockable`) and the keys
+it protects (`protects`). Cards with transport PINs or activatable signing
+keys should also override `doActivateTransportPin()` and
+`doActivateSigningKey()`, and a card with a verified unblock command
+`doUnblockPIN()`. The three virtuals added last to the plugin interface are
+`doReadKeys()`, `doUnblockPIN()` and `doDepositPin()`, in that order at the
+end of the table.
 
 **Credentials:** If the card requires authentication before reading (e.g.,
 PACE for eMRTD), override `setCredentials()` to accept key-value pairs
-from the caller. The value parameter is `const Secure::String&`.
+from the caller. The value parameter is `const Secure::String&`. A PIN is
+not one of them: it arrives through `depositPin()`.
 
 **Export functions:** Your plugin shared library must export two C-linkage
 functions. The `LIBRESCRS_DECLARE_CARD_PLUGIN` macro emits both for you.

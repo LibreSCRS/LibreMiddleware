@@ -67,13 +67,12 @@ struct PrivateKeyInfo
     return key.userConsent != 0;
 }
 
-/// The handle CardPlugin::sign takes for @p key: CertificateData::keyFID as
-/// the PKCS#15 plugin reports it. Same precedence as the card command's own key
+/// The value the card command selects @p key by, for messages that have to
+/// tell the card's keys apart. Same precedence as the command's own key
 /// selection (PKCS15Card::resolveKeyRef): the keyReference when the PrKDF
 /// carries one, otherwise the last two bytes of the key's path, otherwise 1.
-/// Two keys in one DF differ in their reference, never in their path. The
-/// value is opaque to every consumer; readCertificates hands it out and doSign
-/// resolves it, both through this one function, so the two cannot disagree.
+/// Two keys in one DF differ in their reference, never in their path.
+/// Internal: no caller names a key by it -- a key is named by its KeyId.
 [[nodiscard]] inline uint16_t keyHandle(const PrivateKeyInfo& key) noexcept
 {
     if (key.keyReference != 0)
@@ -92,9 +91,18 @@ struct PublicKeyInfo
     std::string label;
     std::vector<uint8_t> id; // pairs with PrivateKeyInfo::id and CertificateInfo::id
     uint16_t keySizeBits = 0;
-    std::vector<uint8_t> path; // where the SubjectPublicKeyInfo lives
+    std::vector<uint8_t> path; // where the key's file lives; empty when the record carries the key
     uint8_t keyReference = 0;
     KeyType keyType = KeyType::Rsa;
+    // EC only: the DER re-encoding of the ECParameters element in the
+    // record's keyInfo (one whole element) -- the curve a bare ECPoint needs.
+    // Empty when the record has no keyInfo or names its parameters by
+    // reference.
+    std::vector<uint8_t> ecParameters;
+    // The key written into the record itself (ObjectValue direct [0]): the DER
+    // re-encoding of the one element the [0] wraps. Empty when the key is in a
+    // file, or the [0] does not wrap exactly one element.
+    std::vector<uint8_t> value;
 };
 
 /// One EF.DODF record. The parser lifts identity and location only -- what a

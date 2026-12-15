@@ -83,7 +83,7 @@ Each certificate entry contains:
 | Field | Description |
 |-------|-------------|
 | `label` | Human-readable certificate label |
-| `id` | Object identifier (links cert to matching private key) |
+| `id` | Object identifier the card files the certificate under. It finds the candidate key; the public key decides the pair (see below) |
 | `authority` | Whether this is a CA certificate |
 | `path` | File path to the X.509 certificate data |
 
@@ -94,13 +94,35 @@ Each private key entry contains:
 | Field | Description |
 |-------|-------------|
 | `label` | Human-readable key label |
-| `id` | Object identifier (matches corresponding certificate) |
+| `id` | Object identifier the card files the key under; shared with its certificate and its public key record. Never the key's name |
 | `keySizeBits` | Key size (e.g. 2048 for RSA-2048) |
 | `path` | File path to the key reference |
 | `accessFlags` | Access control flags |
-| `keyReference` | On-card key reference from `CommonKeyAttributes`; the card command selects the key by it, and the plugin's key handle (`keyFID`) is this value when present, otherwise the last two bytes of `path` |
+| `keyReference` | On-card key reference from `CommonKeyAttributes`; the card command selects the key by it when present, otherwise by the last two bytes of `path`. It stays inside the plugin: a host names the key by its `KeyId`, the fingerprint of its public key |
 | `canDerive` | `KeyUsageFlags` `derive` bit (bit 8): the card allows key agreement with this key. The PKCS#15 plugin performs none, so it does not offer the key for it |
 | `userConsent` | Per-operation consent count from `CommonObjectAttributes`; non-zero means the card wants the PIN for every operation with this key (PKCS#11 `CKA_ALWAYS_AUTHENTICATE`) |
+
+#### How a key gets its name and its certificate
+
+The plugin names a key by its `KeyId`: the SHA-256 of the key's public key
+in one canonical encoding. The public key comes from one of two places:
+
+- **The public key directory (EF.PuKDF).** When exactly one PuKDF record
+  carries the key's `id` and the public key it leads to can be read and
+  decoded, that is the card's own copy of the key. A certificate whose
+  public key equals it is paired with the key as `Proven`, whatever the
+  `id`s say; a certificate filed under the key's `id` that carries a
+  different key is `KeyMismatch` and its key is not offered.
+- **The certificate.** When the card has no such copy — no PuKDF, no record
+  under the `id`, more than one, a file the card does not have — the key is
+  described by the certificates filed under its `id`, provided there is at
+  least one and all of them carry the same key. The pair is `CardDeclared`.
+
+A public key file the card refuses for any other reason is not taken as
+"the card has no copy": nothing is concluded about the key, and the read is
+tried again on the next call. A key that cannot be described either way has
+no name and is not listed. Whichever way it was described, a signature made
+with the key is verified with that public key before it leaves the plugin.
 
 ### PIN Objects (AODF)
 
@@ -120,6 +142,12 @@ Each PIN entry contains:
 | `local` | Whether PIN is local to this DF |
 | `initialized` | Whether PIN has been set |
 | `unblockDisabled` | Whether PIN unblocking is disabled |
+
+A PIN is named by its `PinId`, built from this record: `pinReference` as
+declared (local bit included), and a scope — `Global` when the PIN is not
+`local`; `Application` when it is local and `path` is absent or is the
+PKCS#15 application's own DF; `Df` with that path (without the leading
+`3F00`) when it is local to another DF. The label is for display only.
 
 ## Applet Discovery
 

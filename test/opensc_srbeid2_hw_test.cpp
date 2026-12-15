@@ -115,8 +115,9 @@ protected:
                 }
             }
             if (opensc && opensc->preReadAuth(*candidate) == LibreSCRS::Auth::PreReadAuthMethod::Can) {
-                if (pkcs15Pos)
+                if (pkcs15Pos) {
                     EXPECT_LT(*openscPos, *pkcs15Pos) << "opensc must precede pkcs15 for the second-gen card";
+                }
                 session = candidate;
                 plugin = opensc;
                 readerName = name;
@@ -153,20 +154,23 @@ TEST_F(SrbEid2ContactlessHw, FullContactlessFlowThroughPlugin)
     const auto pins = plugin->getPINList(*session);
     EXPECT_GT(g_canPrompts, 0) << "the enumeration must drive the CAN prompt (PACE), not fall back";
     for (const auto& entry : pins) {
-        EXPECT_NE(entry.reference, 0x02) << "CAN reference leaked into the PIN list";
+        EXPECT_NE(entry.id.reference, 0x02) << "CAN reference leaked into the PIN list";
     }
 
-    // Resolve the signing certificate + its EC key reference.
+    // Resolve the signing certificate + the EC key it names.
     const auto certs = plugin->readCertificates(*session);
     ASSERT_FALSE(certs.empty()) << "no certificates enumerated";
+    const auto keys = plugin->readKeys(*session);
     const LibreSCRS::Plugin::CertificateData* signing = nullptr;
+    const LibreSCRS::Plugin::KeyData* signingKey = nullptr;
     for (const auto& c : certs) {
-        if (c.keyFID.has_value()) {
+        signingKey = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, c);
+        if (signingKey != nullptr) {
             signing = &c;
             break;
         }
     }
-    ASSERT_NE(signing, nullptr) << "no certificate carried a key reference";
+    ASSERT_NE(signing, nullptr) << "no certificate names a key a PIN protects";
     // The field size comes from the certificate's own public key.
     const unsigned char* der = signing->derBytes.data();
     std::unique_ptr<X509, decltype(&X509_free)> cert{
@@ -179,7 +183,7 @@ TEST_F(SrbEid2ContactlessHw, FullContactlessFlowThroughPlugin)
     // own transaction. Guard the retry counter: a refused PIN marks the suite
     // PIN-failed and aborts, so a wrong value can never burn a second attempt
     // on the card.
-    plugin->setCredentials(*session, "pin", LibreSCRS::Secure::String{*pin});
+    ASSERT_TRUE(plugin->depositPin(*session, *signingKey->pin, LibreSCRS::Secure::String{*pin}));
 
     // Pre-hashed ECDSA over SHA-384 (P-384 card): sign the digest of a fixed
     // payload and require the canonical fixed-width r||s length.
@@ -189,7 +193,7 @@ TEST_F(SrbEid2ContactlessHw, FullContactlessFlowThroughPlugin)
     ASSERT_EQ(EVP_Digest(payload.data(), payload.size(), digest.data(), &digestLen, EVP_sha384(), nullptr), 1);
     digest.resize(digestLen);
 
-    const auto sr = plugin->sign(*session, *signing->keyFID, digest, SignMechanism::ECDSA_SHA384);
+    const auto sr = plugin->sign(*session, signingKey->id, digest, SignMechanism::ECDSA_SHA384);
     if (sr.outcome == LibreSCRS::Plugin::SignResultOutcome::PinIncorrect ||
         sr.outcome == LibreSCRS::Plugin::SignResultOutcome::PinBlocked)
         markPinFailedAndAbort(__LINE__, "sign refused the PIN outcome=" + std::to_string(static_cast<int>(sr.outcome)));

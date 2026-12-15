@@ -16,6 +16,7 @@
 /// per API-POLICY §8.
 
 #include <LibreSCRS/Export.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 
 #include <cstdint>
 #include <optional>
@@ -40,17 +41,36 @@ namespace LibreSCRS::Plugin {
 ///       `readCounters` virtual was inserted into the MIDDLE of the table
 ///       rather than appended, @ref LibreSCRS::Plugin::CardPlugin grew three
 ///       members (`sizeof` 80 -> 168), and the superseded `getPINTriesLeft`
-///       slot is now removed. v9 also appends
-///       @ref LibreSCRS::Plugin::CertificateData::alwaysAuthenticate (`sizeof` 88 -> 96 on the
-///       canonical layout) and, behind it,
-///       @ref LibreSCRS::Plugin::CertificateData::canDerive and
-///       @ref LibreSCRS::Plugin::CertificateData::canSignPss (they fill
-///       padding; `sizeof` stays 96), the PinIncorrect / PinBlocked
-///       values of SignResultOutcome and DecipherResultOutcome, and
+///       slot is now removed. v9 also appends the PinIncorrect / PinBlocked
+///       values of SignResultOutcome and DecipherResultOutcome,
 ///       @ref LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW, and the three
 ///       `RSA_PSS_SHA*` values of @ref LibreSCRS::Plugin::SignMechanism. v9 is also the first
 ///       plugin ABI revision that moves together with the shared objects'
 ///       SONAME.
+///
+///       v9 also carries the identity of keys and PINs:
+///       @ref LibreSCRS::Plugin::KeyData, @ref LibreSCRS::Plugin::KeyId,
+///       @ref LibreSCRS::Plugin::PinId and @ref LibreSCRS::Plugin::Pairing.
+///       The key-taking and PIN-naming virtuals of
+///       @ref LibreSCRS::Plugin::CardPlugin take a `KeyId` or a `PinId` in
+///       the slots they already had, and three slots are appended at the end
+///       of its table, in this order: `doReadKeys`, `doUnblockPIN`,
+///       `doDepositPin`. @ref LibreSCRS::Plugin::CertificateData lost
+///       `keyFID`, `ckaId`, `alwaysAuthenticate`, `canDerive` and
+///       `canSignPss` and gained `pairing` and `key`;
+///       @ref LibreSCRS::Plugin::PinStatusEntry lost `reference`,
+///       `keyActivationPending`, `keyActivatable` and `keyActivationGuidance`
+///       and gained `id`, `unblockedBy` and `protects`;
+///       @ref LibreSCRS::Plugin::SignResultOutcome::KeyMismatch is appended.
+///
+///       The eleven entry points of @ref LibreSCRS::Plugin::CardPlugin that
+///       are non-virtual wrappers over a `do…` virtual are `readCard`,
+///       `readCertificates`, `readKeys`, `getPINList`, `changePIN`,
+///       `unblockPIN`, `sign`, `decipher`, `activateTransportPin`,
+///       `activateSigningKey` and `depositPin`.
+///
+///       The number stays 9 through all of this because v9 has not been
+///       released: a host and its plugins are rebuilt from one revision.
 inline constexpr std::uint32_t kCardPluginAbiVersion = 9;
 
 /// @brief Capability flags describing what a plugin can do.
@@ -199,117 +219,23 @@ struct CertificateData
     std::string label;
     /// @brief Certificate body in DER encoding.
     std::vector<std::uint8_t> derBytes;
-    /// @brief Plugin-defined handle of the matching private key, when known.
-    ///
-    /// Pass it back to sign / decipher unchanged. It is a key reference or a
-    /// key-file id, whichever the plugin selects the key by; hosts treat it
-    /// as opaque. An engaged optional carries a concrete handle; a
-    /// disengaged optional means "no private key associated", "plugin cannot
-    /// determine the handle" or "the handle names more than one key" and the caller should fall back to label-based
-    /// matching or mark the cert as verify-only.
-    ///
-    /// @since 4.0
-    std::optional<std::uint16_t> keyFID;
 
-    /// @brief Card-side CKA_ID of this certificate's key/cert pair — the
-    ///        PKCS#15 object identifier (iD), which the PKCS#11 bridge surfaces
-    ///        verbatim as @c CKA_ID.
+    /// @brief How the certificate relates to a key on the card.
     ///
-    /// This is the reuse-safe discriminator to hand to
-    /// @ref LibreSCRS::Signing::SigningRequest::Builder::keyId so the signing
-    /// engine selects THIS exact key — the label is not unique on multi-cert
-    /// cards. **Distinct from @ref keyFID**, which is the plugin's handle for the
-    /// matching key (a different value): @ref keyFID is what sign / decipher
-    /// take, @ref ckaId is the PKCS#11 object selector used on the in-process signing
-    /// path. Empty when the plugin cannot determine the object id (the caller
-    /// then falls back to label / auto-select).
+    /// Decided by public key: the card's own iD only finds candidates. The
+    /// certificate's key is offered for operations exactly when
+    /// @ref offersKey says so for this value.
     ///
     /// @since 5.0
-    std::vector<std::uint8_t> ckaId;
+    Pairing pairing = Pairing::NoKey;
 
-    /// @brief The card requires the PIN to be presented again before EVERY
-    ///        operation with this certificate's private key, not once per
-    ///        session.
+    /// @brief The key this certificate is paired with: the
+    ///        @ref KeyData::id of one key the plugin describes.
     ///
-    /// Read from the card, never derived: PKCS#15 @c CommonObjectAttributes
-    /// @c userConsent (any non-zero value), or OpenSC's @c user_consent for
-    /// OpenSC-bound cards -- the value PKCS#11 publishes as
-    /// @c CKA_ALWAYS_AUTHENTICATE (the PIV Digital Signature key, 9C, is one).
-    /// A host that holds the PIN must not reuse it for such a key: collect it
-    /// for each operation and erase it afterwards (for a plugin that keeps a
-    /// signing PIN, @ref CardPlugin::setCredentials with key @c "pin" and an
-    /// empty value). @c false when the card does not ask, and when no private
-    /// key is paired with the certificate.
-    ///
-    /// @code
-    /// for (const auto& cert : plugin.readCertificates(session)) {
-    ///     if (cert.alwaysAuthenticate) {
-    ///         // ask for the PIN for this signature; never reuse a cached one
-    ///     }
-    /// }
-    /// @endcode
+    /// Engaged if and only if @ref offersKey of @ref pairing is @c true.
     ///
     /// @since 5.0
-    bool alwaysAuthenticate = false;
-
-    /// @brief This plugin performs EC key agreement with this certificate's
-    ///        private key: @ref CardPlugin::decipher with
-    ///        @ref DecipherMechanism::ECDH_RAW will run.
-    ///
-    /// True only when the card allows the key to derive (the PKCS#15 key usage
-    /// @c derive bit) AND this plugin implements ECDH for it. A host offers key
-    /// agreement from this flag (PKCS#11 @c CKA_DERIVE, @c CKM_ECDH1_DERIVE), so
-    /// a card bit the plugin cannot act on stays @c false -- offering it would
-    /// cost the user a PIN prompt and end in
-    /// @ref DecipherResultOutcome::NotImplemented. @c false when no private key
-    /// is paired with the certificate.
-    ///
-    /// @code
-    /// for (const auto& cert : plugin.readCertificates(session)) {
-    ///     if (cert.canDerive && cert.keyFID) {
-    ///         auto r = plugin.decipher(session, *cert.keyFID, peerPoint,
-    ///                                  DecipherMechanism::ECDH_RAW);
-    ///         // r.plaintext holds Z: derive the key from it, then erase it
-    ///     }
-    /// }
-    /// @endcode
-    ///
-    /// @since 5.0
-    bool canDerive = false;
-
-    /// @brief This plugin signs RSASSA-PSS with this certificate's private
-    ///        key: @ref CardPlugin::sign with @ref SignMechanism::RSA_PSS_SHA256,
-    ///        @ref SignMechanism::RSA_PSS_SHA384 or
-    ///        @ref SignMechanism::RSA_PSS_SHA512 will run.
-    ///
-    /// True only for an RSA key the card lets sign, on a card this plugin can
-    /// make an RSASSA-PSS signature with. A host offers RSASSA-PSS from this
-    /// flag (PKCS#11 @c CKM_RSA_PKCS_PSS, TLS 1.3 client authentication), so a
-    /// key the plugin cannot sign it with stays @c false -- offering it would
-    /// only end in a refusal. Which refusal depends on the plugin: one that
-    /// implements no RSASSA-PSS answers @ref SignResultOutcome::NotImplemented,
-    /// while the OpenSC plugin, which implements it for other keys, answers
-    /// @ref SignResultOutcome::PluginError for a key whose flag is @c false;
-    /// both refuse before the PIN is presented, so a host must not read
-    /// @c NotImplemented as the only sign of a key that cannot. The flag is
-    /// per key, not per hash: a modulus too short for one hash and a salt as
-    /// long (RFC 8017 9.1.1) is still refused for that hash with
-    /// @ref SignResultOutcome::PluginError, before the PIN is presented.
-    /// @c false when no private key is paired with the certificate.
-    ///
-    /// @code
-    /// for (const auto& cert : plugin.readCertificates(session)) {
-    ///     if (cert.canSignPss && cert.keyFID) {
-    ///         // digest: the 32 bytes of SHA-256 over the message, computed here
-    ///         auto r = plugin.sign(session, *cert.keyFID, digest,
-    ///                              SignMechanism::RSA_PSS_SHA256);
-    ///         // r.signature: RSASSA-PSS, MGF1 over SHA-256, 32-byte salt
-    ///     }
-    /// }
-    /// @endcode
-    ///
-    /// @since 5.0
-    bool canSignPss = false;
+    std::optional<KeyId> key;
 
     /// @brief Defaulted member-wise equality.
     [[nodiscard]] bool operator==(const CertificateData&) const noexcept = default;
@@ -325,8 +251,10 @@ struct CertificateData
 /// successful @ref LibreSCRS::Plugin::SignResult::signature is the raw signature `r || s`: two
 /// big-endian integers of exactly `ceil(fieldBits / 8)` bytes each,
 /// left-padded with zeros (96 bytes for P-384), never the DER
-/// `SEQUENCE { r, s }` some cards answer with. The PKCS#15 plugin also
-/// checks it with the key's certificate before returning it. A plugin that
+/// `SEQUENCE { r, s }` some cards answer with. Whatever the mechanism, a
+/// plugin checks the signature with the public key of the key that was named
+/// before returning it (@ref LibreSCRS::Plugin::signatureVerifies,
+/// @ref LibreSCRS::Plugin::SignResultOutcome::KeyMismatch). A plugin that
 /// cannot determine the key's field size returns
 /// @ref LibreSCRS::Plugin::SignResultOutcome::PluginError before the PIN is presented or the
 /// card is asked to sign; an input of another length is refused before
@@ -335,6 +263,12 @@ struct CertificateData
 /// @ref LibreSCRS::Plugin::SignResultOutcome::NotImplemented for these mechanisms rather than
 /// producing an RSA-signed blob.
 enum class SignMechanism : std::uint8_t {
+    /// @brief RSA PKCS#1 v1.5 over a complete DigestInfo the caller built.
+    ///
+    /// A successful @ref SignResult::signature of this and of every other
+    /// RSA mechanism is exactly as long as the key's modulus: a plugin
+    /// left-pads a shorter card reply with zeros (the same integer, RFC 8017
+    /// I2OSP).
     RSA_PKCS,
     /// @brief ECDSA over a hash the caller computed with SHA-256. NIST P-256 typical.
     ECDSA_SHA256,
@@ -387,7 +321,7 @@ enum class SignMechanism : std::uint8_t {
     /// @ref SignResultOutcome::NotImplemented -- never a PKCS#1 v1.5
     /// signature over the same bytes. @ref RSA_PSS_SHA384 and
     /// @ref RSA_PSS_SHA512 are the same over their hash (48 and 64 bytes).
-    /// @ref CertificateData::canSignPss says which keys a plugin signs these
+    /// @ref KeyData::canSignPss says which keys a plugin signs these
     /// with.
     ///
     /// @note Appended last, like @ref RSA_SHA256: an ABI-additive enumerator
@@ -432,7 +366,7 @@ enum class SignResultOutcome : std::uint8_t {
     /// @since 4.0
     Cancelled,
     /// @brief The card refused the PIN presented for this operation (a PIN
-    ///        deposited with @ref CardPlugin::setCredentials and presented in
+    ///        deposited with @ref CardPlugin::depositPin and presented in
     ///        the operation's own transaction). Nothing was signed. The
     ///        remaining tries are not carried here; @ref CardPlugin::getPINList
     ///        reports them. Appended in ABI 9.
@@ -442,6 +376,16 @@ enum class SignResultOutcome : std::uint8_t {
     ///        reports it blocked. Appended in ABI 9.
     /// @since 5.0
     PinBlocked,
+    /// @brief The card returned a signature that does not verify with the
+    ///        named key's public key; the signature is not returned.
+    ///        Appended in ABI 9.
+    ///
+    /// The outcome claims only that. It does not tell a signature made by a
+    /// different key from one the right key made over a different value (a
+    /// card that hashes its input once more signs the wrong value with the
+    /// right key).
+    /// @since 5.0
+    KeyMismatch,
 };
 
 /// @brief Result of an on-card signing operation.
@@ -503,7 +447,7 @@ enum class DecipherMechanism : std::uint8_t {
     /// SECRET the caller erases once it has derived its key. A plugin checks the
     /// point's length and leading byte before the card sees it; whether the
     /// point lies on the key's curve is the caller's to check (a plugin may not
-    /// know the curve). Runs for a key whose @ref CertificateData::canDerive is
+    /// know the curve). Runs for a key whose @ref KeyData::canDerive is
     /// @c true; otherwise the answer is @ref DecipherResultOutcome::NotImplemented
     /// or @ref DecipherResultOutcome::PluginError. Appended in ABI 9.
     /// @since 5.0
@@ -519,7 +463,7 @@ enum class DecipherResultOutcome : std::uint8_t {
     PluginError,    ///< Plugin-internal / card-side failure.
     Cancelled,      ///< Cancellation observed via CancelToken at the wrapper.
     /// @brief The card refused the PIN presented for this operation (a PIN
-    ///        deposited with @ref CardPlugin::setCredentials and presented in
+    ///        deposited with @ref CardPlugin::depositPin and presented in
     ///        the operation's own transaction). Nothing was deciphered. The
     ///        remaining tries are not carried here; @ref CardPlugin::getPINList
     ///        reports them. Appended in ABI 9.

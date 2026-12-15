@@ -331,32 +331,35 @@ protected:
         send(s, 3);
         return {};
     }
-    LibreSCRS::Plugin::PINResult doChangePIN(CardSession& s, std::string_view, const LibreSCRS::Secure::String&,
+    LibreSCRS::Plugin::PINResult doChangePIN(CardSession& s, const LibreSCRS::Plugin::PinId&,
+                                             const LibreSCRS::Secure::String&,
                                              const LibreSCRS::Secure::String&) const override
     {
         send(s, 4);
         return {};
     }
-    LibreSCRS::Plugin::SignResult doSign(CardSession& s, std::uint16_t, std::span<const std::uint8_t>,
+    LibreSCRS::Plugin::SignResult doSign(CardSession& s, const LibreSCRS::Plugin::KeyId&, std::span<const std::uint8_t>,
                                          LibreSCRS::Plugin::SignMechanism) const override
     {
         send(s, 5);
         return {};
     }
-    LibreSCRS::Plugin::DecipherResult doDecipher(CardSession& s, std::uint16_t, std::span<const std::uint8_t>,
+    LibreSCRS::Plugin::DecipherResult doDecipher(CardSession& s, const LibreSCRS::Plugin::KeyId&,
+                                                 std::span<const std::uint8_t>,
                                                  LibreSCRS::Plugin::DecipherMechanism) const override
     {
         send(s, 6);
         return {};
     }
-    LibreSCRS::Plugin::PINResult doActivateTransportPin(CardSession& s, std::string_view,
+    LibreSCRS::Plugin::PINResult doActivateTransportPin(CardSession& s, const LibreSCRS::Plugin::PinId&,
                                                         const LibreSCRS::Secure::String&,
                                                         const LibreSCRS::Secure::String&) const override
     {
         send(s, 7);
         return {};
     }
-    LibreSCRS::Plugin::PINResult doActivateSigningKey(CardSession& s, const LibreSCRS::Secure::String&) const override
+    LibreSCRS::Plugin::PINResult doActivateSigningKey(CardSession& s, const LibreSCRS::Plugin::KeyId&,
+                                                      const LibreSCRS::Secure::String&) const override
     {
         send(s, 8);
         return {};
@@ -387,18 +390,22 @@ TEST(PluginSessionPath, PlainProfileOperationsDiscardAFailedTunnelFirst)
         {"readCard", 1, [](const CardPlugin& p, CardSession& s) { (void)p.readCard(s); }},
         {"readCertificates", 2, [](const CardPlugin& p, CardSession& s) { (void)p.readCertificates(s); }},
         {"getPINList", 3, [](const CardPlugin& p, CardSession& s) { (void)p.getPINList(s); }},
-        {"changePIN", 4, [&](const CardPlugin& p, CardSession& s) { (void)p.changePIN(s, "pin", pin, pin); }},
+        {"changePIN", 4,
+         [&](const CardPlugin& p, CardSession& s) { (void)p.changePIN(s, LibreSCRS::Plugin::PinId{}, pin, pin); }},
         {"sign", 5,
          [&](const CardPlugin& p, CardSession& s) {
-             (void)p.sign(s, 0x01, data, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+             (void)p.sign(s, LibreSCRS::Plugin::KeyId{}, data, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
          }},
         {"decipher", 6,
          [&](const CardPlugin& p, CardSession& s) {
-             (void)p.decipher(s, 0x01, data, LibreSCRS::Plugin::DecipherMechanism::RSA_PKCS1_V15);
+             (void)p.decipher(s, LibreSCRS::Plugin::KeyId{}, data, LibreSCRS::Plugin::DecipherMechanism::RSA_PKCS1_V15);
          }},
         {"activateTransportPin", 7,
-         [&](const CardPlugin& p, CardSession& s) { (void)p.activateTransportPin(s, "pin", pin, pin); }},
-        {"activateSigningKey", 8, [&](const CardPlugin& p, CardSession& s) { (void)p.activateSigningKey(s, pin); }},
+         [&](const CardPlugin& p, CardSession& s) {
+             (void)p.activateTransportPin(s, LibreSCRS::Plugin::PinId{}, pin, pin);
+         }},
+        {"activateSigningKey", 8,
+         [&](const CardPlugin& p, CardSession& s) { (void)p.activateSigningKey(s, LibreSCRS::Plugin::KeyId{}, pin); }},
     };
     const PlainOpsPlugin plugin;
     for (const auto& c : cases) {

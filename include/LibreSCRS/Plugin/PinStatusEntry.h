@@ -15,11 +15,13 @@
 
 #include <LibreSCRS/LocalizedText.h>
 #include <LibreSCRS/Export.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace LibreSCRS::Plugin {
 
@@ -71,10 +73,23 @@ enum class PinRecovery : std::uint8_t {
 /// surface @ref blockedGuidance rather than offering a PUK-unblock action.
 struct PinStatusEntry
 {
-    /// @brief Plugin-defined label, used as the pinLabel in change/unblock flows.
+    /// @brief What names this PIN: the reference the card declares for it and
+    ///        the scope that reference is valid in.
+    /// @since 5.0
+    PinId id;
+    /// @brief The PIN that unblocks this one. Engaged exactly when
+    ///        @ref unblockable is true.
+    /// @since 5.0
+    std::optional<PinId> unblockedBy;
+    /// @brief The keys this PIN protects: the @ref KeyData::id of every key
+    ///        of @ref CardPlugin::readKeys whose @ref KeyData::pin is
+    ///        @ref id, in the order @ref CardPlugin::readKeys lists them.
+    /// @since 5.0
+    std::vector<KeyId> protects;
+    /// @brief The label the card carries for this PIN, byte for byte; empty
+    ///        when the card gives none. For display: a PIN operation names
+    ///        the PIN by @ref id, never by this text.
     std::string label;
-    /// @brief Card-native PIN reference (where applicable).
-    std::uint8_t reference = 0;
     /// @brief Remaining PIN retry count; @c std::nullopt when unknown.
     std::optional<int> retriesLeft;
     /// @brief Enforced minimum length; @c std::nullopt when unknown.
@@ -119,20 +134,12 @@ struct PinStatusEntry
     ///        activation call with an Unsupported outcome in this
     ///        increment.
     bool activatable = false;
-    /// @brief The associated signing key is still deactivated (bring-up incomplete).
-    bool keyActivationPending = false;
-    /// @brief Holder can activate that key through this software
-    ///        (false where activation is issuer-tool-only).
-    bool keyActivatable = false;
     /// @brief Who can recover this credential when blocked.
     PinRecovery recovery = PinRecovery::Unknown;
     /// @brief True when counter queries are known safe on this family.
     ///        Display-only semantics for hosts: explains absent counters;
     ///        MUST NOT be used by clients to trigger probes.
     bool probeSafe = false;
-    /// @brief Optional guidance shown when key activation is pending but
-    ///        not holder-activatable. @ref blockedGuidance semantics unchanged.
-    std::optional<LocalizedText> keyActivationGuidance;
 
     /// @brief Defaulted member-wise equality.
     [[nodiscard]] bool operator==(const PinStatusEntry&) const noexcept = default;

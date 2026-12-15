@@ -137,6 +137,68 @@ uint16_t extractKeySize(const LibreSCRS::SmartCard::Internal::BERField& typeAttr
     return 0;
 }
 
+// The DER re-encoding of a parsed element. parseBER keeps a constructed
+// element as its children only, so the bytes of one are put back together
+// here: the same bytes when the card wrote DER, a DER rendering of it (shortest
+// lengths, no filler) when it did not.
+std::vector<uint8_t> encodeElement(const LibreSCRS::SmartCard::Internal::BERField& field)
+{
+    if (!field.constructed) {
+        return LibreSCRS::SmartCard::Internal::buildTlv(field.tag, field.value);
+    }
+    std::vector<uint8_t> content;
+    for (const auto& child : field.children) {
+        const auto encoded = encodeElement(child);
+        content.insert(content.end(), encoded.begin(), encoded.end());
+    }
+    return LibreSCRS::SmartCard::Internal::buildTlv(field.tag, content);
+}
+
+// Where a public key record says its key is, and -- for an EC key -- on which
+// curve. typeAttributes is [1] { SEQUENCE { value, [modulusLength], [keyInfo] } }:
+//
+//   value    ObjectValue: a Path SEQUENCE naming the key's file, or direct [0]
+//            wrapping the key itself. The [0] is EXPLICIT, so it wraps exactly
+//            one element; one that wraps none or several is not a value.
+//   keyInfo  for EC, SEQUENCE { ECParameters, supportedOperations OPTIONAL }
+//            (or a bare INTEGER reference, which names no curve here)
+//
+// Read by position rather than by "first OCTET STRING": a direct ECPoint IS an
+// OCTET STRING, and taking it for a path would address a file by key bytes.
+void readPublicKeyTypeAttributes(const LibreSCRS::SmartCard::Internal::BERField& typeAttrs, PublicKeyInfo& key)
+{
+    const auto* attrs = findChild(typeAttrs, 0x30);
+    if (attrs == nullptr || !attrs->constructed || attrs->children.empty()) {
+        return;
+    }
+
+    const auto& value = attrs->children.front();
+    if (value.tag == 0x30 && value.constructed) {
+        if (const auto* path = findChild(value, 0x04); path != nullptr && !path->constructed) {
+            key.path = path->value;
+        }
+    } else if (value.tag == 0xA0 && value.constructed && value.children.size() == 1) {
+        key.value = encodeElement(value.children.front());
+    }
+
+    if (key.keyType != KeyType::Ec) {
+        return;
+    }
+    for (auto it = attrs->children.begin() + 1; it != attrs->children.end(); ++it) {
+        if (it->tag != 0x30 || !it->constructed || it->children.empty()) {
+            continue;
+        }
+        // ECParameters is a CHOICE of a named curve (OBJECT IDENTIFIER), the
+        // implicit curve (NULL) and explicit parameters (SEQUENCE). Anything
+        // else in first place is not a parameter and is left alone.
+        const auto& parameters = it->children.front();
+        if (parameters.tag == 0x06 || parameters.tag == 0x05 || parameters.tag == 0x30) {
+            key.ecParameters = encodeElement(parameters);
+        }
+        break;
+    }
+}
+
 // userConsent INTEGER (1..pkcs15-ub-userConsent), read whole. Not parseInteger:
 // that refuses an over-wide INTEGER as 0, which every other field reads as
 // absent -- and an absent userConsent means "no PIN per operation", the unsafe
@@ -480,7 +542,8 @@ std::vector<PrivateKeyInfo> parsePrKDF(std::span<const uint8_t> data)
 // publicECKey. typeAttributes is [1] for both.
 //
 // A public key has no authId and no userConsent -- nothing protects it -- so
-// only the identity, the reference and the path are lifted. The id is the
+// only the identity, the reference, where the key is (a file path or the value
+// in the record) and an EC key's curve parameters are lifted. The id is the
 // point: it is what pairs this record with its private half and with the
 // certificate, and it is the only source of the public key that does not
 // require reading and parsing a certificate.
@@ -528,8 +591,12 @@ std::vector<PublicKeyInfo> parsePuKDF(std::span<const uint8_t> data)
         }
 
         if (const auto* typeAttrs = findChild(entry, 0xA1)) {
-            key.path = extractPath(*typeAttrs);
-            key.keySizeBits = extractKeySize(*typeAttrs);
+            readPublicKeyTypeAttributes(*typeAttrs, key);
+            // Only an RSA record has a modulusLength. The INTEGER an EC record
+            // may carry there is a keyInfo reference, not a size.
+            if (key.keyType == KeyType::Rsa) {
+                key.keySizeBits = extractKeySize(*typeAttrs);
+            }
         }
 
         keys.push_back(std::move(key));

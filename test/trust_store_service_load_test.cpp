@@ -286,7 +286,7 @@ LibreSCRS::Signing::SigningResult signABuffer(LibreSCRS::Signing::SigningService
     const auto certs = plugin->readCertificates(*session);
     static const std::vector<std::uint8_t> document{'d', 'o', 'c'};
     return svc.sign(request, std::span<const std::uint8_t>{document}, provider, plugin, session, certs.front(),
-                    std::span<const LibreSCRS::Plugin::CertificateData>{certs});
+                    plugin->keyData(), std::span<const LibreSCRS::Plugin::CertificateData>{certs});
 }
 
 } // namespace

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
+#include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <gtest/gtest.h>
 
@@ -23,24 +24,25 @@ TEST(DecipherTypes, MechanismsAreAppendOnly)
     EXPECT_EQ(static_cast<int>(DecipherMechanism::ECDH_RAW), 1);
 }
 
-// A host advertises key agreement from this flag, so a plugin that says
-// nothing must not read as offering it.
+// A host advertises key agreement from this flag, so a key a plugin says
+// nothing about must not read as offering it.
 TEST(DecipherTypes, CanDeriveIsOffUntilAPluginSetsIt)
 {
-    CertificateData cd{};
-    EXPECT_FALSE(cd.canDerive);
+    KeyData key{};
+    EXPECT_FALSE(key.canDerive);
 }
 
-// A host offers RSASSA-PSS from this flag, so a plugin that says nothing must
-// not read as offering it; and two certificates that differ only in it differ.
+// A host offers RSASSA-PSS from this flag, so a key a plugin says nothing
+// about must not read as offering it; and two keys that differ only in it
+// differ.
 TEST(DecipherTypes, CanSignPssIsOffUntilAPluginSetsIt)
 {
-    CertificateData cd{};
-    EXPECT_FALSE(cd.canSignPss);
+    KeyData key{};
+    EXPECT_FALSE(key.canSignPss);
 
-    CertificateData other{};
+    KeyData other{};
     other.canSignPss = true;
-    EXPECT_NE(cd, other);
-    cd.canSignPss = true;
-    EXPECT_EQ(cd, other);
+    EXPECT_NE(key, other);
+    key.canSignPss = true;
+    EXPECT_EQ(key, other);
 }

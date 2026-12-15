@@ -22,6 +22,8 @@
 #include <LibreSCRS/Plugin/ActivationProfile.h>
 #include <LibreSCRS_internal/Plugin/ActivationChannel.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Plugin/ReadResult.h>
 #include <LibreSCRS/SecureChannel/ChannelErrors.h>
@@ -38,6 +40,7 @@
 #include <string_view>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace LibreSCRS::Plugin {
 
@@ -191,20 +194,31 @@ std::vector<PinStatusEntry> CardPlugin::getPINList(SmartCard::CardSession& sessi
         [] { return std::vector<PinStatusEntry>{}; });
 }
 
-PINResult CardPlugin::changePIN(SmartCard::CardSession& session, std::string_view pinLabel,
-                                const Secure::String& oldPin, const Secure::String& newPin) const
+std::vector<KeyData> CardPlugin::readKeys(SmartCard::CardSession& session) const
+{
+    return contained(
+        *this, "readKeys",
+        [&] {
+            beginOperation(session, activationProfile(session));
+            return doReadKeys(session);
+        },
+        [] { return std::vector<KeyData>{}; });
+}
+
+PINResult CardPlugin::changePIN(SmartCard::CardSession& session, const PinId& pin, const Secure::String& oldPin,
+                                const Secure::String& newPin) const
 {
     return contained(
         *this, "changePIN",
         [&] {
             beginOperation(session, activationProfile(session));
-            return doChangePIN(session, pinLabel, oldPin, newPin);
+            return doChangePIN(session, pin, oldPin, newPin);
         },
         pinPluginError);
 }
 
-SignResult CardPlugin::sign(SmartCard::CardSession& session, std::uint16_t keyReference,
-                            std::span<const std::uint8_t> data, SignMechanism mechanism, CancelToken token) const
+SignResult CardPlugin::sign(SmartCard::CardSession& session, const KeyId& key, std::span<const std::uint8_t> data,
+                            SignMechanism mechanism, CancelToken token) const
 {
     if (token.isCancelled()) {
         return SignResult::cancelled();
@@ -213,7 +227,7 @@ SignResult CardPlugin::sign(SmartCard::CardSession& session, std::uint16_t keyRe
         *this, "sign",
         [&] {
             beginOperation(session, activationProfile(session));
-            return doSign(session, keyReference, data, mechanism);
+            return doSign(session, key, data, mechanism);
         },
         [] {
             SignResult r;
@@ -222,7 +236,7 @@ SignResult CardPlugin::sign(SmartCard::CardSession& session, std::uint16_t keyRe
         });
 }
 
-DecipherResult CardPlugin::decipher(SmartCard::CardSession& session, std::uint16_t keyReference,
+DecipherResult CardPlugin::decipher(SmartCard::CardSession& session, const KeyId& key,
                                     std::span<const std::uint8_t> ciphertext, DecipherMechanism mechanism,
                                     CancelToken token) const
 {
@@ -233,7 +247,7 @@ DecipherResult CardPlugin::decipher(SmartCard::CardSession& session, std::uint16
         *this, "decipher",
         [&] {
             beginOperation(session, activationProfile(session));
-            return doDecipher(session, keyReference, ciphertext, mechanism);
+            return doDecipher(session, key, ciphertext, mechanism);
         },
         [] {
             DecipherResult r;
@@ -242,27 +256,46 @@ DecipherResult CardPlugin::decipher(SmartCard::CardSession& session, std::uint16
         });
 }
 
-PINResult CardPlugin::activateTransportPin(SmartCard::CardSession& session, std::string_view pinLabel,
+PINResult CardPlugin::activateTransportPin(SmartCard::CardSession& session, const PinId& pin,
                                            const Secure::String& transportValue, const Secure::String& newPin) const
 {
     return contained(
         *this, "activateTransportPin",
         [&] {
             beginOperation(session, activationProfile(session));
-            return doActivateTransportPin(session, pinLabel, transportValue, newPin);
+            return doActivateTransportPin(session, pin, transportValue, newPin);
         },
         pinPluginError);
 }
 
-PINResult CardPlugin::activateSigningKey(SmartCard::CardSession& session, const Secure::String& signPin) const
+PINResult CardPlugin::activateSigningKey(SmartCard::CardSession& session, const KeyId& key,
+                                         const Secure::String& signPin) const
 {
     return contained(
         *this, "activateSigningKey",
         [&] {
             beginOperation(session, activationProfile(session));
-            return doActivateSigningKey(session, signPin);
+            return doActivateSigningKey(session, key, signPin);
         },
         pinPluginError);
+}
+
+PINResult CardPlugin::unblockPIN(SmartCard::CardSession& session, const PinId& pin, const PinId& puk,
+                                 const Secure::String& pukValue, const Secure::String& newPin) const
+{
+    return contained(
+        *this, "unblockPIN",
+        [&] {
+            beginOperation(session, activationProfile(session));
+            return doUnblockPIN(session, pin, puk, pukValue, newPin);
+        },
+        pinPluginError);
+}
+
+// No beginOperation: a deposit sends nothing to the card.
+bool CardPlugin::depositPin(SmartCard::CardSession& session, const PinId& pin, const Secure::String& value)
+{
+    return contained(*this, "depositPin", [&] { return doDepositPin(session, pin, value); }, [] { return false; });
 }
 
 void CardPlugin::setTrustStore(std::shared_ptr<const LibreSCRS::Trust::TrustStore> trustStore) noexcept

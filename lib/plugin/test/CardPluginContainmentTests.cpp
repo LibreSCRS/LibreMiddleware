@@ -15,6 +15,8 @@
 
 #include <LibreSCRS/Logging.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -70,26 +72,39 @@ protected:
     {
         fail("doGetPINList");
     }
-    PINResult doChangePIN(CardSession&, std::string_view, const String&, const String&) const override
+    PINResult doChangePIN(CardSession&, const PinId&, const String&, const String&) const override
     {
         fail("doChangePIN");
     }
-    SignResult doSign(CardSession&, std::uint16_t, std::span<const std::uint8_t>, SignMechanism) const override
+    SignResult doSign(CardSession&, const LibreSCRS::Plugin::KeyId&, std::span<const std::uint8_t>,
+                      SignMechanism) const override
     {
         fail("doSign");
     }
-    DecipherResult doDecipher(CardSession&, std::uint16_t, std::span<const std::uint8_t>,
+    DecipherResult doDecipher(CardSession&, const LibreSCRS::Plugin::KeyId&, std::span<const std::uint8_t>,
                               DecipherMechanism) const override
     {
         fail("doDecipher");
     }
-    PINResult doActivateTransportPin(CardSession&, std::string_view, const String&, const String&) const override
+    PINResult doActivateTransportPin(CardSession&, const PinId&, const String&, const String&) const override
     {
         fail("doActivateTransportPin");
     }
-    PINResult doActivateSigningKey(CardSession&, const String&) const override
+    PINResult doActivateSigningKey(CardSession&, const LibreSCRS::Plugin::KeyId&, const String&) const override
     {
         fail("doActivateSigningKey");
+    }
+    std::vector<KeyData> doReadKeys(CardSession&) const override
+    {
+        fail("doReadKeys");
+    }
+    PINResult doUnblockPIN(CardSession&, const PinId&, const PinId&, const String&, const String&) const override
+    {
+        fail("doUnblockPIN");
+    }
+    bool doDepositPin(CardSession&, const PinId&, const String&) override
+    {
+        fail("doDepositPin");
     }
 
 private:
@@ -136,24 +151,31 @@ protected:
     std::vector<std::pair<LibreSCRS::log::Level, std::string>> lines;
     const String pin{std::string_view{"1234"}};
     const String other{std::string_view{"5678"}};
+    const PinId pinId{0x81, PinScope::Global, {}};
+    const PinId pukId{0x82, PinScope::Global, {}};
     const std::array<std::uint8_t, 32> data{};
 };
 
 TEST_P(CardPluginContainment, PinEntryPointsReportAPluginError)
 {
     PINResult r;
-    ASSERT_NO_THROW(r = plugin.changePIN(*session, "UserPIN", pin, other));
+    ASSERT_NO_THROW(r = plugin.changePIN(*session, pinId, pin, other));
     EXPECT_EQ(r.outcome, PINResultOutcome::PluginError);
     EXPECT_FALSE(r.retriesLeft.has_value());
     expectOneReportNaming("changePIN");
 
-    ASSERT_NO_THROW(r = plugin.activateTransportPin(*session, "SignaturePIN", pin, other));
+    ASSERT_NO_THROW(r = plugin.activateTransportPin(*session, pinId, pin, other));
     EXPECT_EQ(r.outcome, PINResultOutcome::PluginError);
     expectOneReportNaming("activateTransportPin");
 
-    ASSERT_NO_THROW(r = plugin.activateSigningKey(*session, pin));
+    ASSERT_NO_THROW(r = plugin.activateSigningKey(*session, LibreSCRS::Plugin::KeyId{}, pin));
     EXPECT_EQ(r.outcome, PINResultOutcome::PluginError);
     expectOneReportNaming("activateSigningKey");
+
+    ASSERT_NO_THROW(r = plugin.unblockPIN(*session, pinId, pukId, pin, other));
+    EXPECT_EQ(r.outcome, PINResultOutcome::PluginError);
+    EXPECT_FALSE(r.retriesLeft.has_value());
+    expectOneReportNaming("unblockPIN");
 }
 
 // These results have no failure value of their own: a plugin that throws is
@@ -170,6 +192,27 @@ TEST_P(CardPluginContainment, ListingEntryPointsReportNothing)
     ASSERT_NO_THROW(pins = plugin.getPINList(*session));
     EXPECT_TRUE(pins.empty());
     expectOneReportNaming("getPINList");
+
+    std::vector<KeyData> keys{KeyData{}};
+    ASSERT_NO_THROW(keys = plugin.readKeys(*session));
+    EXPECT_TRUE(keys.empty());
+    expectOneReportNaming("readKeys");
+}
+
+// A deposit that the plugin failed to take, or failed to erase, is reported
+// as not done: the host then knows the plugin's state is not the one it asked
+// for, whichever of the two it asked.
+TEST_P(CardPluginContainment, DepositEntryPointReportsNotDone)
+{
+    bool done = true;
+    ASSERT_NO_THROW(done = plugin.depositPin(*session, pinId, pin));
+    EXPECT_FALSE(done);
+    expectOneReportNaming("depositPin");
+
+    done = true;
+    ASSERT_NO_THROW(done = plugin.depositPin(*session, pinId, String{}));
+    EXPECT_FALSE(done);
+    expectOneReportNaming("depositPin");
 }
 
 TEST_P(CardPluginContainment, OperationEntryPointsReportAPluginError)
@@ -181,13 +224,14 @@ TEST_P(CardPluginContainment, OperationEntryPointsReportAPluginError)
     expectOneReportNaming("readCard");
 
     SignResult sig;
-    ASSERT_NO_THROW(sig = plugin.sign(*session, 0x01, data, SignMechanism::RSA_PKCS));
+    ASSERT_NO_THROW(sig = plugin.sign(*session, LibreSCRS::Plugin::KeyId{}, data, SignMechanism::RSA_PKCS));
     EXPECT_EQ(sig.outcome, SignResultOutcome::PluginError);
     EXPECT_TRUE(sig.signature.empty());
     expectOneReportNaming("sign");
 
     DecipherResult plain;
-    ASSERT_NO_THROW(plain = plugin.decipher(*session, 0x01, data, DecipherMechanism::RSA_PKCS1_V15));
+    ASSERT_NO_THROW(plain =
+                        plugin.decipher(*session, LibreSCRS::Plugin::KeyId{}, data, DecipherMechanism::RSA_PKCS1_V15));
     EXPECT_EQ(plain.outcome, DecipherResultOutcome::PluginError);
     expectOneReportNaming("decipher");
 }
@@ -199,7 +243,7 @@ TEST_P(CardPluginContainment, ASinkThatThrowsDoesNotUndoTheContainment)
     LibreSCRS::log::init([](LibreSCRS::log::Level, std::string_view) { throw std::runtime_error("sink down"); },
                          "test.containment");
     PINResult r;
-    ASSERT_NO_THROW(r = plugin.changePIN(*session, "UserPIN", pin, other));
+    ASSERT_NO_THROW(r = plugin.changePIN(*session, pinId, pin, other));
     EXPECT_EQ(r.outcome, PINResultOutcome::PluginError);
     std::vector<CertificateData> certs;
     ASSERT_NO_THROW(certs = plugin.readCertificates(*session));

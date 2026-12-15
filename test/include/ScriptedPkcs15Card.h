@@ -26,11 +26,14 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace LibreSCRS::TestSupport {
@@ -180,6 +183,202 @@ inline std::vector<std::uint8_t> plainPinAodf()
             0x02, 0x01, 0x08,                         //     maxLength 8
             0x80, 0x01, 0x01,                         //     pinReference 0x01
             0x30, 0x04, 0x04, 0x02, 0x3F, 0x00};      //     path 3F00 }
+}
+
+// ---------------------------------------------------------------------------
+// Directory records.
+// ---------------------------------------------------------------------------
+
+/// tag || length || content, the length in its shortest DER form (content up
+/// to 65535 bytes).
+inline std::vector<std::uint8_t> derTlv(std::uint8_t tag, const std::vector<std::uint8_t>& content)
+{
+    std::vector<std::uint8_t> out{tag};
+    if (content.size() < 0x80) {
+        out.push_back(static_cast<std::uint8_t>(content.size()));
+    } else if (content.size() <= 0xFF) {
+        out.insert(out.end(), {0x81, static_cast<std::uint8_t>(content.size())});
+    } else {
+        out.insert(out.end(), {0x82, static_cast<std::uint8_t>((content.size() >> 8) & 0xFF),
+                               static_cast<std::uint8_t>(content.size() & 0xFF)});
+    }
+    out.insert(out.end(), content.begin(), content.end());
+    return out;
+}
+
+inline std::vector<std::uint8_t> joined(std::initializer_list<std::vector<std::uint8_t>> parts)
+{
+    std::vector<std::uint8_t> out;
+    for (const auto& part : parts)
+        out.insert(out.end(), part.begin(), part.end());
+    return out;
+}
+
+/// KeyUsageFlags as the content of its BIT STRING (unused-bit count first).
+/// decrypt alone: the card lets the key sign nothing.
+inline const std::vector<std::uint8_t> kKeyUsageDecryptOnly = {0x06, 0x40};
+/// sign alone.
+inline const std::vector<std::uint8_t> kKeyUsageSign = {0x05, 0x20};
+/// nonRepudiation alone (bit 9).
+inline const std::vector<std::uint8_t> kKeyUsageNonRepudiationOnly = {0x06, 0x00, 0x40};
+
+/// One [0] privateECKey record with no field size: object id @p id, addressed
+/// by @p keyReference inside DF 3F00/@p df, protected by the PIN whose object
+/// id is @p authId (none when empty), with @p usage as its KeyUsageFlags
+/// content. With @p userConsent the card wants the PIN for every operation
+/// (userConsent INTEGER 1).
+inline std::vector<std::uint8_t> ecPrivateKeyRecordWithUsage(std::uint8_t id, std::uint8_t keyReference,
+                                                             const std::vector<std::uint8_t>& authId, std::uint16_t df,
+                                                             bool userConsent, const std::vector<std::uint8_t>& usage)
+{
+    const std::vector<std::uint8_t> path = {0x3F, 0x00, static_cast<std::uint8_t>(df >> 8),
+                                            static_cast<std::uint8_t>(df & 0xFF)};
+    std::vector<std::uint8_t> common = {0x0C, 0x03, 0x4B, 0x45, 0x59}; // "KEY"
+    if (!authId.empty()) {
+        const auto encoded = derTlv(0x04, authId);
+        common.insert(common.end(), encoded.begin(), encoded.end());
+    }
+    if (userConsent)
+        common.insert(common.end(), {0x02, 0x01, 0x01});
+    return derTlv(0xA0,
+                  joined({derTlv(0x30, common),
+                          derTlv(0x30, joined({derTlv(0x04, {id}), derTlv(0x03, usage), derTlv(0x02, {keyReference})})),
+                          derTlv(0xA1, derTlv(0x30, derTlv(0x30, derTlv(0x04, path))))}));
+}
+
+/// @ref ecPrivateKeyRecordWithUsage with usage decrypt|sign|unwrap and -- with
+/// @p derive -- derive.
+inline std::vector<std::uint8_t> ecPrivateKeyRecordFor(std::uint8_t id, std::uint8_t keyReference,
+                                                       const std::vector<std::uint8_t>& authId, std::uint16_t df,
+                                                       bool userConsent, bool derive = false)
+{
+    return ecPrivateKeyRecordWithUsage(id, keyReference, authId, df, userConsent,
+                                       derive ? std::vector<std::uint8_t>{0x00, 0x64, 0x80}
+                                              : std::vector<std::uint8_t>{0x00, 0x64});
+}
+
+/// @ref ecPrivateKeyRecordFor protected by the PIN whose object id is 01, with
+/// no userConsent.
+inline std::vector<std::uint8_t> ecPrivateKeyRecord(std::uint8_t id, std::uint8_t keyReference, bool derive,
+                                                    std::uint16_t df = 0x5015)
+{
+    return ecPrivateKeyRecordFor(id, keyReference, {0x01}, df, false, derive);
+}
+
+/// pinFlags bits of an authentication object record (first content byte).
+inline constexpr std::uint8_t kPinFlagLocal = 0x40;
+inline constexpr std::uint8_t kPinFlagInitialized = 0x08;
+
+/// One EF.AODF record: PIN @p label with object id @p id and reference
+/// @p reference, @p flags as its pinFlags, ASCII 4/4/8. A non-empty @p path is
+/// carried as the record's path; empty leaves the path out.
+inline std::vector<std::uint8_t> pinRecord(const std::string& label, const std::vector<std::uint8_t>& id,
+                                           std::uint8_t reference, std::uint8_t flags,
+                                           const std::vector<std::uint8_t>& path)
+{
+    return derTlv(0x30,
+                  joined({derTlv(0x30, derTlv(0x0C, std::vector<std::uint8_t>(label.begin(), label.end()))),
+                          derTlv(0x30, derTlv(0x04, id)),
+                          derTlv(0xA1, derTlv(0x30, joined({{0x03, 0x02, 0x00, flags},
+                                                            {0x0A, 0x01, 0x01},
+                                                            {0x02, 0x01, 0x04},
+                                                            {0x02, 0x01, 0x04},
+                                                            {0x02, 0x01, 0x08},
+                                                            {0x80, 0x01, reference},
+                                                            path.empty() ? std::vector<std::uint8_t>{}
+                                                                         : derTlv(0x30, derTlv(0x04, path))})))}));
+}
+
+/// One EF.CDF record: certificate @p id ("Cert") stored at 3F00/@p fid.
+inline std::vector<std::uint8_t> certificateRecord(std::uint8_t id, std::uint16_t fid)
+{
+    return derTlv(0x30, joined({derTlv(0x30, {0x0C, 0x04, 0x43, 0x65, 0x72, 0x74}), derTlv(0x30, derTlv(0x04, {id})),
+                                derTlv(0xA1, derTlv(0x30, derTlv(0x04, {0x3F, 0x00, static_cast<std::uint8_t>(fid >> 8),
+                                                                        static_cast<std::uint8_t>(fid & 0xFF)})))}));
+}
+
+/// One RSA private key record: object id @p id, usage sign, protected by the
+/// PIN whose object id is @p authId (none when empty), its file at
+/// 3F00/@p fid.
+inline std::vector<std::uint8_t> rsaKeyRecord(std::uint8_t id, std::vector<std::uint8_t> authId, std::uint16_t fid)
+{
+    std::vector<std::uint8_t> common = {0x0C, 0x03, 0x4B, 0x45, 0x59}; // "KEY"
+    if (!authId.empty()) {
+        const auto encoded = derTlv(0x04, authId);
+        common.insert(common.end(), encoded.begin(), encoded.end());
+    }
+    const std::vector<std::uint8_t> path = {0x3F, 0x00, static_cast<std::uint8_t>(fid >> 8),
+                                            static_cast<std::uint8_t>(fid & 0xFF)};
+    return derTlv(0x30,
+                  joined({derTlv(0x30, common), derTlv(0x30, joined({derTlv(0x04, {id}), derTlv(0x03, kKeyUsageSign)})),
+                          derTlv(0xA1, derTlv(0x30, joined({derTlv(0x30, joined({derTlv(0x04, path), {0x02, 0x00}})),
+                                                            {0x02, 0x02, 0x08, 0x00}})))}));
+}
+
+/// Where a public key directory record says its key is: in the file at
+/// @ref path ...
+struct PublicKeyAtPath
+{
+    std::vector<std::uint8_t> path;
+};
+
+/// ... or in the record itself. @ref value is what the record's direct [0]
+/// wraps: an ECPoint OCTET STRING, an RSAPublicKey, a SubjectPublicKeyInfo --
+/// whole, tag and length included.
+struct PublicKeyInRecord
+{
+    std::vector<std::uint8_t> value;
+};
+
+using PublicKeyLocation = std::variant<PublicKeyAtPath, PublicKeyInRecord>;
+
+/// The parts every public key directory record shares: @p choiceTag around
+/// CommonObjectAttributes ("KEY"), CommonKeyAttributes (@p id, usage verify,
+/// @p keyReference) and [1] { SEQUENCE { the key's location, @p afterValue } }.
+inline std::vector<std::uint8_t> publicKeyRecordAround(std::uint8_t choiceTag, const std::vector<std::uint8_t>& id,
+                                                       std::uint8_t keyReference, const PublicKeyLocation& location,
+                                                       const std::vector<std::uint8_t>& afterValue)
+{
+    // DER INTEGER: a set top bit needs the leading 00 to stay positive.
+    const std::vector<std::uint8_t> reference =
+        keyReference < 0x80 ? std::vector<std::uint8_t>{keyReference} : std::vector<std::uint8_t>{0x00, keyReference};
+    const auto* atPath = std::get_if<PublicKeyAtPath>(&location);
+    const auto value = atPath != nullptr ? derTlv(0x30, derTlv(0x04, atPath->path))
+                                         : derTlv(0xA0, std::get<PublicKeyInRecord>(location).value);
+    return derTlv(choiceTag,
+                  joined({derTlv(0x30, {0x0C, 0x03, 0x4B, 0x45, 0x59}), // "KEY"
+                          derTlv(0x30, joined({derTlv(0x04, id), {0x03, 0x02, 0x01, 0x02}, derTlv(0x02, reference)})),
+                          derTlv(0xA1, derTlv(0x30, joined({value, afterValue})))}));
+}
+
+/// One [0] publicECKey record: object id @p id, addressed by @p keyReference,
+/// the key where @p location says. A non-empty @p ecParameters -- one whole
+/// ECParameters element, e.g. a named curve OBJECT IDENTIFIER -- is carried as
+/// the record's keyInfo; empty leaves the keyInfo out.
+inline std::vector<std::uint8_t> publicKeyRecord(const std::vector<std::uint8_t>& id, std::uint8_t keyReference,
+                                                 const PublicKeyLocation& location,
+                                                 const std::vector<std::uint8_t>& ecParameters = {})
+{
+    return publicKeyRecordAround(0xA0, id, keyReference, location,
+                                 ecParameters.empty() ? std::vector<std::uint8_t>{} : derTlv(0x30, ecParameters));
+}
+
+/// One publicRSAKey record (the untagged SEQUENCE): object id @p id,
+/// addressed by @p keyReference, the key where @p location says, its
+/// modulusLength @p modulusBits.
+inline std::vector<std::uint8_t> rsaPublicKeyRecord(const std::vector<std::uint8_t>& id, std::uint8_t keyReference,
+                                                    const PublicKeyLocation& location, std::uint16_t modulusBits)
+{
+    return publicKeyRecordAround(
+        0x30, id, keyReference, location,
+        derTlv(0x02, {static_cast<std::uint8_t>(modulusBits >> 8), static_cast<std::uint8_t>(modulusBits & 0xFF)}));
+}
+
+/// The file a public key directory record's path names: the key's
+/// SubjectPublicKeyInfo and nothing else.
+inline std::vector<std::uint8_t> publicKeyFile(std::span<const std::uint8_t> spki)
+{
+    return {spki.begin(), spki.end()};
 }
 
 } // namespace LibreSCRS::TestSupport

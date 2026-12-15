@@ -228,6 +228,30 @@ namespace LibreSCRS::Auth::ErrorKeys {
     return LocalizedText{"librescrs.error.cert.derInvalid", "Certificate data could not be parsed."};
 }
 
+/// @brief Generic "public key could not be read" message used by the
+///        @ref Plugin::CanonicalPublicKey factories when the input does not
+///        decode as the encoding the factory names (truncated or trailing
+///        bytes, a point that is not on its curve, a wrapper that is not
+///        exact). Specific cause flows through
+///        @ref Plugin::CanonicalPublicKey::Error::diagnosticDetail.
+/// @since 5.0
+[[nodiscard]] inline LocalizedText publicKeyMalformed()
+{
+    return LocalizedText{"librescrs.error.key.malformed", "The public key could not be read."};
+}
+
+/// @brief Generic "public-key algorithm not supported" message used by the
+///        @ref Plugin::CanonicalPublicKey factories when the input decodes
+///        but its algorithm, or the named curve of an EC key, has no
+///        canonical form here. Specific cause flows through
+///        @ref Plugin::CanonicalPublicKey::Error::diagnosticDetail.
+/// @since 5.0
+[[nodiscard]] inline LocalizedText publicKeyUnsupported()
+{
+    return LocalizedText{"librescrs.error.key.unsupportedAlgorithm",
+                         "The algorithm of the public key is not supported."};
+}
+
 /// @brief Generic "trust-store configuration rejected" message used by
 ///        @ref Trust::TrustStoreService::create when @ref TrustConfig
 ///        fails validation (nonexistent cache directory, malformed

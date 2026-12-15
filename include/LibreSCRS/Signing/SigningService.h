@@ -14,6 +14,7 @@
 
 #include <LibreSCRS/Auth/CredentialProvider.h>
 #include <LibreSCRS/Export.h>
+#include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Signing/SigningRequest.h>
 #include <LibreSCRS/Signing/SigningResult.h>
@@ -119,12 +120,27 @@ public:
     ///        @ref SigningResult::signedDocumentBytes — no file is read or
     ///        written.
     ///
-    /// A host that read the card's certificates to choose the key passes
-    /// its choice: the service neither reads the certificates again nor
-    /// chooses again, so one signature costs one read and one rule decides
-    /// which key signs. @p signer must carry its key handle
-    /// (@ref LibreSCRS::Plugin::CertificateData::keyFID); a request key id
-    /// (@ref SigningRequest::keyId), when set, must name @p signer's key.
+    /// A host that read the card's certificates and keys to choose the key
+    /// passes its choice: the service neither reads them again nor chooses
+    /// again, so one signature costs one read and one rule decides which key
+    /// signs. @p signer must name its key
+    /// (@ref LibreSCRS::Plugin::CertificateData::key) and @p signerKey must be
+    /// that key; a request key (@ref SigningRequest::keyId), when set, must
+    /// be @p signerKey too. The PIN is deposited for the PIN @p signerKey
+    /// names, and whether it stays deposited follows from
+    /// @ref LibreSCRS::Plugin::KeyData::alwaysAuthenticate of @p signerKey --
+    /// which is why the key is passed and not looked up again.
+    ///
+    /// The names agreeing is not taken as proof. The public key inside
+    /// @p signer's certificate must itself be @p signerKey (it gives the same
+    /// @ref LibreSCRS::Plugin::KeyId); a certificate that carries another
+    /// key is refused before the PIN is asked for, like every other refusal
+    /// of the signer. And every signature the card returns is verified with
+    /// the public key of that certificate before it is placed in the
+    /// document, in every format, on top of the check the plugin made
+    /// against the key: a signature that does not verify is
+    /// @ref SigningResult::Status::SigningEngineError, no document is
+    /// returned and the PIN is erased.
     /// The certificate chain is built from @p cardCerts: @p signer's
     /// certificate first, then only the certificates that verify as its
     /// issuers.
@@ -142,7 +158,10 @@ public:
     ///              the call; the service does not retain the span past
     ///              return. Empty input or input exceeding the 256 MiB cap
     ///              returns @ref SigningResult::Status::InvalidRequest.
-    /// @param credentialProvider Callback that collects the signing PIN.
+    /// @param credentialProvider Callback that collects the signing PIN. Not
+    ///                called for a key the card names no PIN for
+    ///                (@ref LibreSCRS::Plugin::KeyProtection::None): nothing
+    ///                is deposited for such a key.
     /// @param cardPlugin Plugin used to drive on-card operations. Borrowed
     ///                   by const-reference per C++ Core Guidelines F.7 /
     ///                   F.16 — the call-site keeps the shared owner; the
@@ -155,7 +174,10 @@ public:
     ///                hand-off. Element type is non-const because the
     ///                signing engine mutates session state (current applet,
     ///                cached secrets) as the sign flow progresses.
-    /// @param signer    The key to sign with, as the plugin reported it.
+    /// @param signer    The signer's certificate, as the plugin reported it.
+    /// @param signerKey The key to sign with, as the plugin's
+    ///                  @ref LibreSCRS::Plugin::CardPlugin::readKeys reported
+    ///                  it: the key @p signer names.
     /// @param cardCerts Every certificate the plugin reported for the card.
     /// @return SigningResult whose @ref SigningResult::status is always set;
     ///         on @ref SigningResult::Status::Ok the artifact is in
@@ -166,7 +188,15 @@ public:
     ///       example, an unreachable Trusted List URL or an unwritable cache
     ///       directory). Returns @ref SigningResult::Status::InvalidRequest
     ///       if @p cardPlugin or @p session is null, @p credentialProvider is
-    ///       empty, or @p signer carries no key handle.
+    ///       empty, @p signer names no key or another key than @p signerKey,
+    ///       the request names another key, or @p signerKey does not sign or
+    ///       its protection is unknown
+    ///       (@ref LibreSCRS::Plugin::KeyProtection::Unknown). None of these
+    ///       asks for the PIN. Neither does a @p signer whose certificate
+    ///       carries no key a signature can be checked with, or another key
+    ///       than @p signerKey: it is
+    ///       @ref SigningResult::Status::InvalidRequest too, found before
+    ///       the provider is called.
     /// @note The PIN the provider supplies is deposited in @p cardPlugin for
     ///       @p session for the signature. After a successful signature with
     ///       a key the card does not require the PIN for on every use (no
@@ -212,6 +242,7 @@ public:
                                      const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& cardPlugin,
                                      const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                                      const LibreSCRS::Plugin::CertificateData& signer,
+                                     const LibreSCRS::Plugin::KeyData& signerKey,
                                      std::span<const LibreSCRS::Plugin::CertificateData> cardCerts) noexcept;
 
     // @since 4.0: trustStore() getter removed — consumers obtain the trust

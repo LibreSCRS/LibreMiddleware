@@ -668,9 +668,22 @@ LibreSCRS::Signing::SigningRequest makeBufferSignRequest()
     return std::move(b).buildForBufferSign();
 }
 
-// The host's way into the service: it reads the card's certificates and signs
-// with the first key among them (a plugin reporting none gives a signer with no
-// key, which the cases that return before the key is needed never reach).
+// The key @p signer names among @p keys; a key of no identity when none.
+LibreSCRS::Plugin::KeyData keyOf(const LibreSCRS::Plugin::CertificateData& signer,
+                                 const std::vector<LibreSCRS::Plugin::KeyData>& keys)
+{
+    for (const auto& key : keys) {
+        if (signer.key && key.id == *signer.key)
+            return key;
+    }
+    return {};
+}
+
+// The host's way into the service: it reads the card's certificates and keys
+// and signs with the first certificate and the key it names. A plugin that
+// reports a key and no certificate gives a signer that names that key and
+// carries no certificate, which the cases that return before the certificate
+// is needed never read.
 LibreSCRS::Signing::SigningResult hostSign(LibreSCRS::Signing::SigningService& svc,
                                            const LibreSCRS::Signing::SigningRequest& request,
                                            std::span<const std::uint8_t> input,
@@ -679,9 +692,13 @@ LibreSCRS::Signing::SigningResult hostSign(LibreSCRS::Signing::SigningService& s
                                            const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session)
 {
     const auto certs = plugin->readCertificates(*session);
-    const LibreSCRS::Plugin::CertificateData signer =
-        certs.empty() ? LibreSCRS::Plugin::CertificateData{} : certs.front();
-    return svc.sign(request, input, std::move(provider), plugin, session, signer,
+    const auto keys = plugin->readKeys(*session);
+    LibreSCRS::Plugin::CertificateData signer;
+    if (!certs.empty())
+        signer = certs.front();
+    else if (!keys.empty())
+        signer.key = keys.front().id;
+    return svc.sign(request, input, std::move(provider), plugin, session, signer, keyOf(signer, keys),
                     std::span<const LibreSCRS::Plugin::CertificateData>{certs});
 }
 } // namespace
@@ -720,7 +737,9 @@ TEST(SigningServiceBufferSignTest, ReturnsUserCancelledWhenProviderCancels)
     auto cancellingProvider = [](const LibreSCRS::Auth::AuthRequirement&) {
         return LibreSCRS::Auth::CredentialResult::cancelled();
     };
-    auto plugin = std::make_shared<StubPkiPlugin>();
+    // A signer with a real certificate: one whose certificate does not carry
+    // its key is refused before the provider is asked.
+    auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
 
     // A %PDF--prefixed buffer clears the fail-fast document pre-check so this
     // test still exercises the provider-cancel path (not the InvalidDocument
@@ -731,6 +750,7 @@ TEST(SigningServiceBufferSignTest, ReturnsUserCancelledWhenProviderCancels)
 
     EXPECT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::UserCancelled);
     EXPECT_FALSE(result.signedDocumentBytes.has_value());
+    EXPECT_TRUE(plugin->events.empty()) << "a cancelled prompt deposits nothing and signs nothing";
 }
 
 // B-T / B-LT / B-LTA signatures require a configured TSA. With an empty
@@ -797,41 +817,157 @@ TEST(SigningServiceBufferSignTest, SignsWithoutAnyPkcs11Module)
     EXPECT_GE(plugin->signCalls.size(), 1U);
 }
 
-// A key id longer than a PKCS#15 identifier names no key on any card: the
-// request is malformed, and it is refused as such before any PIN is deposited.
-TEST(SigningServiceBufferSignTest, OverlongKeyIdIsRefusedBeforeTheCardIsRead)
+// What the service refuses about the chosen key, it refuses before the holder
+// is asked for a PIN and before anything is deposited or signed.
+TEST(SigningServiceBufferSignTest, SignerChoiceIsRefusedBeforeThePinIsAsked)
 {
-    class CountingPlugin : public LibreSCRS::TestSupport::SoftKeyPlugin
-    {
-    public:
-        std::vector<LibreSCRS::Plugin::CertificateData>
-        doReadCertificates(LibreSCRS::SmartCard::CardSession& s) const override
-        {
-            ++reads;
-            return SoftKeyPlugin::doReadCertificates(s);
-        }
-        mutable int reads = 0;
-    };
+    using LibreSCRS::Plugin::CertificateData;
+    using LibreSCRS::Plugin::KeyData;
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
     auto svc = makeBufferSignService();
     ASSERT_NE(svc, nullptr);
-    auto plugin = std::make_shared<CountingPlugin>();
+    const auto pdf = libresign::test::buildTestPdf();
+    const std::vector<std::uint8_t> document(pdf.begin(), pdf.end());
+    LibreSCRS::Plugin::KeyId another;
+    another.bytes.fill(0x46);
+    // A certificate over a different key, to put under the signer key's name.
+    const std::vector<std::uint8_t> certificateOfAnotherKey = LibreSCRS::TestSupport::SoftKeyPlugin{}.certDer;
+
+    const struct
+    {
+        const char* name;
+        std::function<void(CertificateData&, KeyData&, LibreSCRS::Signing::SigningRequest::Builder&)> spoil;
+    } cases[] = {
+        {"the certificate names no key", [](CertificateData& c, KeyData&, auto&) { c.key.reset(); }},
+        {"the key is not the certificate's", [&](CertificateData&, KeyData& k, auto&) { k.id = another; }},
+        {"the request names another key", [&](CertificateData&, KeyData&, auto& b) { b.keyId(another); }},
+        {"the key's protection is unknown",
+         [](CertificateData&, KeyData& k, auto&) {
+             k.protection = LibreSCRS::Plugin::KeyProtection::Unknown;
+             k.pin.reset();
+         }},
+        {"the key does not sign", [](CertificateData&, KeyData& k, auto&) { k.canSign = false; }},
+        {"the key is protected by a PIN that is not named",
+         [](CertificateData&, KeyData& k, auto&) {
+             k.protection = LibreSCRS::Plugin::KeyProtection::Pin;
+             k.pin.reset();
+         }},
+        // The names agree (c.key == k.id); the key inside the certificate is another.
+        {"the certificate carries another key than the one it names",
+         [&](CertificateData& c, KeyData&, auto&) { c.derBytes = certificateOfAnotherKey; }},
+        {"the certificate carries no key a signature can be checked with",
+         [](CertificateData& c, KeyData&, auto&) { c.derBytes = {0x30, 0x03, 0x02, 0x01, 0x00}; }},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
+        const auto certs = plugin->readCertificates(*session);
+        ASSERT_FALSE(certs.empty());
+        CertificateData signer = certs.front();
+        KeyData signerKey = plugin->keyData();
+        LibreSCRS::Signing::SigningRequest::Builder b;
+        b.format(LibreSCRS::Signing::SignatureFormat::Pades)
+            .level(LibreSCRS::Signing::SignatureLevel::B_B)
+            .packaging(LibreSCRS::Signing::PackagingMode::Enveloped);
+        c.spoil(signer, signerKey, b);
+        const auto request = std::move(b).buildForBufferSign();
+        int asked = 0;
+        const auto provider = [&asked](const LibreSCRS::Auth::AuthRequirement& requirement) {
+            ++asked;
+            return pinProvider(requirement);
+        };
+
+        const auto result = svc->sign(request, std::span<const std::uint8_t>{document}, provider, plugin, session,
+                                      signer, signerKey, std::span<const CertificateData>{certs});
+
+        EXPECT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::InvalidRequest)
+            << result.diagnosticDetail.value_or("no detail");
+        EXPECT_EQ(asked, 0) << "the holder is not asked for a PIN";
+        EXPECT_TRUE(plugin->events.empty()) << "no PIN is deposited, nothing is signed";
+    }
+}
+
+// A request that names the signer's own key signs with it.
+TEST(SigningServiceBufferSignTest, RequestNamingTheSignerKeySigns)
+{
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    auto svc = makeBufferSignService();
+    ASSERT_NE(svc, nullptr);
+    auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
     LibreSCRS::Signing::SigningRequest::Builder b;
     b.format(LibreSCRS::Signing::SignatureFormat::Pades)
         .level(LibreSCRS::Signing::SignatureLevel::B_B)
         .packaging(LibreSCRS::Signing::PackagingMode::Enveloped)
-        .keyId(std::vector<std::uint8_t>(256, 0x45));
+        .keyId(plugin->keyData().id);
     const auto request = std::move(b).buildForBufferSign();
+    ASSERT_TRUE(request.keyId().has_value());
+    EXPECT_EQ(*request.keyId(), plugin->keyData().id);
     const auto pdf = libresign::test::buildTestPdf();
     const std::vector<std::uint8_t> document(pdf.begin(), pdf.end());
 
-    auto result = hostSign(*svc, request, std::span<const std::uint8_t>{document}, pinProvider, plugin, session);
+    const auto result = hostSign(*svc, request, std::span<const std::uint8_t>{document}, pinProvider, plugin, session);
 
-    EXPECT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::InvalidRequest)
+    ASSERT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::Ok)
         << result.diagnosticDetail.value_or("no detail");
-    EXPECT_EQ(plugin->reads, 1) << "only the host read the certificates";
-    EXPECT_TRUE(plugin->events.empty()) << "no PIN is deposited";
-    EXPECT_TRUE(plugin->signCalls.empty());
+    ASSERT_EQ(plugin->depositCalls.size(), 1U);
+    EXPECT_EQ(plugin->depositCalls[0].pin, *plugin->keyData().pin) << "deposited for the PIN the key names";
+    ASSERT_FALSE(plugin->signCalls.empty());
+    EXPECT_EQ(plugin->signCalls[0].key, plugin->keyData().id);
+}
+
+// A key the card names no PIN for: the holder is not asked, nothing is
+// deposited, and the document is signed.
+TEST(SigningServiceBufferSignTest, NoPinKeySignsWithoutAskingForAPin)
+{
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    auto svc = makeBufferSignService();
+    ASSERT_NE(svc, nullptr);
+    auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
+    plugin->keys.front().protection = LibreSCRS::Plugin::KeyProtection::None;
+    plugin->keys.front().pin.reset();
+    const auto pdf = libresign::test::buildTestPdf();
+    const std::vector<std::uint8_t> document(pdf.begin(), pdf.end());
+    int asked = 0;
+    const auto provider = [&asked](const LibreSCRS::Auth::AuthRequirement& requirement) {
+        ++asked;
+        return pinProvider(requirement);
+    };
+
+    const auto result =
+        hostSign(*svc, makeBufferSignRequest(), std::span<const std::uint8_t>{document}, provider, plugin, session);
+
+    ASSERT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::Ok)
+        << result.diagnosticDetail.value_or("no detail");
+    ASSERT_TRUE(result.signedDocumentBytes.has_value());
+    EXPECT_TRUE(libresign::test::padesSignatureVerifies(*result.signedDocumentBytes, plugin->certDer));
+    EXPECT_EQ(asked, 0) << "no PIN to ask for";
+    EXPECT_TRUE(plugin->depositCalls.empty());
+    EXPECT_GE(plugin->signCalls.size(), 1U);
+}
+
+// The deposit follows the key's own PIN rule: a key the card wants the PIN
+// for per operation has it erased after the signature, an ordinary key keeps
+// it for the session's lease.
+TEST(SigningServiceBufferSignTest, DepositIsErasedOnlyForAPerOperationKey)
+{
+    for (const bool perOperation : {false, true}) {
+        SCOPED_TRACE(perOperation ? "per-operation key" : "ordinary key");
+        auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+        auto svc = makeBufferSignService();
+        ASSERT_NE(svc, nullptr);
+        auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
+        plugin->keys.front().alwaysAuthenticate = perOperation;
+        const auto pdf = libresign::test::buildTestPdf();
+        const std::vector<std::uint8_t> document(pdf.begin(), pdf.end());
+
+        const auto result = hostSign(*svc, makeBufferSignRequest(), std::span<const std::uint8_t>{document},
+                                     pinProvider, plugin, session);
+
+        ASSERT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::Ok)
+            << result.diagnosticDetail.value_or("no detail");
+        EXPECT_EQ(plugin->count("pin:erase"), perOperation ? 1 : 0);
+        EXPECT_EQ(plugin->depositedPin.empty(), perOperation);
+    }
 }
 
 // Every format at B-B and B-T (against an in-process time-stamping authority),
@@ -920,10 +1056,11 @@ TEST(SigningMatrix, EveryFormatAndLevelSignsAndCosignsWithoutAnyModule)
 }
 
 // The card's verdict on the PIN reaches the caller as the status it names, in
-// every format: a refused PIN, a blocked one and a cancel. CAdES, PAdES and
+// every format: a refused PIN, a blocked one and a cancel -- and so does the
+// plugin's refusal of a signature the key does not verify. CAdES, PAdES and
 // ASiC-E sign through OpenSSL, which sees only that the key did not sign; the
-// three statuses must not be lost on that way. The PIN is presented once and
-// erased again.
+// statuses must not be lost on that way. The PIN is presented once and erased
+// again.
 TEST(SigningPinOutcomes, EveryFormatReportsTheCardsVerdict)
 {
     using LibreSCRS::Plugin::SignResultOutcome;
@@ -960,6 +1097,9 @@ TEST(SigningPinOutcomes, EveryFormatReportsTheCardsVerdict)
         {SignResultOutcome::PinIncorrect, Status::PinVerificationFailed, "PIN refused"},
         {SignResultOutcome::PinBlocked, Status::CardBlocked, "PIN blocked"},
         {SignResultOutcome::Cancelled, Status::UserCancelled, "cancelled"},
+        // A signature the plugin refused to return is a failure of the engine,
+        // in every format, and the PIN is not presented again for it.
+        {SignResultOutcome::KeyMismatch, Status::SigningEngineError, "signature refused"},
     };
 
     for (const auto& f : formats) {
@@ -983,6 +1123,63 @@ TEST(SigningPinOutcomes, EveryFormatReportsTheCardsVerdict)
             EXPECT_EQ(plugin->signCalls.size(), 1U) << "the PIN is presented once";
             EXPECT_TRUE(plugin->depositedPin.empty()) << "the PIN is erased after the card refused to sign";
         }
+    }
+}
+
+// A plugin that is wrong about the card answers Ok with a valid signature of a
+// key the signer's certificate does not carry. Every format signs through the
+// one key that checks each signature against that certificate, so no format
+// returns a document: the engine fails, says why, and the PIN is erased.
+TEST(SigningSecondCheck, SignatureOfAnotherKeyIsRefusedInEveryFormat)
+{
+    using LibreSCRS::Signing::PackagingMode;
+    using LibreSCRS::Signing::SignatureFormat;
+    using LibreSCRS::Signing::SignatureLevel;
+    using Status = LibreSCRS::Signing::SigningResult::Status;
+
+    auto svc = makeBufferSignService();
+    ASSERT_NE(svc, nullptr);
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("second-check-reader");
+    const auto pdf = libresign::test::buildTestPdf();
+    const std::vector<std::uint8_t> pdfBytes(pdf.begin(), pdf.end());
+    const auto xml = libresign::test::buildTestXml();
+    const std::vector<std::uint8_t> xmlBytes(xml.begin(), xml.end());
+    const std::vector<std::uint8_t> text{'t', 'h', 'e', ' ', 'c', 'o', 'n', 't', 'r', 'a', 'c', 't'};
+    const struct
+    {
+        SignatureFormat format;
+        PackagingMode packaging;
+        const std::vector<std::uint8_t>* document;
+        const char* name;
+    } formats[] = {
+        {SignatureFormat::Pades, PackagingMode::Enveloped, &pdfBytes, "PAdES"},
+        {SignatureFormat::Cades, PackagingMode::Detached, &text, "CAdES"},
+        {SignatureFormat::Xades, PackagingMode::Detached, &text, "XAdES detached"},
+        {SignatureFormat::Xades, PackagingMode::Enveloped, &xmlBytes, "XAdES enveloped"},
+        {SignatureFormat::Jades, PackagingMode::Detached, &text, "JAdES detached"},
+        {SignatureFormat::Jades, PackagingMode::Enveloped, &text, "JAdES enveloped"},
+        {SignatureFormat::AsicE, PackagingMode::Enveloped, &text, "ASiC-E"},
+    };
+
+    for (const auto& f : formats) {
+        SCOPED_TRACE(f.name);
+        LibreSCRS::Signing::SigningRequest::Builder b;
+        b.format(f.format).level(SignatureLevel::B_B).packaging(f.packaging).documentName("contract.txt");
+        const auto request = std::move(b).buildForBufferSign();
+        auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
+        plugin->signsWithAnotherKey = true;
+
+        const auto result =
+            hostSign(*svc, request, std::span<const std::uint8_t>{*f.document}, pinProvider, plugin, session);
+
+        EXPECT_EQ(result.status, Status::SigningEngineError) << result.diagnosticDetail.value_or("no detail");
+        EXPECT_NE(result.diagnosticDetail.value_or("").find("does not verify with the signer certificate's key"),
+                  std::string::npos)
+            << result.diagnosticDetail.value_or("no detail");
+        EXPECT_FALSE(result.signedDocumentBytes.has_value()) << "no document is produced";
+        EXPECT_EQ(plugin->signCalls.size(), 1U) << "the card is asked once";
+        EXPECT_EQ(plugin->count("pin:deposit"), 1);
+        EXPECT_TRUE(plugin->depositedPin.empty()) << "the PIN is erased";
     }
 }
 
@@ -1041,8 +1238,9 @@ TEST(SigningServiceBufferSignTest, ChosenSignerIsUsedWithoutReadingTheCardAgain)
     ASSERT_FALSE(certs.empty());
     const auto& signer = certs.front();
 
-    auto result = svc->sign(makeBufferSignRequest(), std::span<const std::uint8_t>{document}, pinProvider, plugin,
-                            session, signer, std::span<const LibreSCRS::Plugin::CertificateData>{certs});
+    auto result =
+        svc->sign(makeBufferSignRequest(), std::span<const std::uint8_t>{document}, pinProvider, plugin, session,
+                  signer, plugin->keyData(), std::span<const LibreSCRS::Plugin::CertificateData>{certs});
 
     ASSERT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::Ok)
         << result.diagnosticDetail.value_or("no detail");
@@ -1139,7 +1337,7 @@ TEST(SigningOverASignature, EveryFormatThroughTheHostsEntry)
         auto first = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
         const auto firstCerts = first->readCertificates(*session);
         const auto signedOnce = svc->sign(request, std::span<const std::uint8_t>{*c.document}, pinProvider, first,
-                                          session, firstCerts.front(), firstCerts);
+                                          session, firstCerts.front(), first->keyData(), firstCerts);
         ASSERT_EQ(signedOnce.status, Status::Ok) << signedOnce.diagnosticDetail.value_or("no detail");
         ASSERT_TRUE(signedOnce.signedDocumentBytes.has_value());
         ASSERT_EQ(signatureCount(c.format, *signedOnce.signedDocumentBytes), 1U);
@@ -1147,7 +1345,7 @@ TEST(SigningOverASignature, EveryFormatThroughTheHostsEntry)
         auto second = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
         const auto secondCerts = second->readCertificates(*session);
         const auto signedTwice = svc->sign(request, *signedOnce.signedDocumentBytes, pinProvider, second, session,
-                                           secondCerts.front(), secondCerts);
+                                           secondCerts.front(), second->keyData(), secondCerts);
         EXPECT_EQ(signedTwice.status, c.second) << signedTwice.diagnosticDetail.value_or("no detail");
         if (c.second == Status::Ok) {
             EXPECT_TRUE(signedTwice.signedDocumentBytes.has_value());

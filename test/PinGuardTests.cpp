@@ -30,7 +30,7 @@ PinStatusEntry pinEntry(PinKind kind, std::uint8_t reference, std::optional<int>
     PinStatusEntry entry;
     entry.label = "PIN";
     entry.kind = kind;
-    entry.reference = reference;
+    entry.id.reference = reference;
     entry.retriesLeft = retriesLeft;
     return entry;
 }
@@ -53,7 +53,9 @@ protected:
     {
         LibreSCRS::TestSupport::SigningStubPlugin plugin;
         g_pinFailed.store(false, std::memory_order_relaxed);
-        const bool said = depositPinIfTriesKnown(plugin, *session, pins, "not-a-real-pin", operatorCount);
+        const bool said =
+            depositPinIfTriesKnown(plugin, *session, pins, LibreSCRS::TestSupport::SigningStubPlugin::syntheticPin(),
+                                   "not-a-real-pin", operatorCount);
         const bool deposited = plugin.count("pin:deposit") == 1;
         EXPECT_EQ(said, deposited) << "the answer and what reached the plugin disagree";
         EXPECT_EQ(plugin.events.size(), deposited ? 1U : 0U) << "nothing but one deposit may reach the plugin";

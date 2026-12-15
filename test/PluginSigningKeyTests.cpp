@@ -12,10 +12,15 @@
 #include <LibreSCRS/Plugin/PinDeposit.h>
 #include "types.h"
 
+#include "ec_test_key.h"
+#include "rsa_test_key.h"
 #include "signing_stub_plugin.h"
+#include "soft_key_plugin.h"
 
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Logging.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Secure/Buffer.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
@@ -26,7 +31,9 @@
 #include <pcsc_connection.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -35,6 +42,10 @@
 
 namespace {
 
+using LibreSCRS::Plugin::KeyData;
+using LibreSCRS::Plugin::KeyId;
+using LibreSCRS::Plugin::KeyProtection;
+using LibreSCRS::Plugin::PinId;
 using LibreSCRS::Plugin::SignMechanism;
 using LibreSCRS::Plugin::SignResult;
 using LibreSCRS::Plugin::SignResultOutcome;
@@ -45,35 +56,102 @@ using libresign::SignFailureKind;
 
 const std::vector<std::uint8_t> kDigestInfo{0x30, 0x31, 0x30, 0x0d, 0xAA, 0xBB};
 const std::vector<std::uint8_t> kMessage{'m', 'e', 's', 's', 'a', 'g', 'e'};
-const std::vector<std::uint8_t> kSignature{0x5A, 0x5A, 0x5A};
 
+// The key behind the signer's certificate: one for the whole binary.
+const LibreSCRS::TestSupport::RsaTestKey& signerRsa()
+{
+    static const auto key = LibreSCRS::TestSupport::makeRsaTestKey("Plugin Key Signer");
+    return key;
+}
+
+// What the card's key answers: PKCS#1 v1.5 is deterministic, so these are
+// also the bytes a signature is expected to be.
+std::vector<std::uint8_t> signatureOverMessage()
+{
+    return signerRsa().signPkcs1(EVP_sha256(), kMessage);
+}
+
+std::vector<std::uint8_t> signatureOverDigestInfo()
+{
+    return signerRsa().signPkcs1(nullptr, kDigestInfo);
+}
+
+// A plugin's answer that carries no signature.
 SignResult outcome(SignResultOutcome o)
 {
     SignResult r;
     r.outcome = o;
-    if (o == SignResultOutcome::Ok)
-        r.signature = kSignature;
     return r;
 }
 
-LibreSCRS::Plugin::CertificateData candidate(bool alwaysAuthenticate = false)
+// Ok, with the signer key's signature for what the call asked.
+SignResult signedByTheKey(const SigningStubPlugin::SignCall& call)
+{
+    SignResult r;
+    r.outcome = SignResultOutcome::Ok;
+    r.signature = signerRsa().signPkcs1(call.mechanism == SignMechanism::RSA_PKCS ? nullptr : EVP_sha256(), call.data);
+    return r;
+}
+
+// The key the certificate in @p certDer carries, as a plugin describes it:
+// named by that public key, and protected by the stub's PIN.
+KeyData keyOfCertificate(const std::vector<std::uint8_t>& certDer)
+{
+    const auto canonical = LibreSCRS::Plugin::CanonicalPublicKey::fromCertificate(certDer);
+    if (!canonical)
+        throw std::runtime_error("the test certificate has no canonical key");
+    KeyData k = SigningStubPlugin::syntheticKey();
+    k.id = canonical->id;
+    k.publicKey = canonical->spki;
+    k.keyInfo = canonical->info;
+    return k;
+}
+
+// The signer's key: the key of the signer's certificate, which a PIN protects.
+KeyData signerKey(bool alwaysAuthenticate = false)
+{
+    KeyData k = keyOfCertificate(signerRsa().certDer);
+    k.alwaysAuthenticate = alwaysAuthenticate;
+    return k;
+}
+
+// A key the card names no PIN for.
+KeyData keyWithoutPin()
+{
+    KeyData k = signerKey();
+    k.protection = KeyProtection::None;
+    k.pin.reset();
+    return k;
+}
+
+// The signer's certificate, naming signerKey().
+LibreSCRS::Plugin::CertificateData candidate()
 {
     LibreSCRS::Plugin::CertificateData c;
-    c.derBytes = {0x30, 0x03, 0x02, 0x01, 0x01};
-    c.keyFID = 0x4410;
-    c.ckaId = {0x45};
-    c.alwaysAuthenticate = alwaysAuthenticate;
+    c.derBytes = signerRsa().certDer;
+    c.pairing = LibreSCRS::Plugin::Pairing::CardDeclared;
+    c.key = signerKey().id;
     return c;
 }
 
+const std::string_view kPin{"1234"};
+
 struct Rig
 {
-    explicit Rig(bool alwaysAuthenticate = false, LibreSCRS::CancelToken token = {},
-                 std::vector<std::uint8_t> keyId = {})
+    explicit Rig(bool alwaysAuthenticate = false, LibreSCRS::CancelToken token = {})
+        : Rig(signerKey(alwaysAuthenticate), kPin, std::move(token))
+    {}
+
+    Rig(KeyData keyData, std::string_view pin, LibreSCRS::CancelToken token = {})
+        : Rig(candidate(), std::move(keyData), pin, std::move(token))
+    {}
+
+    Rig(const LibreSCRS::Plugin::CertificateData& signer, KeyData keyData, std::string_view pin,
+        LibreSCRS::CancelToken token = {})
         : plugin(std::make_shared<SigningStubPlugin>()),
           session(LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader")),
-          key(plugin, session, candidate(alwaysAuthenticate), LibreSCRS::Secure::Buffer{std::string_view{"1234"}},
-              {candidate().derBytes}, keyId, std::move(token))
+          key(plugin, session, signer, std::move(keyData), LibreSCRS::Secure::Buffer{pin}, {signer.derBytes},
+              std::nullopt, std::move(token))
     {}
 
     std::shared_ptr<SigningStubPlugin> plugin;
@@ -137,11 +215,13 @@ TEST(PluginSigningKey, ChainIsTheSignerThenItsIssuersWithoutSiblings)
     const auto authDer = makeCertDer("Holder Auth", "Holder CA", authKey.get(), caKey.get());
     const auto signDer = makeCertDer("Holder Sign", "Holder CA", signKey.get(), caKey.get());
 
+    const KeyData signKeyData = keyOfCertificate(signDer);
     auto signer = candidate();
     signer.derBytes = signDer;
+    signer.key = signKeyData.id;
     PluginSigningKey key(std::make_shared<SigningStubPlugin>(),
                          LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader"), signer,
-                         LibreSCRS::Secure::Buffer{std::string_view{"1234"}}, {authDer, signDer, caDer}, {}, {});
+                         signKeyData, LibreSCRS::Secure::Buffer{kPin}, {authDer, signDer, caDer}, std::nullopt, {});
 
     const auto chain = key.certificateChain();
     ASSERT_EQ(chain.size(), 2U);
@@ -155,13 +235,13 @@ TEST(PluginSigningKey, ChainIsTheSignerThenItsIssuersWithoutSiblings)
 TEST(PluginSigningKey, SignsRsaSha256OnCardWhenPluginHasIt)
 {
     Rig r;
-    r.plugin->respond = [](const SigningStubPlugin::SignCall&) { return outcome(SignResultOutcome::Ok); };
+    r.plugin->respond = signedByTheKey;
 
-    EXPECT_EQ(r.key.sign(kDigestInfo, "SHA256withRSA", kMessage), kSignature);
+    EXPECT_EQ(r.key.sign(kDigestInfo, "SHA256withRSA", kMessage), signatureOverMessage());
     ASSERT_EQ(r.plugin->signCalls.size(), 1U);
     EXPECT_EQ(r.plugin->signCalls[0].mechanism, SignMechanism::RSA_SHA256);
     EXPECT_EQ(r.plugin->signCalls[0].data, kMessage) << "the raw message, which the plugin hashes";
-    EXPECT_EQ(r.plugin->signCalls[0].keyReference, 0x4410);
+    EXPECT_EQ(r.plugin->signCalls[0].key, signerKey().id) << "the key is named by its identity";
     EXPECT_EQ(r.plugin->events, (std::vector<std::string>{"pin:deposit", "sign"}));
 }
 
@@ -171,10 +251,10 @@ TEST(PluginSigningKey, FallsBackToDigestInfoOnlyBeforeThePinWasPresented)
         SCOPED_TRACE("NotImplemented: the plugin refused before the card, so the PIN was never presented");
         Rig r;
         r.plugin->respond = [](const SigningStubPlugin::SignCall& c) {
-            return outcome(c.mechanism == SignMechanism::RSA_SHA256 ? SignResultOutcome::NotImplemented
-                                                                    : SignResultOutcome::Ok);
+            return c.mechanism == SignMechanism::RSA_SHA256 ? outcome(SignResultOutcome::NotImplemented)
+                                                            : signedByTheKey(c);
         };
-        EXPECT_EQ(r.key.sign(kDigestInfo, "SHA256withRSA", kMessage), kSignature);
+        EXPECT_EQ(r.key.sign(kDigestInfo, "SHA256withRSA", kMessage), signatureOverDigestInfo());
         ASSERT_EQ(r.plugin->signCalls.size(), 2U);
         EXPECT_EQ(r.plugin->signCalls[1].mechanism, SignMechanism::RSA_PKCS);
         EXPECT_EQ(r.plugin->signCalls[1].data, kDigestInfo);
@@ -205,7 +285,9 @@ TEST(PluginSigningKey, PerOperationKeyErasesPinOnEveryExit)
     for (const auto o : {SignResultOutcome::Ok, SignResultOutcome::PluginError}) {
         SCOPED_TRACE(static_cast<int>(o));
         Rig r(/*alwaysAuthenticate=*/true);
-        r.plugin->respond = [o](const SigningStubPlugin::SignCall&) { return outcome(o); };
+        r.plugin->respond = [o](const SigningStubPlugin::SignCall& c) {
+            return o == SignResultOutcome::Ok ? signedByTheKey(c) : outcome(o);
+        };
         try {
             (void)r.key.sign(kDigestInfo, "SHA256withRSA", kMessage);
         } catch (const SignFailureException&) {
@@ -218,7 +300,7 @@ TEST(PluginSigningKey, PerOperationKeyErasesPinOnEveryExit)
 TEST(PluginSigningKey, OrdinaryKeyKeepsPinAfterOk)
 {
     Rig r;
-    r.plugin->respond = [](const SigningStubPlugin::SignCall&) { return outcome(SignResultOutcome::Ok); };
+    r.plugin->respond = signedByTheKey;
 
     (void)r.key.sign(kDigestInfo, "SHA256withRSA", kMessage);
     EXPECT_EQ(r.plugin->count("pin:erase"), 0);
@@ -232,7 +314,7 @@ TEST(PluginSigningKey, NeverRetriesAfterCancel)
         LibreSCRS::CancelSource source;
         source.requestCancel();
         Rig r(false, source.token());
-        r.plugin->respond = [](const SigningStubPlugin::SignCall&) { return outcome(SignResultOutcome::Ok); };
+        r.plugin->respond = signedByTheKey;
         EXPECT_EQ(kindOf([&] { (void)r.key.sign(kDigestInfo, "SHA256withRSA", kMessage); }),
                   SignFailureKind::UserCancelled);
         EXPECT_TRUE(r.plugin->events.empty());
@@ -274,40 +356,288 @@ TEST(PluginSigningKey, PinBlockedMapsToCardBlocked)
     EXPECT_EQ(r.plugin->signCalls.size(), 1U);
 }
 
-TEST(PluginSigningKey, KeyIdLengthIsValidatedBeforeAnyCardCall)
+// A signature the plugin refused because the named key does not verify it is
+// a failure of the card, and says what was found -- not which key signed.
+TEST(PluginSigningKey, KeyMismatchOutcomeFromThePluginIsAnEngineError)
+{
+    Rig r;
+    r.plugin->respond = [](const SigningStubPlugin::SignCall&) { return outcome(SignResultOutcome::KeyMismatch); };
+
+    try {
+        (void)r.key.sign(kDigestInfo, "SHA256withRSA", kMessage);
+        FAIL() << "no SignFailureException";
+    } catch (const SignFailureException& e) {
+        EXPECT_EQ(e.kind, SignFailureKind::CardError);
+        EXPECT_STREQ(e.what(), "the signature does not verify with the named key's public key");
+    }
+    EXPECT_EQ(r.plugin->signCalls.size(), 1U) << "no second mechanism is tried after the PIN was presented";
+    EXPECT_EQ(r.plugin->count("pin:erase"), 1);
+}
+
+// A plugin that is wrong about the card: it answers Ok with a valid signature
+// of a key the signer's certificate does not carry. The key checks every
+// signature against that certificate itself, so it never leaves -- and the PIN
+// is not kept for a card that signed with something else.
+TEST(PluginSigningKey, SignatureOfAnotherKeyIsRefused)
+{
+    using LibreSCRS::TestSupport::SoftKeyPlugin;
+    struct Case
+    {
+        const char* name;
+        std::vector<std::uint8_t> rawData; // empty: only the DigestInfo is signed
+        bool notImplementedFirst;          // the plugin has no mechanism for the raw message
+        std::size_t signCalls;
+    };
+    const Case cases[] = {
+        {"the raw message", kMessage, false, 1},
+        {"the DigestInfo, no raw message", {}, false, 1},
+        {"the DigestInfo, after NotImplemented", kMessage, true, 2},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto plugin = std::make_shared<SoftKeyPlugin>();
+        plugin->signsWithAnotherKey = true;
+        if (c.notImplementedFirst) {
+            plugin->respond = [inner = plugin->respond](const SigningStubPlugin::SignCall& call) {
+                return call.mechanism == SignMechanism::RSA_SHA256 ? outcome(SignResultOutcome::NotImplemented)
+                                                                   : inner(call);
+            };
+        }
+        auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
+        const auto certs = plugin->readCertificates(*session);
+        ASSERT_EQ(certs.size(), 1U);
+        ASSERT_FALSE(plugin->keyData().alwaysAuthenticate) << "an ordinary key, whose PIN an Ok would keep";
+        PluginSigningKey key(plugin, session, certs.front(), plugin->keyData(), LibreSCRS::Secure::Buffer{kPin},
+                             {certs.front().derBytes}, std::nullopt, {});
+
+        try {
+            (void)key.sign(kDigestInfo, "SHA256withRSA", c.rawData);
+            ADD_FAILURE() << "a signature the signer's certificate does not verify was returned";
+        } catch (const SignFailureException& e) {
+            EXPECT_EQ(e.kind, SignFailureKind::CardError);
+            EXPECT_NE(std::string_view{e.what()}.find("does not verify"), std::string_view::npos) << e.what();
+        }
+        EXPECT_EQ(plugin->signCalls.size(), c.signCalls) << "nothing is asked of the card again";
+        ASSERT_FALSE(plugin->depositCalls.empty());
+        EXPECT_TRUE(plugin->depositCalls.back().erase) << "the deposit is erased";
+        EXPECT_TRUE(plugin->depositedPin.empty());
+    }
+}
+
+// The same plugin signing with the key it describes is the control: the check
+// passes what the certificate verifies, and the PIN is kept.
+TEST(PluginSigningKey, SignatureOfTheCertificatesKeyIsReturned)
+{
+    using LibreSCRS::TestSupport::SoftKeyPlugin;
+    auto plugin = std::make_shared<SoftKeyPlugin>();
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
+    const auto certs = plugin->readCertificates(*session);
+    ASSERT_EQ(certs.size(), 1U);
+    PluginSigningKey key(plugin, session, certs.front(), plugin->keyData(), LibreSCRS::Secure::Buffer{kPin},
+                         {certs.front().derBytes}, std::nullopt, {});
+
+    EXPECT_FALSE(key.sign(kDigestInfo, "SHA256withRSA", kMessage).empty());
+    EXPECT_EQ(plugin->count("pin:erase"), 0);
+    EXPECT_EQ(plugin->depositedPin, "1234");
+}
+
+// A signer certificate whose key cannot be read has nothing to check a
+// signature against: it is refused before anything is deposited or signed.
+TEST(PluginSigningKey, CertificateWithUndecodableKeyIsRefusedAtConstruction)
 {
     auto plugin = std::make_shared<SigningStubPlugin>();
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
-    const LibreSCRS::Secure::Buffer pin{std::string_view{"1234"}};
-    const auto make = [&](std::vector<std::uint8_t> keyId) {
-        PluginSigningKey key(plugin, session, candidate(), pin, {}, keyId, {});
+    const auto make = [&](std::vector<std::uint8_t> der) {
+        auto signer = candidate();
+        signer.derBytes = std::move(der);
+        PluginSigningKey key(plugin, session, signer, signerKey(), LibreSCRS::Secure::Buffer{kPin}, {}, std::nullopt,
+                             {});
     };
 
-    EXPECT_THROW(make(std::vector<std::uint8_t>(PluginSigningKey::kMaxKeyIdLength + 1, 0x45)), std::invalid_argument);
-    EXPECT_THROW(make({0x46}), std::invalid_argument) << "a CKA_ID that names another key";
-    EXPECT_NO_THROW(make({0x45}));
-    EXPECT_NO_THROW(make({}));
+    EXPECT_THROW(make({0x30, 0x03, 0x02, 0x01, 0x01}), std::invalid_argument) << "not a certificate";
+    EXPECT_THROW(make({}), std::invalid_argument) << "no certificate";
+    auto trailing = signerRsa().certDer;
+    trailing.push_back(0x00);
+    EXPECT_THROW(make(trailing), std::invalid_argument) << "bytes after the certificate";
+    EXPECT_NO_THROW(make(signerRsa().certDer));
     EXPECT_TRUE(plugin->events.empty());
 }
 
-TEST(PluginSigningKey, EmptyPinIsRefusedBeforeAnyCardCall)
+// What the key's protection says decides what is deposited -- one row each.
+
+// A key a PIN protects: the PIN is deposited under the PIN the key names, and
+// under no other name.
+TEST(PluginSigningKey, PinKeyDepositsToItsPinId)
 {
-    // An empty "pin" deposit means "erase the deposit": the card would then
-    // sign on whatever the held session is already verified for.
+    KeyData keyData = signerKey();
+    keyData.pin = PinId{0x92, LibreSCRS::Plugin::PinScope::Df, {0x3F, 0x00, 0x50, 0x15}};
+    Rig r(keyData, kPin);
+    r.plugin->respond = signedByTheKey;
+
+    EXPECT_EQ(r.key.sign(kDigestInfo, "SHA256withRSA", kMessage), signatureOverMessage());
+    ASSERT_EQ(r.plugin->depositCalls.size(), 1U);
+    EXPECT_EQ(r.plugin->depositCalls[0].pin, *keyData.pin);
+    EXPECT_FALSE(r.plugin->depositCalls[0].erase);
+    EXPECT_EQ(r.plugin->depositedPin, "1234");
+    EXPECT_EQ(r.plugin->events, (std::vector<std::string>{"pin:deposit", "sign"}))
+        << "nothing goes through setCredentials";
+}
+
+// An empty deposit means "erase the deposit": the card would then sign on
+// whatever the held session is already verified for.
+TEST(PluginSigningKey, PinKeyRefusesAnEmptyPin)
+{
     auto plugin = std::make_shared<SigningStubPlugin>();
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
-    EXPECT_THROW(PluginSigningKey(plugin, session, candidate(), LibreSCRS::Secure::Buffer{}, {}, {}, {}),
+    EXPECT_THROW(
+        PluginSigningKey(plugin, session, candidate(), signerKey(), LibreSCRS::Secure::Buffer{}, {}, std::nullopt, {}),
+        std::invalid_argument);
+
+    // A key that says a PIN protects it without naming the PIN has nowhere
+    // to deposit one.
+    KeyData unnamed = signerKey();
+    unnamed.pin.reset();
+    EXPECT_THROW(
+        PluginSigningKey(plugin, session, candidate(), unnamed, LibreSCRS::Secure::Buffer{kPin}, {}, std::nullopt, {}),
+        std::invalid_argument);
+    EXPECT_TRUE(plugin->events.empty());
+}
+
+// A key the card names no PIN for signs with nothing deposited: no deposit,
+// no erase, and the PIN the key does not name is never read.
+TEST(PluginSigningKey, NoPinKeySignsWithoutAnyDeposit)
+{
+    Rig r(keyWithoutPin(), std::string_view{});
+    r.plugin->respond = signedByTheKey;
+
+    EXPECT_EQ(r.key.sign(kDigestInfo, "SHA256withRSA", kMessage), signatureOverMessage());
+    EXPECT_TRUE(r.plugin->depositCalls.empty());
+    EXPECT_EQ(r.plugin->events, (std::vector<std::string>{"sign"}));
+    ASSERT_EQ(r.plugin->signCalls.size(), 1U);
+    EXPECT_EQ(r.plugin->signCalls[0].key, keyWithoutPin().id);
+}
+
+// A secret with nowhere to go is not taken in.
+TEST(PluginSigningKey, NoPinKeyRefusesAPin)
+{
+    auto plugin = std::make_shared<SigningStubPlugin>();
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
+    EXPECT_THROW(PluginSigningKey(plugin, session, candidate(), keyWithoutPin(), LibreSCRS::Secure::Buffer{kPin}, {},
+                                  std::nullopt, {}),
                  std::invalid_argument);
     EXPECT_TRUE(plugin->events.empty());
 }
 
-TEST(PluginSigningKey, EcdsaSignsTheHashAndUnknownAlgorithmsNeverReachTheCard)
+// "PIN unknown" is never "no PIN": with or without a PIN in hand.
+TEST(PluginSigningKey, UnknownProtectionIsRefused)
+{
+    auto plugin = std::make_shared<SigningStubPlugin>();
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
+    KeyData unknown = signerKey();
+    unknown.protection = KeyProtection::Unknown;
+    unknown.pin.reset();
+    EXPECT_THROW(
+        PluginSigningKey(plugin, session, candidate(), unknown, LibreSCRS::Secure::Buffer{kPin}, {}, std::nullopt, {}),
+        std::invalid_argument);
+    EXPECT_THROW(
+        PluginSigningKey(plugin, session, candidate(), unknown, LibreSCRS::Secure::Buffer{}, {}, std::nullopt, {}),
+        std::invalid_argument);
+    EXPECT_TRUE(plugin->events.empty());
+}
+
+// The certificate, the key and the request must name one key.
+TEST(PluginSigningKey, KeyIdentityIsValidatedBeforeAnyCardCall)
+{
+    auto plugin = std::make_shared<SigningStubPlugin>();
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
+    const LibreSCRS::Secure::Buffer pin{kPin};
+    KeyId another;
+    another.bytes.fill(0x46);
+    const auto make = [&](const LibreSCRS::Plugin::CertificateData& cert, const KeyData& keyData,
+                          const std::optional<KeyId>& requested) {
+        PluginSigningKey key(plugin, session, cert, keyData, pin, {}, requested, {});
+    };
+
+    auto unpaired = candidate();
+    unpaired.key.reset();
+    EXPECT_THROW(make(unpaired, signerKey(), std::nullopt), std::invalid_argument) << "a certificate that names no key";
+    KeyData otherKey = signerKey();
+    otherKey.id = another;
+    EXPECT_THROW(make(candidate(), otherKey, std::nullopt), std::invalid_argument)
+        << "a key that is not the certificate's";
+    EXPECT_THROW(make(candidate(), signerKey(), another), std::invalid_argument) << "a request that names another key";
+    EXPECT_NO_THROW(make(candidate(), signerKey(), signerKey().id));
+    EXPECT_NO_THROW(make(candidate(), signerKey(), std::nullopt));
+    EXPECT_TRUE(plugin->events.empty());
+}
+
+// The names can agree while the certificate carries another key: what the
+// certificate's own public key names must be the key given. It is refused at
+// construction, before a PIN is deposited and before the card signs anything
+// with a key the document would not name.
+TEST(PluginSigningKey, CertificateCarryingAnotherKeyIsRefusedAtConstruction)
+{
+    auto plugin = std::make_shared<SigningStubPlugin>();
+    plugin->respond = signedByTheKey;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Plugin Key Reader");
+    const auto make = [&](const LibreSCRS::Plugin::CertificateData& cert, const KeyData& keyData) {
+        PluginSigningKey key(plugin, session, cert, keyData, LibreSCRS::Secure::Buffer{kPin}, {cert.derBytes},
+                             std::nullopt, {});
+    };
+    const auto otherRsa = LibreSCRS::TestSupport::makeRsaTestKey("Another Holder Key");
+    const auto otherEc = LibreSCRS::TestSupport::makeEcTestKey("P-256");
+
+    for (const auto* der : {&otherRsa.certDer, &otherEc.certDer}) {
+        // The certificate of another key, labelled with the signer key's name.
+        auto mislabelled = candidate();
+        mislabelled.derBytes = *der;
+        ASSERT_EQ(*mislabelled.key, signerKey().id) << "the names agree; only the certificate's key differs";
+        EXPECT_THROW(make(mislabelled, signerKey()), std::invalid_argument);
+
+        // The control: the same certificate with the key it carries constructs.
+        const KeyData own = keyOfCertificate(*der);
+        auto paired = mislabelled;
+        paired.key = own.id;
+        EXPECT_NO_THROW(make(paired, own));
+    }
+    EXPECT_NO_THROW(make(candidate(), signerKey()));
+    EXPECT_TRUE(plugin->events.empty()) << "nothing was deposited and nothing was signed";
+    EXPECT_TRUE(plugin->depositCalls.empty());
+    EXPECT_TRUE(plugin->signCalls.empty());
+}
+
+// A plugin that does not take the deposit: nothing is signed, and the value
+// is erased.
+TEST(PluginSigningKey, ARefusedDepositNeverReachesTheSign)
 {
     Rig r;
-    r.plugin->respond = [](const SigningStubPlugin::SignCall&) { return outcome(SignResultOutcome::Ok); };
+    r.plugin->takesDeposits = false;
+    r.plugin->respond = signedByTheKey;
+
+    EXPECT_EQ(kindOf([&] { (void)r.key.sign(kDigestInfo, "SHA256withRSA", kMessage); }), SignFailureKind::CardError);
+    EXPECT_TRUE(r.plugin->signCalls.empty());
+    EXPECT_EQ(r.plugin->events, (std::vector<std::string>{"pin:deposit", "pin:erase"}));
+    EXPECT_TRUE(r.plugin->depositedPin.empty());
+}
+
+TEST(PluginSigningKey, EcdsaSignsTheHashAndUnknownAlgorithmsNeverReachTheCard)
+{
+    const auto ec = LibreSCRS::TestSupport::makeEcTestKey("P-384");
+    const KeyData ecKeyData = keyOfCertificate(ec.certDer);
+    auto signer = candidate();
+    signer.derBytes = ec.certDer;
+    signer.key = ecKeyData.id;
+    Rig r(signer, ecKeyData, kPin);
+    std::vector<std::uint8_t> made;
+    r.plugin->respond = [&](const SigningStubPlugin::SignCall& c) {
+        SignResult answer;
+        answer.outcome = SignResultOutcome::Ok;
+        answer.signature = made = LibreSCRS::TestSupport::ecdsaRawOf(ec.signDer(c.data), ec.fieldBytes);
+        return answer;
+    };
     const std::vector<std::uint8_t> hash384(48, 0x11);
 
-    EXPECT_EQ(r.key.sign(hash384, "SHA384withECDSA", {}), kSignature);
+    EXPECT_EQ(r.key.sign(hash384, "SHA384withECDSA", {}), made);
     ASSERT_EQ(r.plugin->signCalls.size(), 1U);
     EXPECT_EQ(r.plugin->signCalls[0].mechanism, SignMechanism::ECDSA_SHA384);
     EXPECT_EQ(r.plugin->signCalls[0].data, hash384);
@@ -326,16 +656,16 @@ TEST(ScopedPinDeposit, ErasesThePinUnlessKeptForTheLease)
     {
         SigningStubPlugin plugin;
         {
-            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session,
-                                                        LibreSCRS::Secure::String{std::string_view{"1234"}}};
+            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session, SigningStubPlugin::syntheticPin(),
+                                                        LibreSCRS::Secure::String{kPin}};
         }
         EXPECT_EQ(plugin.events, (std::vector<std::string>{"pin:deposit", "pin:erase"}));
     }
     {
         SigningStubPlugin plugin;
         {
-            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session,
-                                                        LibreSCRS::Secure::String{std::string_view{"1234"}}};
+            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session, SigningStubPlugin::syntheticPin(),
+                                                        LibreSCRS::Secure::String{kPin}};
             deposit.keepForLease();
         }
         EXPECT_EQ(plugin.events, (std::vector<std::string>{"pin:deposit"}));
@@ -343,11 +673,38 @@ TEST(ScopedPinDeposit, ErasesThePinUnlessKeptForTheLease)
     {
         SigningStubPlugin plugin;
         try {
-            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session,
-                                                        LibreSCRS::Secure::String{std::string_view{"1234"}}};
+            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session, SigningStubPlugin::syntheticPin(),
+                                                        LibreSCRS::Secure::String{kPin}};
             throw std::runtime_error("the operation failed");
         } catch (const std::runtime_error&) {
         }
+        EXPECT_EQ(plugin.events, (std::vector<std::string>{"pin:deposit", "pin:erase"}));
+    }
+}
+
+// The deposit names its PIN on the way in and on the way out, and a plugin
+// that does not take it leaves no scope behind: the constructor throws after
+// erasing.
+TEST(ScopedPinDeposit, DepositsAndErasesUnderThePinItWasGiven)
+{
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Deposit Reader 1");
+    const PinId named{0x86, LibreSCRS::Plugin::PinScope::Application, {}};
+    {
+        SigningStubPlugin plugin;
+        {
+            LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session, named, LibreSCRS::Secure::String{kPin}};
+        }
+        ASSERT_EQ(plugin.depositCalls.size(), 2U);
+        EXPECT_EQ(plugin.depositCalls[0].pin, named);
+        EXPECT_FALSE(plugin.depositCalls[0].erase);
+        EXPECT_EQ(plugin.depositCalls[1].pin, named);
+        EXPECT_TRUE(plugin.depositCalls[1].erase);
+    }
+    {
+        SigningStubPlugin plugin;
+        plugin.takesDeposits = false;
+        EXPECT_THROW((LibreSCRS::Plugin::ScopedPinDeposit{plugin, *session, named, LibreSCRS::Secure::String{kPin}}),
+                     std::runtime_error);
         EXPECT_EQ(plugin.events, (std::vector<std::string>{"pin:deposit", "pin:erase"}));
     }
 }
@@ -357,13 +714,12 @@ namespace {
 // A plugin whose erase fails, as one whose session is already gone can.
 class EraseRefusingPlugin final : public SigningStubPlugin
 {
-public:
-    void setCredentials(LibreSCRS::SmartCard::CardSession& session, std::string_view key,
-                        const LibreSCRS::Secure::String& value) override
+protected:
+    bool doDepositPin(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
+                      const LibreSCRS::Secure::String& value) override
     {
-        SigningStubPlugin::setCredentials(session, key, value);
-        if (value.view().empty())
-            throw std::runtime_error("the plugin cannot erase");
+        (void)SigningStubPlugin::doDepositPin(session, pin, value);
+        return !value.view().empty();
     }
 };
 
@@ -390,8 +746,8 @@ TEST_F(ScopedPinDepositLog, AnEraseThatFailsIsLogged)
     EraseRefusingPlugin plugin;
 
     const auto scope = [&] {
-        LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session,
-                                                    LibreSCRS::Secure::String{std::string_view{"1234"}}};
+        LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session, SigningStubPlugin::syntheticPin(),
+                                                    LibreSCRS::Secure::String{kPin}};
     };
     EXPECT_NO_THROW(scope());
 
@@ -411,8 +767,8 @@ TEST_F(ScopedPinDepositLog, ASinkThatThrowsDoesNotEscapeTheDestructor)
     EraseRefusingPlugin plugin;
 
     const auto scope = [&] {
-        LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session,
-                                                    LibreSCRS::Secure::String{std::string_view{"1234"}}};
+        LibreSCRS::Plugin::ScopedPinDeposit deposit{plugin, *session, SigningStubPlugin::syntheticPin(),
+                                                    LibreSCRS::Secure::String{kPin}};
     };
     EXPECT_NO_THROW(scope());
     EXPECT_EQ(plugin.events, (std::vector<std::string>{"pin:deposit", "pin:erase"}));

@@ -155,9 +155,9 @@ FamilyQuirks makePiv()
 }
 
 // Postal CA card profile: counter safety unverified (probeSafe stays
-// false). Key activation is issuer-tool-only; the derivation forwards
-// the guidance text below (display-only) while keeping
-// keyActivationPending/keyActivatable conservatively off — asserting a
+// false). Key activation is issuer-tool-only; the guidance text below is
+// published with every PIN-protected key of the family (display-only),
+// while no key is reported as waiting for activation — asserting a
 // deactivated key needs key/certificate state evidence no plugin reads
 // yet. The pkcs15 resolver maps this family from a hardware-captured
 // EF.TokenInfo manufacturerID — never from the label, which is holder

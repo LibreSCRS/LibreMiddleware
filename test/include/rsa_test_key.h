@@ -6,6 +6,8 @@
 // An RSA key pair with a self-signed certificate, standing in for a card's RSA
 // key in tests that need OpenSSL to sign and to check what came back.
 
+#include "test_certificate.h"
+
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 
 #include <openssl/crypto.h>
@@ -53,6 +55,23 @@ struct RsaTestKey
         return signature;
     }
 
+    /// @p plaintext encrypted to this key with PKCS#1 v1.5 padding: what a
+    /// sender hands the card's key to decrypt. Empty when OpenSSL refuses.
+    [[nodiscard]] std::vector<std::uint8_t> encryptPkcs1(std::span<const std::uint8_t> plaintext) const
+    {
+        LibreSCRS::Internal::Crypto::EvpPkeyCtxPtr ctx(EVP_PKEY_CTX_new(key.get(), nullptr));
+        std::size_t length = 0;
+        if (!ctx || EVP_PKEY_encrypt_init(ctx.get()) != 1 ||
+            EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING) != 1 ||
+            EVP_PKEY_encrypt(ctx.get(), nullptr, &length, plaintext.data(), plaintext.size()) != 1)
+            return {};
+        std::vector<std::uint8_t> ciphertext(length);
+        if (EVP_PKEY_encrypt(ctx.get(), ciphertext.data(), &length, plaintext.data(), plaintext.size()) != 1)
+            return {};
+        ciphertext.resize(length);
+        return ciphertext;
+    }
+
     /// Whether @p signature is this key's PKCS#1 v1.5 signature over @p message hashed with @p md.
     [[nodiscard]] bool verifies(const EVP_MD* md, std::span<const std::uint8_t> message,
                                 std::span<const std::uint8_t> signature) const
@@ -72,25 +91,28 @@ inline RsaTestKey makeRsaTestKey(const char* commonName = "RSA test key", long n
     k.key.reset(EVP_RSA_gen(2048));
     if (!k.key)
         throw std::runtime_error("EVP_RSA_gen failed");
-    LibreSCRS::Internal::Crypto::X509Ptr cert(X509_new());
-    if (!cert)
-        throw std::runtime_error("X509_new failed");
-    X509_set_version(cert.get(), 2);
-    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 1);
-    X509_gmtime_adj(X509_getm_notBefore(cert.get()), notBefore);
-    X509_gmtime_adj(X509_getm_notAfter(cert.get()), notAfter);
-    X509_NAME* name = X509_get_subject_name(cert.get());
-    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(commonName), -1, -1, 0);
-    X509_set_issuer_name(cert.get(), name);
-    if (X509_set_pubkey(cert.get(), k.key.get()) != 1 || X509_sign(cert.get(), k.key.get(), EVP_sha256()) <= 0)
-        throw std::runtime_error("certificate signing failed");
-    unsigned char* der = nullptr;
-    const int length = i2d_X509(cert.get(), &der);
-    if (length <= 0)
-        throw std::runtime_error("i2d_X509 failed");
-    k.certDer.assign(der, der + length);
-    OPENSSL_free(der);
+    k.certDer = selfSigned(k.key.get(), commonName, notBefore, notAfter);
     return k;
+}
+
+/// A message and @p key's PKCS#1 v1.5 SHA-256 signature over it that begins
+/// with exactly one zero byte: what a card that writes the signature as a
+/// number returns one byte short.
+struct LeadingZeroSignature
+{
+    std::vector<std::uint8_t> message;
+    std::vector<std::uint8_t> signature;
+};
+
+[[nodiscard]] inline LeadingZeroSignature leadingZeroSignature(const RsaTestKey& key)
+{
+    for (std::uint32_t i = 0; i < (1U << 16); ++i) {
+        std::vector<std::uint8_t> message{'m', static_cast<std::uint8_t>(i >> 8), static_cast<std::uint8_t>(i)};
+        auto signature = key.signPkcs1(EVP_sha256(), message);
+        if (!signature.empty() && signature.front() == 0x00 && signature[1] != 0x00)
+            return {std::move(message), std::move(signature)};
+    }
+    throw std::runtime_error("no signature with a leading zero byte");
 }
 
 } // namespace LibreSCRS::TestSupport

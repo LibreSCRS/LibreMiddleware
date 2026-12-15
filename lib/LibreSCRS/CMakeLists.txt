@@ -322,7 +322,7 @@ target_compile_definitions(LibreSCRS_Plugin PRIVATE LIBRESCRS_BUILDING LIBRESCRS
 # LIBRESCRS_INTERNAL_BUILD: sibling-consistent with SmartCard + Signing, so
 # future detail/ additions work without a CMake edit.
 target_link_libraries(LibreSCRS_Plugin
-    PUBLIC  LibreSCRS_Auth LibreSCRS_SmartCard LibreSCRS_Trust
+    PUBLIC  LibreSCRS_Auth LibreSCRS_SmartCard LibreSCRS_Trust LibreSCRS_Certificate
     PRIVATE $<BUILD_INTERFACE:CardPlugin_Impl>
 )
 target_compile_options(LibreSCRS_Plugin PRIVATE

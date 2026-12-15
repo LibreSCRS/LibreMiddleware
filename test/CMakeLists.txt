@@ -401,8 +401,14 @@ gtest_discover_tests(OidDatabaseTests)
 
 # ParsedCertificate public-API tests.
 add_executable(ParsedCertificateTests parsed_certificate_test.cpp)
-target_link_libraries(ParsedCertificateTests GTest::gtest_main LibreSCRS_Certificate)
+target_link_libraries(ParsedCertificateTests GTest::gtest_main LibreSCRS_Certificate OpenSSL_Crypto)
+# The key description is an internal header-only rule; the test reads it the
+# way the library does, and builds its keys with OpenSSL.
+target_include_directories(ParsedCertificateTests PRIVATE
+    ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
+    ${PROJECT_SOURCE_DIR}/test/include)
 target_compile_definitions(ParsedCertificateTests PRIVATE
+    LIBRESCRS_INTERNAL_BUILD
     LIBREMIDDLEWARE_TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/test/test-data")
 gtest_discover_tests(ParsedCertificateTests)
 
@@ -763,6 +769,8 @@ add_executable(PKCS15ParserTests pkcs15_parser_test.cpp)
 target_link_libraries(PKCS15ParserTests GTest::gtest_main PKCS15)
 target_include_directories(PKCS15ParserTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_compile_definitions(PKCS15ParserTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
 gtest_discover_tests(PKCS15ParserTests)
@@ -771,7 +779,7 @@ gtest_discover_tests(PKCS15ParserTests)
 # the plugin contract's fixed-width r||s, only when it verifies. No card I/O;
 # OpenSSL makes the keys and the signatures.
 add_executable(Pkcs15EcdsaSignatureTests pkcs15_ecdsa_signature_test.cpp)
-target_link_libraries(Pkcs15EcdsaSignatureTests PRIVATE GTest::gtest_main PKCS15 OpenSSL_Crypto)
+target_link_libraries(Pkcs15EcdsaSignatureTests PRIVATE GTest::gtest_main PKCS15 LibreSCRS::Plugin OpenSSL_Crypto)
 target_include_directories(Pkcs15EcdsaSignatureTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/LibreSCRS/include
@@ -930,6 +938,44 @@ if(LIBRESCRS_VENDOR_OPENSC)
         PROPERTIES LABELS "HARDWARE"
     )
 endif()
+
+# Key and certificate pairing against a real card. Reads keys, certificates
+# and PINs through the pkcs15 and opensc plugins of this build tree and
+# presents no PIN to the card; the hardware suites SKIP unless
+# LIBRESCRS_HW_PAIRING names a mode and a card is in a reader. The judges of
+# what was read also run on made-up readings (suite PairingJudge), which needs
+# no card and is therefore not a HARDWARE test.
+add_executable(Pkcs15PairingHwTest
+    pkcs15_pairing_hw_test.cpp
+)
+target_link_libraries(Pkcs15PairingHwTest PRIVATE
+    GTest::gtest_main
+    CardPlugin_Impl
+    LibreSCRS_SmartCard
+    LibreSCRS_SmartCard_RawDiagnostic
+    SmartCard_Impl
+    OpenSSL_Crypto
+)
+target_compile_definitions(Pkcs15PairingHwTest PRIVATE
+    PLUGIN_DIR="${LIBREMIDDLEWARE_PLUGIN_OUTPUT_DIR}"
+    LIBRESCRS_INTERNAL_BUILD
+)
+target_include_directories(Pkcs15PairingHwTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
+    ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+add_dependencies(Pkcs15PairingHwTest pkcs15-plugin)
+if(LIBRESCRS_VENDOR_OPENSC)
+    add_dependencies(Pkcs15PairingHwTest opensc-plugin)
+endif()
+gtest_discover_tests(Pkcs15PairingHwTest
+    TEST_FILTER "Pairing*Hw.*"
+    PROPERTIES LABELS "HARDWARE"
+)
+gtest_discover_tests(Pkcs15PairingHwTest
+    TEST_FILTER "PairingJudge.*"
+)
 
 # Downstream-patch presence guard for vendored OpenSC. Pure source-text
 # inspection: no card, no opensc-static link; safe to run on every build.
@@ -1801,10 +1847,12 @@ target_link_libraries(Pkcs15PinLifecycleTests PRIVATE
     # arms a seam of the session's connection: a test copy of the class
     LibreSCRS_SmartCard_RawDiagnostic
     SmartCard_Impl
+    OpenSSL_Crypto
 )
 target_include_directories(Pkcs15PinLifecycleTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
+    ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 target_compile_definitions(Pkcs15PinLifecycleTests PRIVATE
@@ -1814,11 +1862,12 @@ target_compile_definitions(Pkcs15PinLifecycleTests PRIVATE
 add_dependencies(Pkcs15PinLifecycleTests pkcs15-plugin)
 gtest_discover_tests(Pkcs15PinLifecycleTests)
 
-# Opensc-plugin changePIN selector-correctness tests (no hardware).
-# Same TU-compilation harness as OpenscPinLifecycleTests: drives the
-# plugin's change-dispatch seam with synthetic sc_pkcs15 auth objects and
+# Opensc-plugin changePIN tests: which PIN object a PIN id names (no
+# hardware). Same TU-compilation harness as OpenscPinLifecycleTests: drives
+# the plugin's change-dispatch seam with synthetic sc_pkcs15 auth objects and
 # injected driver entry points, so the addressed-object contract (and the
-# unknown-selector refusal) is asserted without any card I/O.
+# refusal of an id that names no single object) is asserted without any card
+# I/O.
 if(LIBRESCRS_VENDOR_OPENSC)
     add_executable(OpenscChangePinSelectorTests
         OpenscChangePinSelectorTests.cpp
@@ -1846,25 +1895,26 @@ if(LIBRESCRS_VENDOR_OPENSC)
     gtest_discover_tests(OpenscChangePinSelectorTests)
 endif()
 
-# Opensc-plugin user-PIN selection tests (no hardware). Same TU-compilation
-# harness: drives the plugin's verify/counter seams with synthetic
-# sc_pkcs15 objects and injected driver entry points, so the addressed-object
-# contract is asserted without any card I/O.
+# Opensc-plugin key and PIN identity tests (no hardware). Same
+# TU-compilation harness as OpenscPinLifecycleTests: the rules that name a
+# PIN, describe a key and pair a certificate with it run over synthetic
+# sc_pkcs15 objects, and the key table's two card reads are injected.
 if(LIBRESCRS_VENDOR_OPENSC)
-    add_executable(OpenscUserPinSelectionTests
-        OpenscUserPinSelectionTests.cpp
+    add_executable(OpenscKeyPairingTests
+        OpenscKeyPairingTests.cpp
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src/opensc_card_plugin.cpp
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src/opensc_reader_bridge.cpp
     )
-    target_include_directories(OpenscUserPinSelectionTests PRIVATE
+    target_include_directories(OpenscKeyPairingTests PRIVATE
         ${PROJECT_BINARY_DIR}/lib/opensc-plugin/generated
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src
         ${PROJECT_SOURCE_DIR}/lib/smartcard/src
         ${PROJECT_SOURCE_DIR}/lib/plugin/src
         ${PROJECT_SOURCE_DIR}/lib/pkcs15/src
         ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
     )
-    target_link_libraries(OpenscUserPinSelectionTests PRIVATE
+    target_link_libraries(OpenscKeyPairingTests PRIVATE
         GTest::gtest_main
         CardPlugin_Impl
         LibreSCRS_SmartCard
@@ -1872,17 +1922,16 @@ if(LIBRESCRS_VENDOR_OPENSC)
         opensc_plugin_static_with_deps
         OpenSSL_Crypto
     )
-    target_compile_definitions(OpenscUserPinSelectionTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
-    add_dependencies(OpenscUserPinSelectionTests opensc-plugin)
-    gtest_discover_tests(OpenscUserPinSelectionTests)
+    target_compile_definitions(OpenscKeyPairingTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+    add_dependencies(OpenscKeyPairingTests opensc-plugin)
+    gtest_discover_tests(OpenscKeyPairingTests)
 endif()
 
-# pkcs15-plugin changePIN selector-correctness tests (no hardware).
+# pkcs15-plugin PIN operation tests: which PIN a PIN id names (no hardware).
 # Same harness as Pkcs15PinLifecycleTests (plugin .so via the registry,
 # detached CardSession + injected PlainChannel, scripted transmit
 # filter); the scripted card additionally answers CHANGE REFERENCE DATA
-# so the default-PIN regression guard can observe the mutation on the
-# wire.
+# so a change that reaches the wire is seen.
 add_executable(Pkcs15ChangePinSelectorTests Pkcs15ChangePinSelectorTests.cpp)
 target_link_libraries(Pkcs15ChangePinSelectorTests PRIVATE
     GTest::gtest_main
@@ -1941,3 +1990,63 @@ target_compile_definitions(Pkcs15ProfileReadCensusTests PRIVATE
 )
 add_dependencies(Pkcs15ProfileReadCensusTests pkcs15-plugin)
 gtest_discover_tests(Pkcs15ProfileReadCensusTests)
+
+# The keys a PKCS#15 card describes and the certificates paired with them by
+# public key, through the plugin .so against the scripted card: what the
+# public key directory proves, and how each PIN is named.
+add_executable(Pkcs15KeyPairingTests
+    Pkcs15KeyPairingTests.cpp
+)
+target_link_libraries(Pkcs15KeyPairingTests PRIVATE
+    GTest::gtest_main
+    CardPlugin_Impl
+    PKCS15
+    LibreSCRS_SmartCard
+    LibreSCRS_SmartCard_TestHelpers
+    # arms a seam of the session's connection: a test copy of the class
+    LibreSCRS_SmartCard_RawDiagnostic
+    SmartCard_Impl
+    OpenSSL_Crypto
+)
+target_include_directories(Pkcs15KeyPairingTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
+    ${LibreMiddleware_SOURCE_DIR}/lib/SecureChannel/include
+    ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(Pkcs15KeyPairingTests PRIVATE
+    PLUGIN_DIR="${LIBREMIDDLEWARE_PLUGIN_OUTPUT_DIR}"
+    LIBRESCRS_INTERNAL_BUILD
+)
+add_dependencies(Pkcs15KeyPairingTests pkcs15-plugin)
+gtest_discover_tests(Pkcs15KeyPairingTests)
+
+# Signing with a key named by its identity and the PIN deposited for the PIN
+# that key names, through the plugin .so against a scripted card that signs.
+add_executable(Pkcs15SignByKeyIdTests
+    Pkcs15SignByKeyIdTests.cpp
+)
+target_link_libraries(Pkcs15SignByKeyIdTests PRIVATE
+    GTest::gtest_main
+    CardPlugin_Impl
+    LibreSCRS_SmartCard
+    LibreSCRS_SmartCard_TestHelpers
+    # arms a seam of the session's connection: a test copy of the class
+    LibreSCRS_SmartCard_RawDiagnostic
+    SmartCard_Impl
+    LibreSCRS::Secure
+    OpenSSL_Crypto
+)
+target_include_directories(Pkcs15SignByKeyIdTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
+    ${LibreMiddleware_SOURCE_DIR}/lib/SecureChannel/include
+    ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(Pkcs15SignByKeyIdTests PRIVATE
+    PLUGIN_DIR="${LIBREMIDDLEWARE_PLUGIN_OUTPUT_DIR}"
+    LIBRESCRS_INTERNAL_BUILD
+)
+add_dependencies(Pkcs15SignByKeyIdTests pkcs15-plugin)
+gtest_discover_tests(Pkcs15SignByKeyIdTests)

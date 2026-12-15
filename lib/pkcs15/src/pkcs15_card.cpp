@@ -4,7 +4,6 @@
 #include <smartcard/or_throw.h>
 #include "docp_parser.h"
 
-#include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 #include <LibreSCRS_internal/Hex.h>
 #include <LibreSCRS_internal/Trace.h>
 #include "pkcs15_card.h"
@@ -18,7 +17,6 @@
 #include <smartcard/secure_buffer.h>
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
-#include <openssl/x509.h>
 #include <openssl/rand.h>
 #include <array>
 #include <cstdio>
@@ -36,58 +34,6 @@ namespace pkcs15 {
 
 namespace {
 
-// Whether @p sig, from the card, is a signature of the key in @p certDer over
-// what @p scheme signs: PKCS#1 v1.5 over @p digestInfo, PSS over the hash of
-// @p rawData. Any other scheme, or a certificate that does not parse as an
-// RSA key, is not judged here (true).
-bool rsaSignatureVerifies(std::span<const uint8_t> certDer, SignScheme scheme, const std::vector<uint8_t>& digestInfo,
-                          const std::vector<uint8_t>& rawData, const std::vector<uint8_t>& sig)
-{
-    const EVP_MD* pssMd = nullptr;
-    switch (scheme) {
-    case SignScheme::RsaPkcs1:
-    case SignScheme::RsaSha1Pkcs1:
-    case SignScheme::RsaSha256Pkcs1:
-    case SignScheme::RsaSha384Pkcs1:
-    case SignScheme::RsaSha512Pkcs1:
-        break;
-    case SignScheme::RsaPssSha256:
-        pssMd = EVP_sha256();
-        break;
-    case SignScheme::RsaPssSha384:
-        pssMd = EVP_sha384();
-        break;
-    case SignScheme::RsaPssSha512:
-        pssMd = EVP_sha512();
-        break;
-    default:
-        return true;
-    }
-    const unsigned char* p = certDer.data();
-    LibreSCRS::Internal::Crypto::X509Ptr cert(d2i_X509(nullptr, &p, static_cast<long>(certDer.size())));
-    if (!cert)
-        return true;
-    EVP_PKEY* key = X509_get0_pubkey(cert.get());
-    if (key == nullptr || EVP_PKEY_get_base_id(key) != EVP_PKEY_RSA)
-        return true;
-    LibreSCRS::Internal::Crypto::EvpPkeyCtxPtr ctx(EVP_PKEY_CTX_new(key, nullptr));
-    if (!ctx || EVP_PKEY_verify_init(ctx.get()) != 1)
-        return false;
-    if (pssMd == nullptr) {
-        if (EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PADDING) != 1)
-            return false;
-        return EVP_PKEY_verify(ctx.get(), sig.data(), sig.size(), digestInfo.data(), digestInfo.size()) == 1;
-    }
-    unsigned char hash[EVP_MAX_MD_SIZE];
-    unsigned int hashLen = 0;
-    if (EVP_Digest(rawData.data(), rawData.size(), hash, &hashLen, pssMd, nullptr) != 1)
-        return false;
-    if (EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_PSS_PADDING) != 1 ||
-        EVP_PKEY_CTX_set_signature_md(ctx.get(), pssMd) != 1 ||
-        EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx.get(), RSA_PSS_SALTLEN_AUTO) != 1)
-        return false;
-    return EVP_PKEY_verify(ctx.get(), sig.data(), sig.size(), hash, hashLen) == 1;
-}
 // ISO 7816-4 READ BINARY short form: P1 bits 0–6 = offset high byte → max offset 32767.
 constexpr size_t MAX_FILE_SIZE = 32767;
 
@@ -504,13 +450,49 @@ PKCS15Profile PKCS15Card::readProfile()
 
 std::vector<uint8_t> PKCS15Card::readCertificate(const CertificateInfo& cert)
 {
-    if (!selectApplet())
+    lastCertificateStatus = 0x9000;
+    // A record that names no file names no certificate: nothing is asked.
+    if (cert.path.empty() || cert.path.size() % 2 != 0)
         return {};
 
-    if (!selectByPath(cert.path))
+    if (!selectApplet()) {
+        lastCertificateStatus = 0;
+        return {};
+    }
+
+    if (!selectByPath(cert.path)) {
+        lastCertificateStatus = lastFileStatus;
+        return {};
+    }
+
+    auto bytes = readSelectedFile();
+    if (bytes.empty())
+        lastCertificateStatus = lastFileStatus;
+    return bytes;
+}
+
+std::vector<uint8_t> PKCS15Card::readPublicKey(const PublicKeyInfo& key)
+{
+    lastPublicKeyStatus = 0x9000;
+    if (!key.value.empty())
+        return key.value;
+    if (key.path.empty())
         return {};
 
-    return readSelectedFile();
+    if (!selectApplet()) {
+        lastPublicKeyStatus = 0;
+        return {};
+    }
+
+    if (!selectByPath(key.path)) {
+        lastPublicKeyStatus = lastFileStatus;
+        return {};
+    }
+
+    auto bytes = readSelectedFile();
+    if (bytes.empty())
+        lastPublicKeyStatus = lastFileStatus;
+    return bytes;
 }
 
 int PKCS15Card::getPINTriesLeft(const PinInfo& pin)
@@ -822,9 +804,14 @@ std::vector<uint8_t> PKCS15Card::tryMsePso(uint8_t sigAlgo, const KeyRefInfo& ke
 
 std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_view pin, const PinInfo& pinInfo,
                                       const std::vector<uint8_t>& digestInfo, const std::vector<uint8_t>& rawData,
-                                      SignScheme scheme, std::span<const uint8_t> signerCertDer)
+                                      SignScheme scheme, const EcdsaRawCheck& accepts)
 {
     lastPinRefusal.reset();
+    lastSignatureRefused = false;
+    // Before the applet is selected: no PIN is presented for a signature
+    // that nothing would check.
+    if (!accepts)
+        throw std::invalid_argument("PKCS15: sign needs a signature check");
     auto pinData = encodePIN(pin, pinInfo);
     auto keyRef = resolveKeyRef(key);
     uint16_t sigLen = key.keySizeBits > 0 ? (key.keySizeBits / 8) : 256;
@@ -899,7 +886,7 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
         attempts.push_back({sig_algo::RSA_SHA256_PKCS1_IASECC, h});
         // Last: a card that hashes on card signs SHA-256 of h here, a
         // structurally valid signature over the wrong value -- which the
-        // certificate check below refuses.
+        // signature check below refuses.
         attempts.push_back({sig_algo::RSA_SHA256_PKCS1, h});
     } else if (scheme == SignScheme::RsaSha384Pkcs1) {
         auto h = computeHash(EVP_sha384(), rawData);
@@ -996,16 +983,22 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
         oidAttempts.push_back({kSigPssSha512, std::move(h)});
     }
 
-    // An RSA signature the card returns is checked with the certificate's
-    // public key before it is accepted: a card can "accept" an attempt it
-    // does not understand -- a hash-specific algorithm handed a hash hashes
-    // it again -- and answer a well-formed signature over the wrong value. A
-    // signature that does not verify is not returned; the next attempt is
-    // tried. Without a certificate nothing can be checked.
-    const auto verifies = [&](const std::vector<uint8_t>& sig) {
-        if (signerCertDer.empty())
+    // Every signature the card returns goes to the caller's judge before it
+    // is accepted: a card can "accept" an attempt it does not understand -- a
+    // hash-specific algorithm handed a hash hashes it again -- and answer a
+    // well-formed signature over the wrong value. A signature the judge
+    // refuses is not returned; the next attempt is tried.
+    // Whether the card answered a signature that the judge refused. It
+    // becomes signatureRefused() only where the ladder ends without a
+    // signature: a judge or a reader that throws has given no verdict.
+    bool refused = false;
+    const auto accepted = [&](const std::vector<uint8_t>& sig) {
+        if (sig.empty())
+            return false;
+        if (accepts(sig))
             return true;
-        return rsaSignatureVerifies(signerCertDer, scheme, digestInfo, rawData, sig);
+        refused = true;
+        return false;
     };
 
     auto tryAllAttempts = [&]() -> std::vector<uint8_t> {
@@ -1016,22 +1009,22 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
         // single-byte form.
         for (const auto& a : oidAttempts) {
             auto sig = tryMsePsoOid(a.oid, keyRef, a.psoData, sigLen, lastPsoSW);
-            if (!sig.empty() && verifies(sig))
+            if (accepted(sig))
                 return sig;
         }
         for (const auto& a : oidAttempts) {
             auto sig = tryMsePsoOid(a.oid, altKeyRef, a.psoData, sigLen, lastPsoSW);
-            if (!sig.empty() && verifies(sig))
+            if (accepted(sig))
                 return sig;
         }
         for (const auto& a : attempts) {
             auto sig = tryMsePso(a.sigAlgo, keyRef, a.psoData, sigLen, lastPsoSW);
-            if (!sig.empty() && verifies(sig))
+            if (accepted(sig))
                 return sig;
         }
         for (const auto& a : attempts) {
             auto sig = tryMsePso(a.sigAlgo, altKeyRef, a.psoData, sigLen, lastPsoSW);
-            if (!sig.empty() && verifies(sig))
+            if (accepted(sig))
                 return sig;
         }
         return {};
@@ -1087,6 +1080,7 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
         }
     }
 
+    lastSignatureRefused = refused;
     throw std::runtime_error("PKCS15: all signing attempts failed");
 }
 
@@ -1140,8 +1134,11 @@ std::vector<uint8_t> PKCS15Card::extractRawHash(const std::vector<uint8_t>& dige
 bool PKCS15Card::selectByPath(std::span<const uint8_t> path, uint8_t selectP2)
 {
     const bool trace = LibreSCRS::Internal::signTraceOn();
-    if (path.empty() || path.size() % 2 != 0)
+    lastFileStatus = 0x9000;
+    if (path.empty() || path.size() % 2 != 0) {
+        lastFileStatus = 0;
         return false;
+    }
 
     uint8_t p2 = (selectP2 != 0x00) ? selectP2 : fileSelectP2;
 
@@ -1177,6 +1174,7 @@ bool PKCS15Card::selectByPath(std::span<const uint8_t> path, uint8_t selectP2)
                 continue;
             }
         }
+        lastFileStatus = resp.statusWord();
         return false;
     }
     return true;
@@ -1186,6 +1184,7 @@ std::vector<uint8_t> PKCS15Card::readSelectedFile()
 {
     std::vector<uint8_t> result;
     size_t offset = 0;
+    lastFileStatus = 0x9000;
 
     while (true) {
         auto resp = LibreSCRS::SmartCard::Internal::orThrow(
@@ -1196,8 +1195,11 @@ std::vector<uint8_t> PKCS15Card::readSelectedFile()
         // 6282 = standard EOF; 6A86 = some tokens signal EOF this way
         bool isEof = resp.statusWord() == 0x6282 || (resp.statusWord() == 0x6A86 && !result.empty());
 
-        if (resp.data.empty() || (!resp.isSuccess() && !isEof))
+        if (resp.data.empty() || (!resp.isSuccess() && !isEof)) {
+            if (!resp.isSuccess() && !isEof)
+                lastFileStatus = resp.statusWord();
             break;
+        }
 
         result.insert(result.end(), resp.data.begin(), resp.data.end());
         offset += resp.data.size();

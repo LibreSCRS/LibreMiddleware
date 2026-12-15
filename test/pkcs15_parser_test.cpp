@@ -10,6 +10,8 @@
 #include "fixtures/rs_eid_ec_prkdf_20260903.h"
 #include "pkcs15_test_vectors.h"
 
+#include "ScriptedPkcs15Card.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -21,6 +23,7 @@
 
 using namespace pkcs15;
 using namespace pkcs15::test_vectors;
+using LibreSCRS::TestSupport::derTlv;
 
 // =============================================================================
 // parseODF tests
@@ -452,23 +455,16 @@ TEST(ParsePrKDF, AbsentUserConsentIsZero)
 
 namespace {
 
-std::vector<uint8_t> tlv(uint8_t tag, const std::vector<uint8_t>& content)
-{
-    std::vector<uint8_t> out{tag, static_cast<uint8_t>(content.size())};
-    out.insert(out.end(), content.begin(), content.end());
-    return out;
-}
-
 // One RSA PrKDF record -- id 01, key file 3F00/4410 -- around the given
 // CommonObjectAttributes content, so each test varies only that member.
 std::vector<uint8_t> rsaKeyWithCommonObjectAttributes(const std::vector<uint8_t>& commonObjectAttributes)
 {
-    std::vector<uint8_t> body = tlv(0x30, commonObjectAttributes);
+    std::vector<uint8_t> body = derTlv(0x30, commonObjectAttributes);
     const std::vector<uint8_t> rest = {0x30, 0x03, 0x04, 0x01, 0x01,                               // id 01
                                        0xA1, 0x0C, 0x30, 0x0A, 0x30, 0x08, 0x04, 0x04, 0x3F, 0x00, // path
                                        0x44, 0x10, 0x02, 0x00};
     body.insert(body.end(), rest.begin(), rest.end());
-    return tlv(0x30, body);
+    return derTlv(0x30, body);
 }
 
 // CommonObjectAttributes content: label "KEY" followed by @p tail.
@@ -597,15 +593,15 @@ namespace {
 std::vector<uint8_t> ecKeyRecord(uint8_t keyReference, const std::vector<uint8_t>& usageBits)
 {
     std::vector<uint8_t> keyAttributes = {0x04, 0x01, 0x01};
-    const auto usage = tlv(0x03, usageBits);
+    const auto usage = derTlv(0x03, usageBits);
     keyAttributes.insert(keyAttributes.end(), usage.begin(), usage.end());
     keyAttributes.insert(keyAttributes.end(), {0x02, 0x01, keyReference});
 
-    std::vector<uint8_t> body = tlv(0x30, {0x0C, 0x03, 0x4B, 0x45, 0x59}); // label "KEY"
-    const auto attributes = tlv(0x30, keyAttributes);
+    std::vector<uint8_t> body = derTlv(0x30, {0x0C, 0x03, 0x4B, 0x45, 0x59}); // label "KEY"
+    const auto attributes = derTlv(0x30, keyAttributes);
     body.insert(body.end(), attributes.begin(), attributes.end());
     body.insert(body.end(), {0xA1, 0x0A, 0x30, 0x08, 0x30, 0x06, 0x04, 0x04, 0x3F, 0x00, 0x50, 0x15});
-    return tlv(0xA0, body);
+    return derTlv(0xA0, body);
 }
 
 } // namespace
@@ -742,6 +738,9 @@ TEST(ParsePuKDF, KeepsAnEcPublicKeyRecord)
                                                 0xFC, 0x10, 0xD8, 0x0F}));
     EXPECT_EQ(keys[0].keyReference, 0x47);
     EXPECT_EQ(keys[0].path, (std::vector<uint8_t>{0x3F, 0x00, 0x50, 0x15, 0x44, 0x0D}));
+    // The scanned record carries neither a keyInfo nor the key itself.
+    EXPECT_TRUE(keys[0].ecParameters.empty());
+    EXPECT_TRUE(keys[0].value.empty());
 }
 
 // The pairing has to hold across the two directories, since that is what the
@@ -760,6 +759,226 @@ TEST(ParsePuKDF, PublicAndPrivateRecordsShareTheirIdentifier)
 TEST(ParsePuKDF, EmptyInput)
 {
     EXPECT_TRUE(parsePuKDF({}).empty());
+}
+
+namespace {
+
+using LibreSCRS::TestSupport::joined;
+using LibreSCRS::TestSupport::PublicKeyAtPath;
+using LibreSCRS::TestSupport::PublicKeyInRecord;
+using LibreSCRS::TestSupport::publicKeyRecord;
+using LibreSCRS::TestSupport::rsaPublicKeyRecord;
+
+// ECParameters naming prime256v1 (1.2.840.10045.3.1.7).
+const std::vector<uint8_t> kPrime256v1 = {0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
+// ECParameters naming secp384r1 (1.3.132.0.34).
+const std::vector<uint8_t> kSecp384r1 = {0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22};
+
+// An uncompressed P-256 ECPoint, as the OCTET STRING a record carries. The
+// coordinates are a byte pattern: the parser lifts the bytes, it does not
+// check the point.
+std::vector<uint8_t> ecPointOctetString()
+{
+    std::vector<uint8_t> point = {0x04};
+    for (uint8_t i = 1; i <= 64; ++i)
+        point.push_back(i);
+    return derTlv(0x04, point);
+}
+
+// The same point as a SubjectPublicKeyInfo: id-ecPublicKey on prime256v1.
+std::vector<uint8_t> ecSpki()
+{
+    std::vector<uint8_t> bits = {0x00, 0x04};
+    for (uint8_t i = 1; i <= 64; ++i)
+        bits.push_back(i);
+    const std::vector<uint8_t> idEcPublicKey = {0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};
+    return derTlv(0x30, joined({derTlv(0x30, joined({idEcPublicKey, kPrime256v1})), derTlv(0x03, bits)}));
+}
+
+} // namespace
+
+// The curve of an EC key the directory describes is in the record's keyInfo.
+// Without it a bare ECPoint cannot be turned into a key at all.
+TEST(ParsePuKDF, EcParametersComeFromTheKeyInfo)
+{
+    const std::vector<uint8_t> path = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0D};
+
+    const auto keys = parsePuKDF(publicKeyRecord({0x01}, 0x47, PublicKeyAtPath{path}, kPrime256v1));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].keyType, KeyType::Ec);
+    EXPECT_EQ(keys[0].id, (std::vector<uint8_t>{0x01}));
+    EXPECT_EQ(keys[0].keyReference, 0x47);
+    EXPECT_EQ(keys[0].ecParameters, kPrime256v1);
+    EXPECT_EQ(keys[0].path, path);
+    EXPECT_TRUE(keys[0].value.empty());
+}
+
+// A record may carry the key itself instead of naming a file. The value is
+// then lifted whole, and there is NO path: the first OCTET STRING under the
+// type attributes is the point, and reading it as a path would send a SELECT
+// for a file made of key bytes.
+TEST(ParsePuKDF, DirectValueIsLiftedAndLeavesNoPath)
+{
+    const auto point = ecPointOctetString();
+
+    const auto keys = parsePuKDF(publicKeyRecord({0x02}, 0x48, PublicKeyInRecord{point}, kPrime256v1));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].keyType, KeyType::Ec);
+    EXPECT_EQ(keys[0].id, (std::vector<uint8_t>{0x02}));
+    EXPECT_EQ(keys[0].keyReference, 0x48);
+    EXPECT_EQ(keys[0].value, point);
+    EXPECT_TRUE(keys[0].path.empty());
+    EXPECT_EQ(keys[0].ecParameters, kPrime256v1);
+}
+
+// A direct value that is itself a structure -- a SubjectPublicKeyInfo -- comes
+// back byte for byte, its own tag and length included.
+TEST(ParsePuKDF, DirectSubjectPublicKeyInfoIsLiftedWhole)
+{
+    const auto spki = ecSpki();
+
+    const auto keys = parsePuKDF(publicKeyRecord({0x03}, 0x49, PublicKeyInRecord{spki}));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].value, spki);
+    EXPECT_TRUE(keys[0].path.empty());
+    EXPECT_TRUE(keys[0].ecParameters.empty());
+}
+
+// Three records, three shapes: each keeps its own location and its own curve.
+TEST(ParsePuKDF, EachRecordKeepsItsOwnLocationAndParameters)
+{
+    const std::vector<uint8_t> firstPath = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0D};
+    const std::vector<uint8_t> thirdPath = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0E};
+    const auto point = ecPointOctetString();
+
+    const auto keys = parsePuKDF(joined({publicKeyRecord({0x01}, 0x47, PublicKeyAtPath{firstPath}, kPrime256v1),
+                                         publicKeyRecord({0x02}, 0x48, PublicKeyInRecord{point}, kSecp384r1),
+                                         publicKeyRecord({0x03}, 0x49, PublicKeyAtPath{thirdPath})}));
+
+    ASSERT_EQ(keys.size(), 3U);
+    EXPECT_EQ(keys[0].path, firstPath);
+    EXPECT_TRUE(keys[0].value.empty());
+    EXPECT_EQ(keys[0].ecParameters, kPrime256v1);
+    EXPECT_TRUE(keys[1].path.empty());
+    EXPECT_EQ(keys[1].value, point);
+    EXPECT_EQ(keys[1].ecParameters, kSecp384r1);
+    EXPECT_EQ(keys[2].path, thirdPath);
+    EXPECT_TRUE(keys[2].value.empty());
+    EXPECT_TRUE(keys[2].ecParameters.empty());
+}
+
+// An EC record has no modulusLength. A keyInfo that is a bare INTEGER -- a
+// reference to parameters kept elsewhere -- is not a key size, and names no
+// curve.
+TEST(ParsePuKDF, EcKeyInfoReferenceIsNotAKeySize)
+{
+    const std::vector<uint8_t> path = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0D};
+    const std::vector<uint8_t> reference = {0x02, 0x02, 0x01, 0x00}; // INTEGER 256
+
+    const auto keys =
+        parsePuKDF(LibreSCRS::TestSupport::publicKeyRecordAround(0xA0, {0x01}, 0x47, PublicKeyAtPath{path}, reference));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].keyType, KeyType::Ec);
+    EXPECT_EQ(keys[0].keySizeBits, 0);
+    EXPECT_TRUE(keys[0].ecParameters.empty());
+    EXPECT_EQ(keys[0].path, path);
+}
+
+// publicRSAKey: the untagged SEQUENCE, a path and the modulus length.
+TEST(ParsePuKDF, RsaRecordKeepsItsPathAndModulusLength)
+{
+    const std::vector<uint8_t> path = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0C};
+
+    const auto keys = parsePuKDF(rsaPublicKeyRecord({0x05}, 0x11, PublicKeyAtPath{path}, 2048));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].keyType, KeyType::Rsa);
+    EXPECT_EQ(keys[0].id, (std::vector<uint8_t>{0x05}));
+    EXPECT_EQ(keys[0].keyReference, 0x11);
+    EXPECT_EQ(keys[0].path, path);
+    EXPECT_EQ(keys[0].keySizeBits, 2048);
+    EXPECT_TRUE(keys[0].value.empty());
+    EXPECT_TRUE(keys[0].ecParameters.empty());
+}
+
+// An RSA record carrying the key: a raw RSAPublicKey { modulus, exponent }.
+// Its INTEGERs are the key, not the modulus length, and none of it is a path.
+TEST(ParsePuKDF, RsaDirectValueIsLiftedAndLeavesNoPath)
+{
+    std::vector<uint8_t> modulus = {0x00};
+    for (int i = 0; i < 128; ++i)
+        modulus.push_back(static_cast<uint8_t>(0x80 + i));
+    const auto rsaPublicKey = derTlv(0x30, joined({derTlv(0x02, modulus), {0x02, 0x03, 0x01, 0x00, 0x01}}));
+
+    const auto keys = parsePuKDF(rsaPublicKeyRecord({0x05}, 0x11, PublicKeyInRecord{rsaPublicKey}, 1024));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].keyType, KeyType::Rsa);
+    EXPECT_EQ(keys[0].value, rsaPublicKey);
+    EXPECT_TRUE(keys[0].path.empty());
+    EXPECT_EQ(keys[0].keySizeBits, 1024);
+    EXPECT_TRUE(keys[0].ecParameters.empty());
+}
+
+// A direct [0] is EXPLICIT: it wraps one element. One wrapping two is not a
+// value this reader will hand on as a key.
+TEST(ParsePuKDF, DirectValueOfSeveralElementsIsRefused)
+{
+    const auto point = ecPointOctetString();
+
+    const auto keys = parsePuKDF(publicKeyRecord({0x02}, 0x48, PublicKeyInRecord{joined({point, point})}, kPrime256v1));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_TRUE(keys[0].value.empty());
+    EXPECT_TRUE(keys[0].path.empty());
+    EXPECT_EQ(keys[0].ecParameters, kPrime256v1);
+}
+
+// A record whose type attributes say nothing usable is still a key the card
+// declares: it stays, with no location, and the records around it are read.
+TEST(ParsePuKDF, MalformedTypeAttributesLeaveNoLocationAndSpareTheNeighbours)
+{
+    const std::vector<uint8_t> firstPath = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0D};
+    const std::vector<uint8_t> lastPath = {0x3F, 0x00, 0x50, 0x15, 0x44, 0x0E};
+    const auto common = [](uint8_t id) {
+        return joined({derTlv(0x30, {0x0C, 0x03, 0x4B, 0x45, 0x59}), derTlv(0x30, {0x04, 0x01, id, 0x02, 0x01, id})});
+    };
+    // [1] with nothing in it.
+    const auto emptyTypeAttributes = derTlv(0xA0, joined({common(0x21), derTlv(0xA1, {})}));
+    // The attributes start with an INTEGER where the value belongs.
+    const auto noValue = derTlv(0xA0, joined({common(0x22), derTlv(0xA1, derTlv(0x30, {0x02, 0x01, 0x05}))}));
+
+    const auto keys =
+        parsePuKDF(joined({publicKeyRecord({0x01}, 0x47, PublicKeyAtPath{firstPath}, kPrime256v1), emptyTypeAttributes,
+                           noValue, publicKeyRecord({0x03}, 0x49, PublicKeyAtPath{lastPath}, kSecp384r1)}));
+
+    ASSERT_EQ(keys.size(), 4U);
+    EXPECT_EQ(keys[0].path, firstPath);
+    EXPECT_EQ(keys[0].ecParameters, kPrime256v1);
+    for (const std::size_t i : {std::size_t{1}, std::size_t{2}}) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(keys[i].id, (std::vector<uint8_t>{static_cast<uint8_t>(0x20 + i)}));
+        EXPECT_TRUE(keys[i].path.empty());
+        EXPECT_TRUE(keys[i].value.empty());
+        EXPECT_TRUE(keys[i].ecParameters.empty());
+        EXPECT_EQ(keys[i].keySizeBits, 0);
+    }
+    EXPECT_EQ(keys[3].path, lastPath);
+    EXPECT_EQ(keys[3].ecParameters, kSecp384r1);
+}
+
+// A key reference with its top bit set is a two-octet DER INTEGER.
+TEST(ParsePuKDF, KeyReferenceAboveSevenBitsIsRead)
+{
+    const auto keys = parsePuKDF(publicKeyRecord({0x01}, 0x92, PublicKeyAtPath{{0x3F, 0x00, 0x44, 0x0D}}, kPrime256v1));
+
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_EQ(keys[0].keyReference, 0x92);
+    EXPECT_EQ(keys[0].ecParameters, kPrime256v1);
 }
 
 // =============================================================================

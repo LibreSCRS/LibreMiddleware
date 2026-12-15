@@ -40,9 +40,12 @@
 #include <session_access.h>
 #include <LibreSCRS_internal/SecureChannel/PlainChannel.h>
 
+#include "ecdsa_signature.h"
 #include "pkcs15_card.h"
+#include "pkcs15_parser.h"
 
 #include "ec_test_key.h"
+#include "key_identity_helpers.h"
 #include "fixtures/appletsuitegen1_aodf_20260718.h"
 #include "pkcs15_test_vectors.h"
 #include "rsa_test_key.h"
@@ -57,6 +60,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -65,6 +69,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <new>
 #include <optional>
 #include <set>
 #include <span>
@@ -83,8 +88,17 @@ using LibreSCRS::SmartCard::detail::ChannelInjector;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
 using LibreSCRS::SmartCard::Testing::makeDetachedCardSession;
+using LibreSCRS::TestSupport::certificateRecord;
+using LibreSCRS::TestSupport::derTlv;
+using LibreSCRS::TestSupport::ecPrivateKeyRecord;
+using LibreSCRS::TestSupport::joined;
 using LibreSCRS::TestSupport::pkcs15Aid;
 using LibreSCRS::TestSupport::plainPinAodf;
+using LibreSCRS::TestSupport::PublicKeyAtPath;
+using LibreSCRS::TestSupport::publicKeyFile;
+using LibreSCRS::TestSupport::PublicKeyInRecord;
+using LibreSCRS::TestSupport::publicKeyRecord;
+using LibreSCRS::TestSupport::rsaKeyRecord;
 using LibreSCRS::TestSupport::ScriptedPkcs15Card;
 using LibreSCRS::TestSupport::tokenInfoWithLabel;
 
@@ -266,7 +280,8 @@ std::vector<std::uint8_t> oneCertCdf()
 // pairing in readCertificates resolves and doSign has a key to match. With
 // @p userConsent its CommonObjectAttributes carry userConsent INTEGER 1. Its
 // modulusLength is the empty INTEGER the census has always read unless
-// @p modulusBits is given: a signature needs it to pad the input.
+// @p modulusBits is given: a signature needs it to pad the input. Its usage
+// is sign.
 std::vector<std::uint8_t> onePrivateKeyPrkdf(bool userConsent = false, std::uint16_t modulusBits = 0)
 {
     // "KEY", protected by the PIN whose id is 01.
@@ -280,7 +295,8 @@ std::vector<std::uint8_t> onePrivateKeyPrkdf(bool userConsent = false, std::uint
     if (modulusBits != 0)
         rsaAttributes.insert(rsaAttributes.end(), {0x02, 0x02, static_cast<std::uint8_t>(modulusBits >> 8),
                                                    static_cast<std::uint8_t>(modulusBits & 0xFF)});
-    body.insert(body.end(), {0x30, 0x03, 0x04, 0x01, 0x01, // id 01
+    body.insert(body.end(), {0x30, 0x07, 0x04, 0x01, 0x01, // id 01
+                             0x03, 0x02, 0x05, 0x20,       // usage: sign
                              0xA1, static_cast<std::uint8_t>(rsaAttributes.size() + 2), 0x30,
                              static_cast<std::uint8_t>(rsaAttributes.size())});
     body.insert(body.end(), rsaAttributes.begin(), rsaAttributes.end());
@@ -483,12 +499,15 @@ TEST(Pkcs15ProfileReadCensus, GetPinListPerformsExactlyOneProfileRead)
     EXPECT_EQ(n, 1u);
 }
 
+// The census card's one PIN (plainPinAodf): reference 0x01, of the whole card.
+const LibreSCRS::Plugin::PinId kPlainPin{0x01, LibreSCRS::Plugin::PinScope::Global, {}};
+
 TEST(Pkcs15ProfileReadCensus, ChangePinPerformsExactlyOneProfileRead)
 {
     const auto n = profileReadsFor("Census Reader ChangePin", [](CardPlugin& p, CardSession& s) {
         LibreSCRS::Secure::String oldValue{std::string_view{"0000"}};
         LibreSCRS::Secure::String newValue{std::string_view{"1111"}};
-        (void)p.changePIN(s, "PIN", oldValue, newValue);
+        (void)p.changePIN(s, kPlainPin, oldValue, newValue);
     });
     EXPECT_EQ(n, 1u);
 }
@@ -498,7 +517,7 @@ TEST(Pkcs15ProfileReadCensus, ActivateTransportPinPerformsExactlyOneProfileRead)
     const auto n = profileReadsFor("Census Reader ActivateTransportPin", [](CardPlugin& p, CardSession& s) {
         LibreSCRS::Secure::String transport{std::string_view{"00000000"}};
         LibreSCRS::Secure::String newValue{std::string_view{"1111"}};
-        (void)p.activateTransportPin(s, "PIN", transport, newValue);
+        (void)p.activateTransportPin(s, kPlainPin, transport, newValue);
     });
     EXPECT_EQ(n, 1u);
 }
@@ -507,7 +526,7 @@ TEST(Pkcs15ProfileReadCensus, ActivateSigningKeyPerformsExactlyOneProfileRead)
 {
     const auto n = profileReadsFor("Census Reader ActivateSigningKey", [](CardPlugin& p, CardSession& s) {
         LibreSCRS::Secure::String signPin{std::string_view{"0000"}};
-        (void)p.activateSigningKey(s, signPin);
+        (void)p.activateSigningKey(s, LibreSCRS::Plugin::KeyId{}, signPin);
     });
     EXPECT_EQ(n, 1u);
 }
@@ -570,7 +589,50 @@ TEST(Pkcs15ProfileReadCensus, ClearCredentialsDropsTheCachedProfile)
 
 namespace {
 
+using LibreSCRS::Plugin::KeyData;
+using LibreSCRS::Plugin::KeyId;
+using LibreSCRS::Plugin::PinId;
+using LibreSCRS::TestSupport::describedKey;
+using LibreSCRS::TestSupport::keyIdOf;
+using LibreSCRS::TestSupport::leadingZeroSignature;
+
 const std::vector<std::uint8_t> kToBeSigned(20, 0x42);
+
+// A PIN name to deposit under on a card whose keys are never read: the
+// deposit is there, so it is not the missing deposit that stops a request.
+const PinId kAnyPin{0x01, LibreSCRS::Plugin::PinScope::Global, {}};
+
+// The one key the plugin describes on the card.
+KeyData soleKey(const CardPlugin& plugin, CardSession& session)
+{
+    const auto keys = plugin.readKeys(session);
+    EXPECT_EQ(keys.size(), 1U) << "rig regression: the card no longer has exactly one described key";
+    return keys.size() == 1 ? keys.front() : KeyData{};
+}
+
+// Deposits @p value for the PIN @p key names.
+void depositFor(CardPlugin& plugin, CardSession& session, const KeyData& key, std::string_view value)
+{
+    ASSERT_TRUE(key.pin.has_value()) << "rig regression: the key names no PIN";
+    EXPECT_TRUE(plugin.depositPin(session, *key.pin, LibreSCRS::Secure::String{value}));
+}
+
+// Deposits the rig's PIN for the PIN the card's one key names, and returns
+// that key's identity -- what a sign is then asked with.
+KeyId depositPin(CardPlugin& plugin, CardSession& session, std::string_view value = "1234")
+{
+    const auto key = soleKey(plugin, session);
+    depositFor(plugin, session, key, value);
+    return key.id;
+}
+
+// The PIN the card lists first, by the name the plugin publishes for it.
+PinId listedPin(const CardPlugin& plugin, CardSession& session)
+{
+    const auto pins = plugin.getPINList(session);
+    EXPECT_FALSE(pins.empty()) << "rig regression: the card lists no PIN";
+    return pins.empty() ? PinId{} : pins.front().id;
+}
 
 FakeCardRig makeSigningRig(const char* readerName, bool userConsent)
 {
@@ -605,12 +667,13 @@ TEST(Pkcs15PinRefusal, NoTriesLeftIsABlockedPin)
 }
 
 // ---------------------------------------------------------------------------
-// The card plugin's "pin" credential
+// The card plugin's PIN deposit
 // ---------------------------------------------------------------------------
 
-// An empty "pin" erases the signing PIN and nothing else. NotImplemented
-// would mean the whole session entry went -- the PACE requirement with it --
-// which is clearCredentials, not this.
+// An empty deposit erases that PIN's value and nothing else: the session
+// entry stays, and the PACE requirement with it. Were the entry gone -- which
+// is clearCredentials, not this -- the next sign would read the profile over
+// the plain channel instead of stopping at the tunnel it cannot open.
 TEST(Pkcs15PluginPinCredential, ErasingThePinKeepsThePaceRequirement)
 {
     auto rig = makeRig("AA Plugin Reader 0", true);
@@ -619,37 +682,16 @@ TEST(Pkcs15PluginPinCredential, ErasingThePinKeepsThePaceRequirement)
     ASSERT_NE(plugin, nullptr);
 
     plugin->setCredentials(*rig.session, "can", LibreSCRS::Secure::String{std::string_view{"123456"}});
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{});
+    ASSERT_TRUE(plugin->depositPin(*rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
+    ASSERT_TRUE(plugin->depositPin(*rig.session, kAnyPin, LibreSCRS::Secure::String{}));
 
-    const auto result = plugin->sign(*rig.session, 0x4410, kToBeSigned, LibreSCRS::Plugin::SignMechanism::RSA_SHA256);
+    auto result = plugin->sign(*rig.session, KeyId{}, kToBeSigned, LibreSCRS::Plugin::SignMechanism::RSA_SHA256);
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
-}
 
-TEST(Pkcs15PluginPinCredential, ErasedPinStopsTheNextSignBeforeTheCard)
-{
-    auto rig = makeRig("AA Plugin Reader 1", true);
-    CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
-    ASSERT_NE(plugin, nullptr);
-    plugin->setCredentials(*rig.session, "can", LibreSCRS::Secure::String{std::string_view{"123456"}});
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
-
-    // Control: with a PIN deposited, the sign goes to the card.
-    auto transactions = rig.card->transaction;
-    auto apdus = rig.card->log.size();
-    (void)plugin->sign(*rig.session, 0x4410, kToBeSigned, LibreSCRS::Plugin::SignMechanism::RSA_SHA256);
-    ASSERT_TRUE(rig.card->transaction > transactions || rig.card->log.size() > apdus)
-        << "rig regression: a deposited PIN no longer drives the sign to the card";
-
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{});
-    transactions = rig.card->transaction;
-    apdus = rig.card->log.size();
-    const auto result = plugin->sign(*rig.session, 0x4410, kToBeSigned, LibreSCRS::Plugin::SignMechanism::RSA_SHA256);
-
+    ASSERT_TRUE(plugin->depositPin(*rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
+    result = plugin->sign(*rig.session, KeyId{}, kToBeSigned, LibreSCRS::Plugin::SignMechanism::RSA_SHA256);
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
-    EXPECT_EQ(rig.card->transaction, transactions);
-    EXPECT_EQ(rig.card->log.size(), apdus) << "an erased PIN must stop the sign before anything reaches the card";
+    EXPECT_EQ(countProfileReads(rig.card->log), 0U) << "the profile was read without the tunnel the session requires";
 }
 
 // RSASSA-PSS, and any mechanism the plugin has no scheme for, is turned away
@@ -663,12 +705,12 @@ TEST(Pkcs15PluginSignMechanism, MechanismWithoutASchemeNeverReachesTheCard)
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
     plugin->setCredentials(*rig.session, "can", LibreSCRS::Secure::String{std::string_view{"123456"}});
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
+    ASSERT_TRUE(plugin->depositPin(*rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
 
     // Control: with this rig a mechanism the plugin signs goes to the card.
     auto transactions = rig.card->transaction;
     auto apdus = rig.card->log.size();
-    (void)plugin->sign(*rig.session, 0x4410, kToBeSigned, SignMechanism::RSA_SHA256);
+    (void)plugin->sign(*rig.session, KeyId{}, kToBeSigned, SignMechanism::RSA_SHA256);
     ASSERT_TRUE(rig.card->transaction > transactions || rig.card->log.size() > apdus)
         << "rig regression: a deposited PIN no longer drives the sign to the card";
 
@@ -687,7 +729,7 @@ TEST(Pkcs15PluginSignMechanism, MechanismWithoutASchemeNeverReachesTheCard)
         transactions = rig.card->transaction;
         apdus = rig.card->log.size();
         const auto result =
-            plugin->sign(*rig.session, 0x4410, std::vector<std::uint8_t>(c.inputBytes, 0xAB), c.mechanism);
+            plugin->sign(*rig.session, KeyId{}, std::vector<std::uint8_t>(c.inputBytes, 0xAB), c.mechanism);
 
         EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::NotImplemented);
         EXPECT_EQ(rig.card->transaction, transactions);
@@ -726,7 +768,7 @@ TEST(Pkcs15CardSignPin, RefusedPinIsPresentedOnceAndKeptForTheCaller)
 
         const auto mark = rig.card->log.size();
         EXPECT_THROW((void)card.sign(profile.privateKeys[0], "0000", profile.pins[0], kToBeSigned, kToBeSigned,
-                                     pkcs15::SignScheme::RsaPkcs1),
+                                     pkcs15::SignScheme::RsaPkcs1, [](std::span<const std::uint8_t>) { return true; }),
                      std::runtime_error);
         const auto& log = rig.card->log;
         EXPECT_EQ(std::count_if(log.begin() + static_cast<std::ptrdiff_t>(mark), log.end(), isVerifyWithPin), 1)
@@ -750,118 +792,168 @@ TEST(Pkcs15CardSignPin, RefusedPinIsPresentedOnceAndKeptForTheCaller)
 }
 
 // ---------------------------------------------------------------------------
-// The card plugin's CertificateData
-// ---------------------------------------------------------------------------
-
-TEST(Pkcs15PluginAlwaysAuthenticate, PerOperationKeyIsReportedInCertificateData)
-{
-    auto rig = makeRig("AA Plugin Reader 2", true);
-    CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
-    ASSERT_NE(plugin, nullptr);
-
-    const auto certs = plugin->readCertificates(*rig.session);
-    ASSERT_EQ(certs.size(), 1U);
-    EXPECT_TRUE(certs[0].alwaysAuthenticate);
-}
-
-TEST(Pkcs15PluginAlwaysAuthenticate, OrdinaryKeyIsReportedWithoutTheFlag)
-{
-    auto rig = makeRig("AA Plugin Reader 3", false);
-    CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
-    ASSERT_NE(plugin, nullptr);
-
-    const auto certs = plugin->readCertificates(*rig.session);
-    ASSERT_EQ(certs.size(), 1U);
-    EXPECT_FALSE(certs[0].alwaysAuthenticate);
-}
-
-// ---------------------------------------------------------------------------
-// The key handle readCertificates hands out and doSign resolves
+// The public key a public key directory record names
 // ---------------------------------------------------------------------------
 
 namespace {
 
-std::vector<std::uint8_t> derTlv(std::uint8_t tag, const std::vector<std::uint8_t>& content)
+constexpr std::uint16_t kKeyDf = 0x5015;
+constexpr std::uint16_t kPublicKeyFid = 0x440D;
+
+// The directory record of a key whose value is in the file 3F00/5015/440D.
+pkcs15::PublicKeyInfo publicKeyInFile()
 {
-    std::vector<std::uint8_t> out{tag, static_cast<std::uint8_t>(content.size())};
-    out.insert(out.end(), content.begin(), content.end());
-    return out;
+    const auto keys =
+        pkcs15::parsePuKDF(publicKeyRecord({0x01}, 0x47, PublicKeyAtPath{{0x3F, 0x00, 0x50, 0x15, 0x44, 0x0D}}));
+    if (keys.size() != 1)
+        throw std::logic_error("the public key record did not parse");
+    return keys[0];
 }
 
-std::vector<std::uint8_t> joined(std::initializer_list<std::vector<std::uint8_t>> parts)
+} // namespace
+
+// The file is read to its end, however little the card hands out per answer.
+TEST(Pkcs15CardReadPublicKey, ReturnsTheFileThePathNames)
 {
-    std::vector<std::uint8_t> out;
-    for (const auto& part : parts)
-        out.insert(out.end(), part.begin(), part.end());
-    return out;
+    auto rig = makeRig("Public Key Reader 0");
+    const auto spki = LibreSCRS::TestSupport::spkiOf(LibreSCRS::TestSupport::makeEcTestKey("P-256").certDer);
+    ASSERT_GT(spki.size(), 64U);
+    rig.card->selectableDfs.push_back(kKeyDf);
+    rig.card->files[kPublicKeyFid] = publicKeyFile(spki);
+    rig.card->perAnswer = 32;
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+
+    EXPECT_EQ(card.readPublicKey(publicKeyInFile()), spki);
 }
 
-// One [0] privateECKey record shaped like the Serbian eID's: no field size,
-// the key addressed by @p keyReference inside DF 3F00/@p df, usage
-// decrypt|sign|unwrap and -- with @p derive -- derive.
-std::vector<std::uint8_t> ecPrivateKeyRecord(std::uint8_t id, std::uint8_t keyReference, bool derive,
-                                             std::uint16_t df = 0x5015)
+// A record whose file the card does not have (6A82) is a key the directory
+// cannot show -- an empty answer, not an error.
+TEST(Pkcs15CardReadPublicKey, MissingFileIsEmpty)
 {
-    const std::vector<std::uint8_t> usage =
-        derive ? std::vector<std::uint8_t>{0x00, 0x64, 0x80} : std::vector<std::uint8_t>{0x00, 0x64};
-    const std::vector<std::uint8_t> path = {0x3F, 0x00, static_cast<std::uint8_t>(df >> 8),
-                                            static_cast<std::uint8_t>(df & 0xFF)};
-    return derTlv(0xA0,
-                  joined({derTlv(0x30, {0x0C, 0x03, 0x4B, 0x45, 0x59, 0x04, 0x01, 0x01}), // "KEY", authId 01
-                          derTlv(0x30, joined({derTlv(0x04, {id}), derTlv(0x03, usage), derTlv(0x02, {keyReference})})),
-                          derTlv(0xA1, derTlv(0x30, derTlv(0x30, derTlv(0x04, path))))}));
+    auto rig = makeRig("Public Key Reader 1");
+    rig.card->selectableDfs.push_back(kKeyDf);
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+
+    const auto mark = rig.card->log.size();
+    EXPECT_TRUE(card.readPublicKey(publicKeyInFile()).empty());
+
+    const auto& log = rig.card->log;
+    const auto asked =
+        std::any_of(log.begin() + static_cast<std::ptrdiff_t>(mark), log.end(), [](const APDUCommand& c) {
+            return c.ins == 0xA4 && c.data == std::vector<std::uint8_t>{0x44, 0x0D};
+        });
+    EXPECT_TRUE(asked) << "the card must have been asked for the file";
+    EXPECT_EQ(std::count_if(log.begin() + static_cast<std::ptrdiff_t>(mark), log.end(),
+                            [](const APDUCommand& c) { return c.ins == 0xB0; }),
+              0)
+        << "nothing is read after a failed SELECT";
 }
 
-// One EF.CDF record: certificate @p id ("Cert") stored at 3F00/@p fid.
-std::vector<std::uint8_t> certificateRecord(std::uint8_t id, std::uint16_t fid)
+// A reader failure is not "the card has no such key": it leaves as the
+// exception it is, so the caller cannot mistake it for an absent file.
+TEST(Pkcs15CardReadPublicKey, TransportFailureIsNotSwallowed)
 {
-    return derTlv(0x30, joined({derTlv(0x30, {0x0C, 0x04, 0x43, 0x65, 0x72, 0x74}), derTlv(0x30, derTlv(0x04, {id})),
-                                derTlv(0xA1, derTlv(0x30, derTlv(0x04, {0x3F, 0x00, static_cast<std::uint8_t>(fid >> 8),
-                                                                        static_cast<std::uint8_t>(fid & 0xFF)})))}));
+    auto rig = makeRig("Public Key Reader 2");
+    rig.card->selectableDfs.push_back(kKeyDf);
+    rig.card->files[kPublicKeyFid] = publicKeyFile(std::vector<std::uint8_t>(91, 0x5A));
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    conn.setTransmitFilter(
+        [card = rig.card](const APDUCommand& cmd) -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+            if (cmd.ins == 0xB0) {
+                return std::unexpected(LibreSCRS::SmartCard::TransportError{
+                    LibreSCRS::SmartCard::TransportError::Kind::NoCardPresent, "card removed"});
+            }
+            return (*card)(cmd);
+        });
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+
+    EXPECT_THROW((void)card.readPublicKey(publicKeyInFile()), std::runtime_error);
 }
+
+// A key written into the record needs no card: not one command is sent.
+TEST(Pkcs15CardReadPublicKey, DirectValueIsReturnedWithoutTouchingTheCard)
+{
+    auto rig = makeRig("Public Key Reader 3");
+    const auto spki = LibreSCRS::TestSupport::spkiOf(LibreSCRS::TestSupport::makeEcTestKey("P-256").certDer);
+    const auto keys = pkcs15::parsePuKDF(publicKeyRecord({0x01}, 0x47, PublicKeyInRecord{spki}));
+    ASSERT_EQ(keys.size(), 1U);
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+
+    const auto mark = rig.card->log.size();
+    EXPECT_EQ(card.readPublicKey(keys[0]), spki);
+    EXPECT_EQ(rig.card->log.size(), mark);
+}
+
+// A record that names neither a file nor a value has nothing to read: the
+// answer is empty and the card is not asked.
+TEST(Pkcs15CardReadPublicKey, RecordWithoutALocationSendsNothing)
+{
+    auto rig = makeRig("Public Key Reader 4");
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+    pkcs15::PublicKeyInfo key;
+    key.id = {0x01};
+    key.keyType = pkcs15::KeyType::Ec;
+
+    const auto mark = rig.card->log.size();
+    EXPECT_TRUE(card.readPublicKey(key).empty());
+    EXPECT_EQ(rig.card->log.size(), mark);
+}
+
+// ---------------------------------------------------------------------------
+// The card plugin's KeyData
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The census card with a real certificate over its one key, so the key has a
+// public key to be named by.
+FakeCardRig makeDescribedKeyRig(const char* readerName, bool userConsent)
+{
+    auto rig = makeSigningRig(readerName, userConsent);
+    rig.card->files[kCertFid] = LibreSCRS::TestSupport::makeRsaTestKey().certDer;
+    return rig;
+}
+
+} // namespace
+
+TEST(Pkcs15PluginAlwaysAuthenticate, PerOperationKeyIsReportedInKeyData)
+{
+    auto rig = makeDescribedKeyRig("AA Plugin Reader 2", true);
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    const auto keys = plugin->readKeys(*rig.session);
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_TRUE(keys[0].alwaysAuthenticate);
+}
+
+TEST(Pkcs15PluginAlwaysAuthenticate, OrdinaryKeyIsReportedWithoutTheFlag)
+{
+    auto rig = makeDescribedKeyRig("AA Plugin Reader 3", false);
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    const auto keys = plugin->readKeys(*rig.session);
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_FALSE(keys[0].alwaysAuthenticate);
+}
+
+namespace {
 
 constexpr std::uint16_t kSecondCertFid = 0x4411;
 
 } // namespace
-
-// Two EC keys in ONE DF, told apart only by their key references. A handle
-// taken from the path's last two bytes gave both 5015.
-TEST(Pkcs15PluginKeyHandle, KeysInOneDfGetTheirOwnHandles)
-{
-    auto rig = makeRig("Key Handle Reader 0");
-    rig.card->files[kPrkdfFid] = joined({ecPrivateKeyRecord(0x01, 0x47, false), ecPrivateKeyRecord(0x02, 0x48, false)});
-    rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
-    rig.card->files[kSecondCertFid] = certBlob();
-    CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
-    ASSERT_NE(plugin, nullptr);
-
-    const auto certs = plugin->readCertificates(*rig.session);
-
-    ASSERT_EQ(certs.size(), 2U);
-    ASSERT_TRUE(certs[0].keyFID.has_value());
-    ASSERT_TRUE(certs[1].keyFID.has_value());
-    EXPECT_EQ(*certs[0].keyFID, std::uint16_t{0x47});
-    EXPECT_EQ(*certs[1].keyFID, std::uint16_t{0x48});
-}
-
-// A key stored in its own file, without a reference, keeps the handle it has
-// always had: the file's id.
-TEST(Pkcs15PluginKeyHandle, KeyFileWithoutAReferenceKeepsItsPathHandle)
-{
-    auto rig = makeRig("Key Handle Reader 1");
-    CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
-    ASSERT_NE(plugin, nullptr);
-
-    const auto certs = plugin->readCertificates(*rig.session);
-
-    ASSERT_EQ(certs.size(), 1U);
-    ASSERT_TRUE(certs[0].keyFID.has_value());
-    EXPECT_EQ(*certs[0].keyFID, std::uint16_t{0x4410});
-}
 
 // ---------------------------------------------------------------------------
 // ECDSA through the card plugin: the contract's fixed-width r || s
@@ -895,11 +987,6 @@ EcSigningRig makeEcSigningRig(const char* readerName, bool derive = false)
     r.rig.card->answersSigning = true;
     r.rig.card->psoReply = [key = r.key](const APDUCommand& cmd) { return key->signDer(cmd.data); };
     return r;
-}
-
-void depositPin(CardPlugin& plugin, CardSession& session)
-{
-    plugin.setCredentials(session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
 }
 
 bool isMseSet(const APDUCommand& cmd)
@@ -986,18 +1073,44 @@ std::optional<APDUCommand> lastPsoSince(const std::vector<APDUCommand>& log, std
 
 // canSignPss means "this plugin will make an RSASSA-PSS signature", and this
 // one makes none: an RSA key it signs PKCS#1 v1.5 with is still not offered.
-TEST(Pkcs15PluginRsa, NoCertificateIsOfferedForPss)
+TEST(Pkcs15PluginRsa, NoKeyIsOfferedForPss)
 {
     auto r = makeRsaSigningRig("RSA Reader PSS");
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
 
-    const auto certs = plugin->readCertificates(*r.rig.session);
+    const auto keys = plugin->readKeys(*r.rig.session);
 
-    ASSERT_FALSE(certs.empty()) << "rig regression: the RSA key's certificate is no longer listed";
-    for (const auto& cert : certs)
-        EXPECT_FALSE(cert.canSignPss) << cert.label;
+    ASSERT_FALSE(keys.empty()) << "rig regression: the RSA key is no longer described";
+    for (const auto& key : keys) {
+        EXPECT_TRUE(key.canSign) << key.label;
+        EXPECT_FALSE(key.canSignPss) << key.label;
+    }
+}
+
+// A key stored in its own file, without a reference, is described like any
+// other, and the card is told to sign with that file.
+TEST(Pkcs15PluginKeyAddressing, KeyFileWithoutAReferenceIsSelectedByItsFile)
+{
+    auto r = makeRsaSigningRig("Key Handle Reader 1");
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+    ASSERT_EQ(key, keyIdOf(r.key->certDer));
+
+    const auto digestInfo =
+        LibreSCRS::Internal::Crypto::digestInfoOf(LibreSCRS::Internal::Crypto::DigestInfoHash::Sha256, kMessage);
+    const auto result = plugin->sign(*r.rig.session, key, digestInfo, SignMechanism::RSA_PKCS);
+
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    const auto mse = lastMseSince(r.rig.card->log, 0);
+    ASSERT_TRUE(mse.has_value());
+    ASSERT_GE(mse->data.size(), 4U);
+    EXPECT_EQ(std::vector<std::uint8_t>(mse->data.end() - 4, mse->data.end()),
+              (std::vector<std::uint8_t>{0x81, 0x02, 0x00, 0x10}))
+        << "the key file's id, as a file reference";
 }
 
 // The caller's DigestInfo is signed as given, with no secure channel: a plain
@@ -1008,11 +1121,11 @@ TEST(Pkcs15PluginRsa, DigestInfoIsSignedWithoutPace)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    plugin->setCredentials(*r.rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
+    const auto key = depositPin(*plugin, *r.rig.session);
 
     const auto digestInfo =
         LibreSCRS::Internal::Crypto::digestInfoOf(LibreSCRS::Internal::Crypto::DigestInfoHash::Sha256, kMessage);
-    const auto result = plugin->sign(*r.rig.session, 0x4410, digestInfo, SignMechanism::RSA_PKCS);
+    const auto result = plugin->sign(*r.rig.session, key, digestInfo, SignMechanism::RSA_PKCS);
 
     ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
     EXPECT_TRUE(r.key->verifies(EVP_sha256(), kMessage, result.signature));
@@ -1028,10 +1141,10 @@ TEST(Pkcs15PluginRsa, RawMessageIsSignedOverEachHashWithoutPace)
         CardPluginService registry{pluginDir()};
         auto plugin = findPkcs15(registry);
         ASSERT_NE(plugin, nullptr);
-        plugin->setCredentials(*r.rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
+        const auto key = depositPin(*plugin, *r.rig.session);
         const auto mark = r.rig.card->log.size();
 
-        const auto result = plugin->sign(*r.rig.session, 0x4410, kMessage, c.mechanism);
+        const auto result = plugin->sign(*r.rig.session, key, kMessage, c.mechanism);
 
         ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
         EXPECT_TRUE(r.key->verifies(c.md(), kMessage, result.signature));
@@ -1052,10 +1165,10 @@ TEST(Pkcs15PluginRsa, HashOnCardCardGetsItsAlgorithmAndTheMessage)
         CardPluginService registry{pluginDir()};
         auto plugin = findPkcs15(registry);
         ASSERT_NE(plugin, nullptr);
-        plugin->setCredentials(*r.rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
+        const auto key = depositPin(*plugin, *r.rig.session);
         const auto mark = r.rig.card->log.size();
 
-        const auto result = plugin->sign(*r.rig.session, 0x4410, kMessage, c.mechanism);
+        const auto result = plugin->sign(*r.rig.session, key, kMessage, c.mechanism);
 
         ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
         EXPECT_TRUE(r.key->verifies(c.md(), kMessage, result.signature));
@@ -1077,16 +1190,13 @@ TEST(Pkcs15PluginRsa, SignatureThatDoesNotVerifyIsNeverReturned)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    plugin->setCredentials(*r.rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234"}});
+    const auto key = depositPin(*plugin, *r.rig.session);
     const std::vector<std::uint8_t> longMessage(300, 0x6D);
 
-    const auto result = plugin->sign(*r.rig.session, 0x4410, longMessage, SignMechanism::RSA_SHA256);
+    const auto result = plugin->sign(*r.rig.session, key, longMessage, SignMechanism::RSA_SHA256);
 
-    if (result.outcome == SignResultOutcome::Ok) {
-        EXPECT_TRUE(r.key->verifies(EVP_sha256(), longMessage, result.signature))
-            << "an Ok signature must be one over the message";
-    }
-    EXPECT_NE(result.outcome, SignResultOutcome::Ok) << "no attempt this card answers signs the message";
+    EXPECT_EQ(result.outcome, SignResultOutcome::KeyMismatch) << "no attempt this card answers signs the message";
+    EXPECT_TRUE(result.signature.empty());
 }
 
 // A card that answers ECDSA in DER and whose PrKDF records no field size:
@@ -1099,9 +1209,9 @@ TEST(Pkcs15PluginEcdsa, DerReplyComesBackAsFixedWidthRawSignature)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
     ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
     EXPECT_EQ(result.signature.size(), 96U);
@@ -1125,9 +1235,9 @@ TEST(Pkcs15PluginEcdsa, ShortIntegerIsLeftPadded)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
     ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
     ASSERT_EQ(result.signature.size(), 96U);
@@ -1144,9 +1254,9 @@ TEST(Pkcs15PluginEcdsa, RawReplyOfTheKeysWidthIsKept)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
     ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
     EXPECT_TRUE(r.key->verifiesRaw(kHash384, result.signature));
@@ -1162,32 +1272,36 @@ TEST(Pkcs15PluginEcdsa, AmbiguousReplyIsSettledByTheCertificate)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, chosen.hash, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, chosen.hash, SignMechanism::ECDSA_SHA384);
 
     ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
     EXPECT_NE(result.signature, chosen.der);
     EXPECT_TRUE(r.key->verifiesRaw(chosen.hash, result.signature));
 }
 
-TEST(Pkcs15PluginEcdsa, ReplyOfNeitherShapeIsAPluginError)
+// A reply that reads as no signature at all is a signature the key does not
+// verify: the judge refuses it like any other.
+TEST(Pkcs15PluginEcdsa, ReplyOfNeitherShapeIsRefused)
 {
     auto r = makeEcSigningRig("ECDSA Reader 4");
     r.rig.card->psoReply = [](const APDUCommand&) { return std::vector<std::uint8_t>(50, 0xA5); };
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
-    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_EQ(result.outcome, SignResultOutcome::KeyMismatch);
     EXPECT_TRUE(result.signature.empty());
 }
 
-// Without a readable EC certificate there is no width to sign with; the plugin
-// stops before the PIN reaches the card, so no try is spent.
+// A key whose certificate does not read as one, on a card with no public key
+// directory, has no public key the plugin can describe it by: it is not among
+// the card's keys, and a request under the identity its real certificate
+// would give it stops before the PIN reaches the card, so no try is spent.
 TEST(Pkcs15PluginEcdsa, NoCertificateWidthStopsBeforeThePin)
 {
     auto r = makeEcSigningRig("ECDSA Reader 5");
@@ -1195,9 +1309,12 @@ TEST(Pkcs15PluginEcdsa, NoCertificateWidthStopsBeforeThePin)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    EXPECT_TRUE(plugin->readKeys(*r.rig.session).empty());
+    // The card's PIN is deposited, so it is not a missing deposit that stops it.
+    ASSERT_TRUE(plugin->depositPin(*r.rig.session, listedPin(*plugin, *r.rig.session),
+                                   LibreSCRS::Secure::String{std::string_view{"1234"}}));
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, keyIdOf(r.key->certDer), kHash384, SignMechanism::ECDSA_SHA384);
 
     EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
     EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 0U);
@@ -1206,17 +1323,17 @@ TEST(Pkcs15PluginEcdsa, NoCertificateWidthStopsBeforeThePin)
 
 TEST(Pkcs15PluginEcdsa, RsaKeyRefusesAnEcdsaMechanism)
 {
-    auto rig = makeSigningRig("ECDSA Reader 6", false);
+    auto r = makeRsaSigningRig("ECDSA Reader 6");
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*rig.session, 0x4410, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
     EXPECT_EQ(result.outcome, SignResultOutcome::NotImplemented);
-    EXPECT_EQ(countSince(rig.card->log, 0, isVerifyWithPin), 0U) << "no PIN try spent";
-    EXPECT_EQ(countSince(rig.card->log, 0, isPso), 0U);
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 0U) << "no PIN try spent";
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 0U);
 }
 
 TEST(Pkcs15PluginEcdsa, WrongHashLengthNeverReachesTheCard)
@@ -1225,11 +1342,11 @@ TEST(Pkcs15PluginEcdsa, WrongHashLengthNeverReachesTheCard)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
     const auto apdus = r.rig.card->log.size();
 
     const auto result =
-        plugin->sign(*r.rig.session, 0x47, std::vector<std::uint8_t>(20, 0x01), SignMechanism::ECDSA_SHA384);
+        plugin->sign(*r.rig.session, key, std::vector<std::uint8_t>(20, 0x01), SignMechanism::ECDSA_SHA384);
 
     EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
     EXPECT_EQ(r.rig.card->log.size(), apdus);
@@ -1244,9 +1361,9 @@ TEST(Pkcs15PluginEcdsa, RefusedPinIsReportedAsPinIncorrect)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
     EXPECT_EQ(result.outcome, SignResultOutcome::PinIncorrect);
     EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 1U) << "a refused PIN is presented once";
@@ -1256,25 +1373,162 @@ TEST(Pkcs15PluginEcdsa, RefusedPinIsReportedAsPinIncorrect)
 TEST(Pkcs15PluginEcdsa, EachKeyInOneDfSignsWithItsOwnReference)
 {
     auto r = makeEcSigningRig("ECDSA Reader 9");
+    const auto second = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
     r.rig.card->files[kPrkdfFid] =
         joined({ecPrivateKeyRecord(0x01, 0x47, false), ecPrivateKeyRecord(0x02, 0x48, false)});
     r.rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
-    r.rig.card->files[kSecondCertFid] = r.key->certDer;
+    r.rig.card->files[kSecondCertFid] = second->certDer;
+    // The card signs with the key its last MANAGE SECURITY ENVIRONMENT chose.
+    r.rig.card->psoReply = [first = r.key, second, card = r.rig.card.get()](const APDUCommand& cmd) {
+        const auto mse = lastMseSince(card->log, 0);
+        const bool choseSecond = mse && !mse->data.empty() && mse->data.back() == 0x48;
+        return (choseSecond ? second : first)->signDer(cmd.data);
+    };
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    // Both keys name the card's one PIN.
+    depositFor(*plugin, *r.rig.session, describedKey(*plugin, *r.rig.session, keyIdOf(r.key->certDer)), "1234");
 
-    for (const std::uint8_t reference : {std::uint8_t{0x48}, std::uint8_t{0x47}}) {
-        SCOPED_TRACE(static_cast<int>(reference));
+    const struct
+    {
+        std::shared_ptr<const EcTestKey> key;
+        std::uint8_t reference;
+    } cases[] = {{second, 0x48}, {r.key, 0x47}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(static_cast<int>(c.reference));
         const auto mark = r.rig.card->log.size();
-        const auto result = plugin->sign(*r.rig.session, reference, kHash384, SignMechanism::ECDSA_SHA384);
+        const auto result =
+            plugin->sign(*r.rig.session, keyIdOf(c.key->certDer), kHash384, SignMechanism::ECDSA_SHA384);
         ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+        EXPECT_TRUE(c.key->verifiesRaw(kHash384, result.signature));
         const auto mse = lastMseSince(r.rig.card->log, mark);
         ASSERT_TRUE(mse.has_value());
         ASSERT_FALSE(mse->data.empty());
-        EXPECT_EQ(mse->data.back(), reference);
+        EXPECT_EQ(mse->data.back(), c.reference);
     }
+}
+
+// Two EC keys in ONE DF, told apart only by their key references: each is
+// described on its own, under its own public key, and each certificate names
+// its own key.
+TEST(Pkcs15PluginKeyAddressing, KeysInOneDfAreDescribedApart)
+{
+    auto r = makeEcSigningRig("Key Handle Reader 0");
+    const auto second = LibreSCRS::TestSupport::makeEcTestKey("P-384");
+    r.rig.card->files[kPrkdfFid] =
+        joined({ecPrivateKeyRecord(0x01, 0x47, false), ecPrivateKeyRecord(0x02, 0x48, false)});
+    r.rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
+    r.rig.card->files[kSecondCertFid] = second.certDer;
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    const auto keys = plugin->readKeys(*r.rig.session);
+    const auto certs = plugin->readCertificates(*r.rig.session);
+
+    ASSERT_EQ(keys.size(), 2U);
+    EXPECT_EQ(keys[0].id, keyIdOf(r.key->certDer));
+    EXPECT_EQ(keys[1].id, keyIdOf(second.certDer));
+    EXPECT_EQ(keys[0].cardId, (std::vector<std::uint8_t>{0x01}));
+    EXPECT_EQ(keys[1].cardId, (std::vector<std::uint8_t>{0x02}));
+    ASSERT_EQ(certs.size(), 2U);
+    EXPECT_EQ(certs[0].key, keys[0].id);
+    EXPECT_EQ(certs[1].key, keys[1].id);
+}
+
+// ---------------------------------------------------------------------------
+// The card's key usage decides whether a key signs at all
+// ---------------------------------------------------------------------------
+
+// A key the card lets decrypt and nothing else is described as one that does
+// not sign, and a request to sign with it stops at the session's own key
+// table: no transaction, no command, and the PIN deposited for it stays where
+// it was -- the card's other key, under the same PIN, then signs with it.
+TEST(Pkcs15PluginSignUsage, KeyWithoutASignBitIsRefusedWithoutTheCard)
+{
+    auto r = makeEcSigningRig("Sign Usage Reader 0");
+    const auto second = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
+    r.rig.card->files[kPrkdfFid] =
+        joined({LibreSCRS::TestSupport::ecPrivateKeyRecordWithUsage(0x01, 0x47, {0x01}, 0x5015, false,
+                                                                    LibreSCRS::TestSupport::kKeyUsageDecryptOnly),
+                ecPrivateKeyRecord(0x02, 0x48, false)});
+    r.rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
+    r.rig.card->files[kSecondCertFid] = second->certDer;
+    r.rig.card->psoReply = [second](const APDUCommand& cmd) { return second->signDer(cmd.data); };
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    const auto decryptOnly = describedKey(*plugin, *r.rig.session, keyIdOf(r.key->certDer));
+    const auto signing = describedKey(*plugin, *r.rig.session, keyIdOf(second->certDer));
+    EXPECT_FALSE(decryptOnly.canSign);
+    EXPECT_TRUE(signing.canSign);
+    ASSERT_EQ(decryptOnly.pin, signing.pin) << "rig: both keys name the card's one PIN";
+    depositFor(*plugin, *r.rig.session, decryptOnly, "1234");
+
+    const auto commands = r.rig.card->log.size();
+    const auto transactions = r.rig.card->transaction;
+    const auto refused = plugin->sign(*r.rig.session, decryptOnly.id, kHash384, SignMechanism::ECDSA_SHA384);
+
+    EXPECT_EQ(refused.outcome, SignResultOutcome::PluginError);
+    EXPECT_TRUE(refused.signature.empty());
+    EXPECT_EQ(r.rig.card->log.size(), commands) << "a command reached the card";
+    EXPECT_EQ(r.rig.card->transaction, transactions) << "a transaction was taken";
+
+    // The deposit is still there: nothing is deposited again.
+    const auto signedWith = plugin->sign(*r.rig.session, signing.id, kHash384, SignMechanism::ECDSA_SHA384);
+    ASSERT_EQ(signedWith.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(second->verifiesRaw(kHash384, signedWith.signature));
+    EXPECT_EQ(countSince(r.rig.card->log, commands, isVerifyWithPin), 1U);
+}
+
+// The same key on a session that has not read its keys yet: the card is read
+// to find the key, and that is all -- no PIN is presented, no key is chosen,
+// nothing is signed.
+TEST(Pkcs15PluginSignUsage, KeyWithoutASignBitIsRefusedBeforeItsPinOnAFreshSession)
+{
+    auto r = makeEcSigningRig("Sign Usage Reader 1");
+    r.rig.card->files[kPrkdfFid] = LibreSCRS::TestSupport::ecPrivateKeyRecordWithUsage(
+        0x01, 0x47, {0x01}, 0x5015, false, LibreSCRS::TestSupport::kKeyUsageDecryptOnly);
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    // The card's one PIN, by the name the plugin will give it: reference 01,
+    // not local.
+    ASSERT_TRUE(plugin->depositPin(*r.rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
+    ASSERT_TRUE(r.rig.card->log.empty()) << "rig: a deposit reads nothing";
+
+    const auto result = plugin->sign(*r.rig.session, keyIdOf(r.key->certDer), kHash384, SignMechanism::ECDSA_SHA384);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_FALSE(r.rig.card->log.empty()) << "control: the card was read to find the key";
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 0U);
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isMseSet), 0U);
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 0U);
+    // The key was found and the deposit is the one it names: with the usage
+    // aside nothing else stops it (KeyWithOnlyNonRepudiationSigns).
+    const auto key = soleKey(*plugin, *r.rig.session);
+    EXPECT_FALSE(key.canSign);
+    EXPECT_EQ(key.pin, kAnyPin);
+}
+
+// Control: nonRepudiation alone is a signing usage.
+TEST(Pkcs15PluginSignUsage, KeyWithOnlyNonRepudiationSigns)
+{
+    auto r = makeEcSigningRig("Sign Usage Reader 2");
+    r.rig.card->files[kPrkdfFid] = LibreSCRS::TestSupport::ecPrivateKeyRecordWithUsage(
+        0x01, 0x47, {0x01}, 0x5015, false, LibreSCRS::TestSupport::kKeyUsageNonRepudiationOnly);
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    ASSERT_TRUE(plugin->depositPin(*r.rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
+
+    const auto result = plugin->sign(*r.rig.session, keyIdOf(r.key->certDer), kHash384, SignMechanism::ECDSA_SHA384);
+
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_TRUE(r.key->verifiesRaw(kHash384, result.signature));
+    EXPECT_TRUE(soleKey(*plugin, *r.rig.session).canSign);
 }
 
 // Cards that write r and s at the full field width answer
@@ -1292,9 +1546,9 @@ TEST(Pkcs15PluginEcdsa, FixedWidthIntegersFromTheCardAreAccepted)
         CardPluginService registry{pluginDir()};
         auto plugin = findPkcs15(registry);
         ASSERT_NE(plugin, nullptr);
-        depositPin(*plugin, *r.rig.session);
+        const auto key = depositPin(*plugin, *r.rig.session);
 
-        const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+        const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
 
         ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
         EXPECT_EQ(result.signature.size(), 96U);
@@ -1302,55 +1556,40 @@ TEST(Pkcs15PluginEcdsa, FixedWidthIntegersFromTheCardAreAccepted)
     }
 }
 
-// Every signature is checked with the certificate's key before it leaves: a
-// well-formed signature by ANOTHER key is never returned, though the card
-// answered.
-TEST(Pkcs15PluginEcdsa, SignatureThatDoesNotVerifyIsAPluginError)
-{
-    auto r = makeEcSigningRig("ECDSA Reader 12");
-    const auto other = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
-    r.rig.card->psoReply = [other](const APDUCommand& cmd) { return other->signDer(cmd.data); };
-    CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
-    ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
-
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
-
-    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
-    EXPECT_TRUE(result.signature.empty());
-    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 1U) << "the card signed; the plugin refused what came back";
-}
-
 // Key references are local to a DF: two keys in two DFs may carry the same
-// one and so share a handle. Such a request names no single key; none is
-// guessed, and no PIN try is spent on it.
+// one and so share a handle -- and here the card describes both by one public
+// key, so they would share an identity too. Such an identity names no single
+// key: neither is described, none is guessed, and no PIN try is spent on it.
 TEST(Pkcs15PluginEcdsa, KeysSharingAHandleAreNeverGuessed)
 {
     auto r = makeEcSigningRig("ECDSA Reader 13");
     r.rig.card->files[kPrkdfFid] =
         joined({ecPrivateKeyRecord(0x01, 0x47, false), ecPrivateKeyRecord(0x02, 0x47, false, 0x5016)});
-    // Both keys have a readable certificate, so only the shared handle can
+    // Both keys have a readable certificate, so only the shared name can
     // stop the request: without the check either key would sign.
     r.rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
     r.rig.card->files[kSecondCertFid] = r.key->certDer;
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto shared = keyIdOf(r.key->certDer);
+    EXPECT_TRUE(plugin->readKeys(*r.rig.session).empty()) << "a public key two keys carry describes neither";
+    // The card's PIN is deposited, so it is not a missing deposit that stops it.
+    ASSERT_TRUE(plugin->depositPin(*r.rig.session, listedPin(*plugin, *r.rig.session),
+                                   LibreSCRS::Secure::String{std::string_view{"1234"}}));
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, kHash384, SignMechanism::ECDSA_SHA384);
+    const auto result = plugin->sign(*r.rig.session, shared, kHash384, SignMechanism::ECDSA_SHA384);
 
     EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
     EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 0U);
     EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 0U);
 
-    // The handle that doSign refuses is not handed out either: a host reads a
-    // disengaged keyFID as "verify-only", not as a key it may ask to sign.
+    // No certificate names a key either: a host reads a certificate without
+    // one as "verify-only", not as a key it may ask to sign.
     const auto certs = plugin->readCertificates(*r.rig.session);
     ASSERT_EQ(certs.size(), 2U);
     for (const auto& cert : certs)
-        EXPECT_FALSE(cert.keyFID.has_value());
+        EXPECT_FALSE(cert.key.has_value());
 }
 
 // A hash longer than the key's field -- SHA-512 with a P-384 key, a pair TLS
@@ -1370,9 +1609,9 @@ TEST(Pkcs15PluginEcdsa, HashLongerThanTheFieldReachesTheCardCut)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
 
-    const auto result = plugin->sign(*r.rig.session, 0x47, hash512, SignMechanism::ECDSA_SHA512);
+    const auto result = plugin->sign(*r.rig.session, key, hash512, SignMechanism::ECDSA_SHA512);
 
     std::optional<APDUCommand> pso;
     for (const auto& cmd : r.rig.card->log) {
@@ -1384,6 +1623,283 @@ TEST(Pkcs15PluginEcdsa, HashLongerThanTheFieldReachesTheCardCut)
         << "the card was sent " << pso->data.size() << " bytes";
     ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
     EXPECT_TRUE(r.key->verifiesRaw(hash512, result.signature));
+}
+
+// ---------------------------------------------------------------------------
+// The signature judge: nothing the named key does not verify leaves the plugin
+// ---------------------------------------------------------------------------
+
+// The card layer signs only under a judge: without one it refuses before the
+// applet is selected, so no PIN try is spent on a signature nobody checks.
+TEST(Pkcs15SignatureJudge, SignWithEmptyAcceptorThrowsBeforeVerify)
+{
+    auto rig = makeSigningRig("Judge Reader 0", false);
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+    const auto profile = card.readProfile();
+    ASSERT_FALSE(profile.privateKeys.empty());
+    ASSERT_FALSE(profile.pins.empty());
+    const auto mark = rig.card->log.size();
+
+    EXPECT_THROW((void)card.sign(profile.privateKeys[0], "1234", profile.pins[0], kToBeSigned, kToBeSigned,
+                                 pkcs15::SignScheme::RsaPkcs1, pkcs15::EcdsaRawCheck{}),
+                 std::invalid_argument);
+
+    EXPECT_EQ(rig.card->log.size(), mark) << "nothing reaches the card";
+    EXPECT_FALSE(card.signatureRefused());
+}
+
+// The accessor the plugin builds KeyMismatch from: set when the card answered
+// and the judge passed nothing, cleared by a signature the judge accepts.
+TEST(Pkcs15SignatureJudge, RefusalIsReportedOnlyWhenNoSignaturePassed)
+{
+    auto rig = makeSigningRig("Judge Reader 1", false);
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+    const auto profile = card.readProfile();
+    ASSERT_FALSE(profile.privateKeys.empty());
+    ASSERT_FALSE(profile.pins.empty());
+    const auto sign = [&](const pkcs15::EcdsaRawCheck& accepts) {
+        return card.sign(profile.privateKeys[0], "1234", profile.pins[0], kToBeSigned, kToBeSigned,
+                         pkcs15::SignScheme::RsaPkcs1, accepts);
+    };
+
+    EXPECT_THROW((void)sign([](std::span<const std::uint8_t>) { return false; }), std::runtime_error);
+    EXPECT_TRUE(card.signatureRefused());
+    EXPECT_FALSE(card.pinRefusal().has_value());
+
+    // The first answer is refused, the second accepted: a ladder that ends in
+    // an accepted signature reports no refusal.
+    int asked = 0;
+    const auto signature = sign([&asked](std::span<const std::uint8_t>) { return ++asked > 1; });
+    EXPECT_FALSE(signature.empty());
+    EXPECT_EQ(asked, 2);
+    EXPECT_FALSE(card.signatureRefused());
+
+    // A judge that throws after it refused has given no verdict.
+    asked = 0;
+    EXPECT_THROW((void)sign([&asked](std::span<const std::uint8_t>) -> bool {
+                     if (++asked > 1)
+                         throw std::bad_alloc();
+                     return false;
+                 }),
+                 std::bad_alloc);
+    EXPECT_EQ(asked, 2);
+    EXPECT_FALSE(card.signatureRefused());
+
+    // A refused PIN is not a refused signature.
+    EXPECT_THROW((void)card.sign(profile.privateKeys[0], "0000", profile.pins[0], kToBeSigned, kToBeSigned,
+                                 pkcs15::SignScheme::RsaPkcs1, [](std::span<const std::uint8_t>) { return false; }),
+                 std::runtime_error);
+    EXPECT_FALSE(card.signatureRefused());
+    EXPECT_TRUE(card.pinRefusal().has_value());
+}
+
+// A well-formed PKCS#1 signature made by a key other than the certificate's:
+// the card answered, and nothing is returned.
+TEST(Pkcs15SignatureJudge, SignRefusesRsaSignatureOfAnotherKey)
+{
+    auto r = makeRsaSigningRig("Judge Reader 2");
+    const auto other = LibreSCRS::TestSupport::makeRsaTestKey("another RSA key");
+    r.rig.card->rsaKey = &other;
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+
+    const auto result = plugin->sign(*r.rig.session, key, kMessage, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::KeyMismatch);
+    EXPECT_TRUE(result.signature.empty());
+    // What a mismatch costs the card, exactly: every form of the ladder under
+    // both strategies, and the PIN once per strategy. More is a regression.
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 20U) << "the card signed; the plugin refused what came back";
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 2U);
+}
+
+TEST(Pkcs15SignatureJudge, SignRefusesEcdsaSignatureOfAnotherKey)
+{
+    auto r = makeEcSigningRig("Judge Reader 3");
+    const auto other = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
+    r.rig.card->psoReply = [other](const APDUCommand& cmd) { return other->signDer(cmd.data); };
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::KeyMismatch);
+    EXPECT_TRUE(result.signature.empty());
+    // The judge sits in the ladder for ECDSA too: a refused answer is asked
+    // for again under the other key reference and the other strategy, with
+    // the PIN once per strategy. That is the whole cost; more is a regression.
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 4U) << "the card signed; the plugin refused what came back";
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isVerifyWithPin), 2U);
+}
+
+// The card answers a signature the key does not verify, and then the reader
+// fails before the ladder is through. Nothing was decided: the failure is the
+// reader's, and is not reported as a signature that does not verify.
+TEST(Pkcs15SignatureJudge, ReaderFailureAfterARefusedSignatureIsNotAKeyMismatch)
+{
+    auto r = makeEcSigningRig("Judge Reader 9");
+    const auto other = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
+    r.rig.card->psoReply = [other](const APDUCommand& cmd) { return other->signDer(cmd.data); };
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*r.rig.session);
+    // The second VERIFY carrying the PIN opens the second strategy: the reader goes there.
+    conn.setTransmitFilter([card = r.rig.card, verifies = 0](const APDUCommand& cmd) mutable
+                               -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+        if (isVerifyWithPin(cmd) && ++verifies == 2) {
+            return std::unexpected(LibreSCRS::SmartCard::TransportError{
+                LibreSCRS::SmartCard::TransportError::Kind::NoCardPresent, "card removed"});
+        }
+        return (*card)(cmd);
+    });
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+
+    const auto result = plugin->sign(*r.rig.session, key, kHash384, SignMechanism::ECDSA_SHA384);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_TRUE(result.signature.empty());
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 2U) << "rig: the first strategy was refused before the failure";
+}
+
+// The deposit of the key's PIN is erased while another PIN's stays: the next
+// sign finds nothing under the key's own PIN and stops there, before a
+// transaction and before any command. The deposit that is left is never the
+// one presented.
+TEST(Pkcs15PluginPinCredential, ErasedPinStopsTheNextSignBeforeTheCard)
+{
+    auto r = makeRsaSigningRig("AA Plugin Reader 1");
+    auto& rig = r.rig;
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = soleKey(*plugin, *rig.session);
+    ASSERT_TRUE(key.pin.has_value());
+    const PinId another{
+        static_cast<std::uint8_t>(key.pin->reference + 1), LibreSCRS::Plugin::PinScope::Df, {0x3F, 0x00}};
+    ASSERT_NE(another, *key.pin);
+    ASSERT_TRUE(plugin->depositPin(*rig.session, another, LibreSCRS::Secure::String{std::string_view{"1234"}}));
+    ASSERT_TRUE(plugin->depositPin(*rig.session, *key.pin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
+
+    // Control: with the key's PIN deposited, the sign goes to the card.
+    auto transactions = rig.card->transaction;
+    auto apdus = rig.card->log.size();
+    ASSERT_EQ(plugin->sign(*rig.session, key.id, kMessage, SignMechanism::RSA_SHA256).outcome, SignResultOutcome::Ok);
+    ASSERT_TRUE(rig.card->transaction > transactions && rig.card->log.size() > apdus)
+        << "rig regression: a deposited PIN no longer drives the sign to the card";
+
+    ASSERT_TRUE(plugin->depositPin(*rig.session, *key.pin, LibreSCRS::Secure::String{}));
+    transactions = rig.card->transaction;
+    apdus = rig.card->log.size();
+    const auto result = plugin->sign(*rig.session, key.id, kMessage, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_EQ(rig.card->transaction, transactions);
+    EXPECT_EQ(rig.card->log.size(), apdus) << "an erased PIN must stop the sign before anything reaches the card";
+}
+
+// A key whose certificate file does not hold a certificate, on a card with no
+// public key directory, is not among the keys the plugin describes: the
+// identity its real certificate would give it names no key, and a request
+// under it is turned away before the PIN is presented, though the card holds
+// the key and would sign.
+TEST(Pkcs15SignatureJudge, SignWithUnreadableCertificateIsRefused)
+{
+    auto r = makeRsaSigningRig("Judge Reader 5");
+    auto& rig = r.rig;
+    rig.card->files[kCertFid] = certBlob(); // not X.509
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    EXPECT_TRUE(plugin->readKeys(*rig.session).empty());
+    ASSERT_TRUE(plugin->depositPin(*rig.session, listedPin(*plugin, *rig.session),
+                                   LibreSCRS::Secure::String{std::string_view{"1234"}}));
+
+    const auto result = plugin->sign(*rig.session, keyIdOf(r.key->certDer), kMessage, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::PluginError);
+    EXPECT_EQ(countSince(rig.card->log, 0, isVerifyWithPin), 0U) << "no PIN try spent";
+    EXPECT_EQ(countSince(rig.card->log, 0, isPso), 0U);
+}
+
+// The first form the card answers is the key's signature over another value;
+// the ladder goes on, and the second form's answer is the one returned.
+TEST(Pkcs15SignatureJudge, LadderStillFindsTheSecondForm)
+{
+    auto r = makeRsaSigningRig("Judge Reader 6");
+    r.rig.card->rsaKey = nullptr; // scripted answers instead of the key's own
+    const std::vector<std::uint8_t> anotherMessage{'a', 'n', 'o', 't', 'h', 'e', 'r'};
+    const auto wrong = r.key->signPkcs1(EVP_sha256(), anotherMessage);
+    const auto right = r.key->signPkcs1(EVP_sha256(), kMessage);
+    ASSERT_FALSE(wrong.empty());
+    ASSERT_FALSE(right.empty());
+    r.rig.card->psoReply = [wrong, right, asked = 0](const APDUCommand&) mutable {
+        return asked++ == 0 ? wrong : right;
+    };
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+
+    const auto result = plugin->sign(*r.rig.session, key, kMessage, SignMechanism::RSA_SHA256);
+
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_EQ(result.signature, right);
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 2U);
+}
+
+// A card that writes the signature as a number drops its leading zero byte:
+// 255 bytes for a 2048-bit key. It is the same integer, so it leaves the
+// plugin at the modulus length, and verified.
+TEST(Pkcs15SignatureJudge, RsaReplyShorterThanTheModulusIsLeftPadded)
+{
+    auto r = makeRsaSigningRig("Judge Reader 7");
+    r.rig.card->rsaKey = nullptr;
+    const auto chosen = leadingZeroSignature(*r.key);
+    ASSERT_EQ(chosen.signature.size(), 256U);
+    const std::vector<std::uint8_t> shortReply(chosen.signature.begin() + 1, chosen.signature.end());
+    r.rig.card->psoReply = [shortReply](const APDUCommand&) { return shortReply; };
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+
+    const auto result = plugin->sign(*r.rig.session, key, chosen.message, SignMechanism::RSA_SHA256);
+
+    ASSERT_EQ(result.outcome, SignResultOutcome::Ok);
+    EXPECT_EQ(result.signature.size(), 256U);
+    EXPECT_EQ(result.signature, chosen.signature);
+    EXPECT_TRUE(r.key->verifies(EVP_sha256(), chosen.message, result.signature));
+    EXPECT_EQ(countSince(r.rig.card->log, 0, isPso), 1U) << "the first answer is the signature";
+}
+
+// A reply longer than the modulus is not that integer written out: refused,
+// though the bytes after its first are the key's signature.
+TEST(Pkcs15SignatureJudge, RsaReplyLongerThanTheModulusIsRefused)
+{
+    auto r = makeRsaSigningRig("Judge Reader 8");
+    r.rig.card->rsaKey = nullptr;
+    auto longReply = r.key->signPkcs1(EVP_sha256(), kMessage);
+    ASSERT_EQ(longReply.size(), 256U);
+    longReply.insert(longReply.begin(), std::uint8_t{0x00});
+    r.rig.card->psoReply = [longReply](const APDUCommand&) { return longReply; };
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = depositPin(*plugin, *r.rig.session);
+
+    const auto result = plugin->sign(*r.rig.session, key, kMessage, SignMechanism::RSA_SHA256);
+
+    EXPECT_EQ(result.outcome, SignResultOutcome::KeyMismatch);
+    EXPECT_TRUE(result.signature.empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,10 +1939,10 @@ TEST_F(Pkcs15PluginDerive, CardAllowsDeriveButThisPluginDoesNot)
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
 
-    const auto certs = plugin->readCertificates(*r.rig.session);
+    const auto keys = plugin->readKeys(*r.rig.session);
 
-    ASSERT_EQ(certs.size(), 1U);
-    EXPECT_FALSE(certs[0].canDerive);
+    ASSERT_EQ(keys.size(), 1U);
+    EXPECT_FALSE(keys[0].canDerive);
     EXPECT_EQ(linesMentioningKeyAgreement(), 1U);
 
     // A host resolves its key through readCertificates on every operation;
@@ -1448,12 +1964,12 @@ TEST_F(Pkcs15PluginDerive, EcdhIsNotImplemented)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    depositPin(*plugin, *r.rig.session);
+    const auto key = depositPin(*plugin, *r.rig.session);
     std::vector<std::uint8_t> point(97, 0x3C);
     point[0] = 0x04;
     const auto apdus = r.rig.card->log.size();
 
-    const auto result = plugin->decipher(*r.rig.session, 0x47, point, LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW);
+    const auto result = plugin->decipher(*r.rig.session, key, point, LibreSCRS::Plugin::DecipherMechanism::ECDH_RAW);
 
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::DecipherResultOutcome::NotImplemented);
     EXPECT_EQ(r.rig.card->log.size(), apdus);
@@ -1464,23 +1980,6 @@ TEST_F(Pkcs15PluginDerive, EcdhIsNotImplemented)
 // ---------------------------------------------------------------------------
 
 namespace {
-
-// One RSA private key record: object id @p id, protected by the PIN whose
-// object id is @p authId (none when empty), its file at 3F00/@p fid.
-std::vector<std::uint8_t> rsaKeyRecord(std::uint8_t id, std::vector<std::uint8_t> authId, std::uint16_t fid)
-{
-    std::vector<std::uint8_t> common = {0x0C, 0x03, 0x4B, 0x45, 0x59}; // "KEY"
-    if (!authId.empty()) {
-        const auto encoded = derTlv(0x04, authId);
-        common.insert(common.end(), encoded.begin(), encoded.end());
-    }
-    const std::vector<std::uint8_t> path = {0x3F, 0x00, static_cast<std::uint8_t>(fid >> 8),
-                                            static_cast<std::uint8_t>(fid & 0xFF)};
-    return derTlv(0x30,
-                  joined({derTlv(0x30, common), derTlv(0x30, derTlv(0x04, {id})),
-                          derTlv(0xA1, derTlv(0x30, joined({derTlv(0x30, joined({derTlv(0x04, path), {0x02, 0x00}})),
-                                                            {0x02, 0x02, 0x08, 0x00}})))}));
-}
 
 // The PIN reference of the one VERIFY carrying a PIN after @p mark.
 std::vector<std::uint8_t> verifyReferencesSince(const std::vector<APDUCommand>& log, std::size_t mark)
@@ -1493,9 +1992,26 @@ std::vector<std::uint8_t> verifyReferencesSince(const std::vector<APDUCommand>& 
     return refs;
 }
 
+// Three RSA keys, made once: key generation is the slow part of these rigs.
+const std::array<std::shared_ptr<const LibreSCRS::TestSupport::RsaTestKey>, 3>& twoPinRigKeys()
+{
+    static const std::array<std::shared_ptr<const LibreSCRS::TestSupport::RsaTestKey>, 3> keys{
+        std::make_shared<const LibreSCRS::TestSupport::RsaTestKey>(LibreSCRS::TestSupport::makeRsaTestKey("User key")),
+        std::make_shared<const LibreSCRS::TestSupport::RsaTestKey>(
+            LibreSCRS::TestSupport::makeRsaTestKey("Signature key")),
+        std::make_shared<const LibreSCRS::TestSupport::RsaTestKey>(
+            LibreSCRS::TestSupport::makeRsaTestKey("Key without a PIN")),
+    };
+    return keys;
+}
+
+constexpr std::uint16_t kThirdCertFid = 0x4412;
+
 // The hardware-scanned AppletSuiteGen1 AODF (User PIN id 06 ref 0x86,
 // Signature PIN id 22 ref 0x92) and a PrKDF of two keys, one protected by
-// each, plus a key that names no PIN.
+// each, plus a key that names no PIN. Each key has its own certificate, and
+// the card pads and signs the DigestInfo it is handed with the key whose PIN
+// was presented last.
 FakeCardRig makeTwoPinRig(const char* readerName)
 {
     auto rig = makeRig(readerName);
@@ -1503,9 +2019,23 @@ FakeCardRig makeTwoPinRig(const char* readerName)
     rig.card->files[kAodfFid] = std::vector<std::uint8_t>(aodf.begin(), aodf.end());
     rig.card->files[kPrkdfFid] = joined(
         {rsaKeyRecord(0x01, {0x06}, 0x4410), rsaKeyRecord(0x02, {0x22}, 0x4411), rsaKeyRecord(0x03, {}, 0x4412)});
+    const auto& keys = twoPinRigKeys();
+    rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid),
+                                       certificateRecord(0x03, kThirdCertFid)});
+    rig.card->files[kCertFid] = keys[0]->certDer;
+    rig.card->files[kSecondCertFid] = keys[1]->certDer;
+    rig.card->files[kThirdCertFid] = keys[2]->certDer;
     rig.card->selectableDfs.push_back(0x0DF5);
     rig.card->acceptedPins = {"123456"};
     rig.card->answersSigning = true;
+    rig.card->psoReply = [keys, card = rig.card.get()](const APDUCommand& cmd) {
+        std::uint8_t presented = 0;
+        for (const auto& sent : card->log) {
+            if (isVerifyWithPin(sent))
+                presented = sent.p2;
+        }
+        return keys[presented == 0x92 ? 1 : 0]->signPkcs1(nullptr, cmd.data);
+    };
     return rig;
 }
 
@@ -1521,35 +2051,52 @@ TEST(Pkcs15PluginKeyPin, EachKeyIsSignedWithThePinItNames)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"123456"}});
+    const auto& keys = twoPinRigKeys();
+    const auto userKey = describedKey(*plugin, *rig.session, keyIdOf(keys[0]->certDer));
+    const auto signatureKey = describedKey(*plugin, *rig.session, keyIdOf(keys[1]->certDer));
+    ASSERT_TRUE(userKey.pin.has_value());
+    ASSERT_TRUE(signatureKey.pin.has_value());
+    EXPECT_NE(*userKey.pin, *signatureKey.pin);
+    depositFor(*plugin, *rig.session, userKey, "123456");
+    depositFor(*plugin, *rig.session, signatureKey, "123456");
+
     const auto digestInfo =
         LibreSCRS::Internal::Crypto::digestInfoOf(LibreSCRS::Internal::Crypto::DigestInfoHash::Sha256, kToBeSigned);
-
     auto mark = rig.card->log.size();
-    (void)plugin->sign(*rig.session, 0x4410, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+    auto result = plugin->sign(*rig.session, userKey.id, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::Ok);
     EXPECT_EQ(verifyReferencesSince(rig.card->log, mark), (std::vector<std::uint8_t>{0x86}));
 
     mark = rig.card->log.size();
-    (void)plugin->sign(*rig.session, 0x4411, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+    result = plugin->sign(*rig.session, signatureKey.id, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::Ok);
     EXPECT_EQ(verifyReferencesSince(rig.card->log, mark), (std::vector<std::uint8_t>{0x92}));
 }
 
+// A key the card names no PIN for is described, and not signed with: this
+// plugin runs no private-key operation without a VERIFY, and guesses no PIN
+// for it though both of the card's PINs are deposited.
 TEST(Pkcs15PluginKeyPin, KeyThatNamesNoPinNeverReachesTheCard)
 {
     auto rig = makeTwoPinRig("Two PIN Reader 1");
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"123456"}});
+    const auto& keys = twoPinRigKeys();
+    depositFor(*plugin, *rig.session, describedKey(*plugin, *rig.session, keyIdOf(keys[0]->certDer)), "123456");
+    depositFor(*plugin, *rig.session, describedKey(*plugin, *rig.session, keyIdOf(keys[1]->certDer)), "123456");
+    const auto unprotected = describedKey(*plugin, *rig.session, keyIdOf(keys[2]->certDer));
+    EXPECT_FALSE(unprotected.pin.has_value());
+
     const auto digestInfo =
         LibreSCRS::Internal::Crypto::digestInfoOf(LibreSCRS::Internal::Crypto::DigestInfoHash::Sha256, kToBeSigned);
-
-    (void)plugin->readCertificates(*rig.session); // the profile is read; the count starts after it
     const auto mark = rig.card->log.size();
-    const auto result = plugin->sign(*rig.session, 0x4412, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+    const auto result =
+        plugin->sign(*rig.session, unprotected.id, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
 
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::PluginError);
     EXPECT_TRUE(verifyReferencesSince(rig.card->log, mark).empty()) << "no PIN is guessed for it";
+    EXPECT_EQ(rig.card->log.size(), mark) << "nothing reaches the card for it";
 }
 
 // A PIN longer than the AODF allows is refused before any VERIFY: the card's
@@ -1560,21 +2107,21 @@ TEST(Pkcs15PluginKeyPin, PinOfTheWrongLengthNeverReachesTheCard)
     CardPluginService registry{pluginDir()};
     auto plugin = findPkcs15(registry);
     ASSERT_NE(plugin, nullptr);
-    plugin->setCredentials(*rig.session, "pin", LibreSCRS::Secure::String{std::string_view{"1234567890123"}});
+    const auto userKey = describedKey(*plugin, *rig.session, keyIdOf(twoPinRigKeys()[0]->certDer));
+    depositFor(*plugin, *rig.session, userKey, "1234567890123");
+
     const auto digestInfo =
         LibreSCRS::Internal::Crypto::digestInfoOf(LibreSCRS::Internal::Crypto::DigestInfoHash::Sha256, kToBeSigned);
-
     const auto mark = rig.card->log.size();
-    const auto result = plugin->sign(*rig.session, 0x4410, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
+    const auto result = plugin->sign(*rig.session, userKey.id, digestInfo, LibreSCRS::Plugin::SignMechanism::RSA_PKCS);
 
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::SignResultOutcome::PinIncorrect);
     EXPECT_TRUE(verifyReferencesSince(rig.card->log, mark).empty());
 }
 
-// The PIN an operation without a named PIN uses is the one the PIN list shows
-// as the user PIN: a "PACE CAN" label without the CAN's shape is listed as a
-// user PIN, and is then the PIN a change with an empty selector addresses,
-// not one a label rule skips to.
+// A change names its PIN by the id the PIN list publishes: a "PACE CAN" label
+// without the CAN's shape is listed as a user PIN, and a change under that
+// entry's id addresses that PIN, not one a label rule skips to.
 TEST(Pkcs15PluginUserPin, ChangeAddressesTheUserPinTheListShows)
 {
     auto rig = makeRig("User PIN Reader 0");
@@ -1596,23 +2143,83 @@ TEST(Pkcs15PluginUserPin, ChangeAddressesTheUserPinTheListShows)
     ASSERT_NE(plugin, nullptr);
 
     const auto list = plugin->getPINList(*rig.session);
-    std::optional<std::uint8_t> listed;
+    std::optional<PinId> listed;
     for (const auto& entry : list) {
         if (entry.kind == LibreSCRS::Plugin::PinKind::UserPin &&
             entry.state != LibreSCRS::Plugin::PinState::Transport) {
-            listed = entry.reference;
+            listed = entry.id;
             break;
         }
     }
     ASSERT_TRUE(listed.has_value());
 
     const auto mark = rig.card->log.size();
-    (void)plugin->changePIN(*rig.session, "", LibreSCRS::Secure::String{std::string_view{"123456"}},
+    (void)plugin->changePIN(*rig.session, *listed, LibreSCRS::Secure::String{std::string_view{"123456"}},
                             LibreSCRS::Secure::String{std::string_view{"654321"}});
     std::vector<std::uint8_t> changed;
     for (std::size_t i = mark; i < rig.card->log.size(); ++i) {
         if (rig.card->log[i].ins == 0x24) // CHANGE REFERENCE DATA
             changed.push_back(rig.card->log[i].p2);
     }
-    EXPECT_EQ(changed, (std::vector<std::uint8_t>{*listed}));
+    EXPECT_EQ(changed, (std::vector<std::uint8_t>{listed->reference}));
+}
+
+// ---------------------------------------------------------------------------
+// Key activation names its key. An identity the card has no key for is
+// refused; a key the card does have is not one this plugin can activate, and
+// says so before its PIN is presented: neither a VERIFY nor an ACTIVATE
+// reaches the card either way.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+bool isActivate(const APDUCommand& cmd)
+{
+    return cmd.ins == 0x44;
+}
+
+void expectNoVerifyAndNoActivate(const std::vector<APDUCommand>& log)
+{
+    EXPECT_TRUE(std::none_of(log.begin(), log.end(), isVerifyWithPin)) << "a PIN was presented";
+    EXPECT_TRUE(std::none_of(log.begin(), log.end(), isActivate)) << "an ACTIVATE reached the card";
+}
+
+} // namespace
+
+TEST(Pkcs15PluginKeyActivation, UnknownKeyIdIsRefused)
+{
+    auto r = makeRsaSigningRig("Key Activation Reader 0");
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    ASSERT_EQ(soleKey(*plugin, *r.rig.session).id, keyIdOf(r.key->certDer));
+    KeyId unknown;
+    unknown.bytes.fill(0xEE);
+
+    const auto result =
+        plugin->activateSigningKey(*r.rig.session, unknown, LibreSCRS::Secure::String{std::string_view{"1234"}});
+
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
+    expectNoVerifyAndNoActivate(r.rig.card->log);
+}
+
+TEST(Pkcs15PluginKeyActivation, KnownKeyIsUnsupportedBeforeItsPinIsPresented)
+{
+    auto r = makeRsaSigningRig("Key Activation Reader 1");
+    // A family whose ACTIVATE form is known, and a PIN value the card would
+    // take: nothing but the key's own description stands between the request
+    // and the card.
+    r.rig.card->files[kEfTokenInfo] = tokenInfoWithLabel("SSCDv1 PACE MD");
+    CardPluginService registry{pluginDir()};
+    auto plugin = findPkcs15(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = soleKey(*plugin, *r.rig.session);
+    ASSERT_EQ(key.id, keyIdOf(r.key->certDer));
+    ASSERT_FALSE(key.activatable);
+
+    const auto result =
+        plugin->activateSigningKey(*r.rig.session, key.id, LibreSCRS::Secure::String{std::string_view{"1234"}});
+
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
+    expectNoVerifyAndNoActivate(r.rig.card->log);
 }

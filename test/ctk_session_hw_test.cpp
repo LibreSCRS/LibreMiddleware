@@ -510,7 +510,7 @@ std::expected<std::uint8_t, std::string> pinReadyToVerify(PluginSession& ps)
 {
     const auto pins = ps.plugin->getPINList(*ps.session);
     for (const auto& entry : pins)
-        record("pin label=\"" + entry.label + "\" ref=" + hex(std::span<const std::uint8_t>(&entry.reference, 1)) +
+        record("pin label=\"" + entry.label + "\" ref=" + hex(std::span<const std::uint8_t>(&entry.id.reference, 1)) +
                " retries=" + (entry.retriesLeft ? std::to_string(*entry.retriesLeft) : std::string("unknown")) +
                " state=" + std::to_string(static_cast<int>(entry.state)));
     if (pins.empty())
@@ -518,14 +518,14 @@ std::expected<std::uint8_t, std::string> pinReadyToVerify(PluginSession& ps)
     const auto& entry = pins.front();
     const long full = envLong("LIBRESCRS_HW_CTK_PIN_TRIES", 3);
     std::uint16_t sw = 0;
-    const auto tries = entry.retriesLeft ? entry.retriesLeft : pinTriesFromStatus(*ps.session, entry.reference, &sw);
+    const auto tries = entry.retriesLeft ? entry.retriesLeft : pinTriesFromStatus(*ps.session, entry.id.reference, &sw);
     if (!entry.retriesLeft)
-        record("pin-status ref=" + hex(std::span<const std::uint8_t>(&entry.reference, 1)) + " sw=" + hex4(sw));
+        record("pin-status ref=" + hex(std::span<const std::uint8_t>(&entry.id.reference, 1)) + " sw=" + hex4(sw));
     if (entry.state == LibreSCRS::Plugin::PinState::Blocked || !tries || *tries < full)
         return std::unexpected("PIN retry counter is not full (" +
                                (tries ? std::to_string(*tries) : std::string("unknown")) + " of " +
                                std::to_string(full) + "); refusing to present a PIN");
-    return entry.reference;
+    return entry.id.reference;
 }
 
 // Presents @p value to the PIN at @p reference through the card's PKCS#15
@@ -937,13 +937,17 @@ TEST_F(CtkSessionHardware, OpenScBridgeBindsAndSigns)
     start = Clock::now();
     const auto certs = ps->plugin->readCertificates(*ps->session);
     record("opensc certificates n=" + std::to_string(certs.size()) + " ms=" + fixed(msSince(start)));
+    const auto keys = ps->plugin->readKeys(*ps->session);
     const LibreSCRS::Plugin::CertificateData* signing = nullptr;
-    for (const auto& cert : certs)
-        if (cert.keyFID) {
+    const LibreSCRS::Plugin::KeyData* signingKey = nullptr;
+    for (const auto& cert : certs) {
+        signingKey = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, cert);
+        if (signingKey != nullptr) {
             signing = &cert;
             break;
         }
-    ASSERT_NE(signing, nullptr) << "no certificate carries a key reference";
+    }
+    ASSERT_NE(signing, nullptr) << "no certificate names a key a PIN protects";
 
     // The key type decides the mechanism and the digest.
     bool ec = false;
@@ -977,8 +981,9 @@ TEST_F(CtkSessionHardware, OpenScBridgeBindsAndSigns)
     }
 
     start = Clock::now();
-    ps->plugin->setCredentials(*ps->session, "pin", LibreSCRS::Secure::String{*envOpt("LIBRESCRS_TEST_PIN")});
-    const auto signedResult = ps->plugin->sign(*ps->session, *signing->keyFID, toSign, mechanism);
+    ASSERT_TRUE(ps->plugin->depositPin(*ps->session, *signingKey->pin,
+                                       LibreSCRS::Secure::String{*envOpt("LIBRESCRS_TEST_PIN")}));
+    const auto signedResult = ps->plugin->sign(*ps->session, signingKey->id, toSign, mechanism);
     record("opensc verify+sign ms=" + fixed(msSince(start)) + " key=" + (ec ? "ec" : "rsa") +
            " bits=" + std::to_string(bits) + " outcome=" + std::to_string(static_cast<int>(signedResult.outcome)) +
            " sig-bytes=" + std::to_string(signedResult.signature.size()));

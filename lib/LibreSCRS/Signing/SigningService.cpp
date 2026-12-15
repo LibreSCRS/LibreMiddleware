@@ -16,6 +16,7 @@
 #include <LibreSCRS/Auth/AuthRequirement.h>
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyData.h>
 #include <signing_service.h>
 #include <types.h>
 #include <LibreSCRS/Secure/Buffer.h>
@@ -42,13 +43,44 @@ namespace LibreSCRS::Signing {
 
 namespace {
 
-// The signer the caller chose among the certificates it read from the card:
-// the engine neither reads them again nor chooses again.
+// The signer the caller chose among the certificates and keys it read from
+// the card: the engine neither reads them again nor chooses again.
 struct SignerChoice
 {
     const LibreSCRS::Plugin::CertificateData& signer;
+    const LibreSCRS::Plugin::KeyData& signerKey;
     std::span<const LibreSCRS::Plugin::CertificateData> cardCerts;
 };
+
+// Why @p choice cannot sign @p request, when it cannot: asked before the PIN
+// is, so a request that names no usable key never prompts for one.
+std::optional<SigningResult> signerChoiceRefusal(const SigningRequest& request, const SignerChoice& choice)
+{
+    const auto refuse = [](const char* why) {
+        return SigningResult::invalidRequest(LibreSCRS::Auth::ErrorKeys::invalidRequest(), std::string{why});
+    };
+    if (!choice.signer.key)
+        return refuse("the chosen signer's certificate names no key");
+    if (*choice.signer.key != choice.signerKey.id)
+        return refuse("the chosen signer's certificate names another key than the signer key");
+    if (request.keyId() && *request.keyId() != choice.signerKey.id)
+        return refuse("the request names another key than the signer key");
+    if (choice.signerKey.protection == LibreSCRS::Plugin::KeyProtection::Unknown)
+        return refuse("how the signer key is protected is unknown");
+    // A PIN nobody names cannot be deposited: asking for its value is no use.
+    if (choice.signerKey.protection == LibreSCRS::Plugin::KeyProtection::Pin && !choice.signerKey.pin)
+        return refuse("the signer key is protected by a PIN the card does not name");
+    if (!choice.signerKey.canSign)
+        return refuse("the signer key does not sign");
+    // The names agreeing is not enough: the key inside the certificate must
+    // be the key given. Checked last, as the one check that decodes.
+    const auto certificateKey = LibreSCRS::Plugin::CanonicalPublicKey::fromCertificate(choice.signer.derBytes);
+    if (!certificateKey)
+        return refuse("the chosen signer's certificate carries no key a signature can be checked against");
+    if (certificateKey->id != choice.signerKey.id)
+        return refuse("the chosen signer's certificate carries another key than the signer key");
+    return std::nullopt;
+}
 
 // The key the engine signs with: the plugin on the caller's session, for the
 // signer @p choice names. No PKCS#11 module is loaded and no second
@@ -58,25 +90,16 @@ pluginSigningKey(const SigningRequest& request, const std::shared_ptr<const Libr
                  const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                  const LibreSCRS::Secure::Buffer& pin, const SignerChoice& choice)
 {
-    // A key id no PKCS#15 card can carry names no key: the request is
-    // malformed. The key re-checks it as its own invariant.
-    if (request.keyId().size() > libresign::PluginSigningKey::kMaxKeyIdLength) {
-        return std::unexpected(
-            SigningResult::invalidRequest(LibreSCRS::Auth::ErrorKeys::invalidRequest(),
-                                          std::string{"the key id is longer than a PKCS#15 identifier (255 bytes)"}));
-    }
-    if (!choice.signer.keyFID) {
-        return std::unexpected(SigningResult::invalidRequest(LibreSCRS::Auth::ErrorKeys::invalidRequest(),
-                                                             std::string{"the chosen signer carries no key handle"}));
-    }
+    // signerChoiceRefusal has passed; the key re-checks what it relies on as
+    // its own invariant.
     std::vector<std::vector<std::uint8_t>> chain;
     for (const auto& cert : choice.cardCerts) {
         if (!cert.derBytes.empty())
             chain.push_back(cert.derBytes);
     }
     try {
-        return std::make_unique<libresign::PluginSigningKey>(cardPlugin, session, choice.signer, pin, std::move(chain),
-                                                             request.keyId(), CancelToken{});
+        return std::make_unique<libresign::PluginSigningKey>(cardPlugin, session, choice.signer, choice.signerKey, pin,
+                                                             std::move(chain), request.keyId(), CancelToken{});
     } catch (const std::invalid_argument& e) {
         return std::unexpected(SigningResult::invalidRequest(LibreSCRS::Auth::ErrorKeys::invalidRequest(), e.what()));
     }
@@ -224,41 +247,50 @@ SigningService::Impl::runSignPipeline(const SigningRequest& request, const Auth:
                                       std::vector<std::uint8_t> document, std::string tsaUrl,
                                       const SignerChoice& choice) const
 {
+    if (auto refusal = signerChoiceRefusal(request, choice))
+        return {std::move(*refusal), {}};
+
     const Trust::TrustConfig& trustSnapshot = trustService->config();
 
-    // Collect the PIN via the host-supplied CredentialProvider.
-    auto authReq = Auth::AuthRequirement::forSigning();
+    // The PIN, from the host-supplied CredentialProvider -- asked only for a
+    // key a PIN protects. A key the card names no PIN for has nothing to
+    // deposit, so the holder is not asked; whether to ask follows from the
+    // key's protection alone, never from what a provider happened to return.
+    LibreSCRS::Secure::Buffer pinBuffer;
+    if (choice.signerKey.protection != LibreSCRS::Plugin::KeyProtection::None) {
+        auto authReq = Auth::AuthRequirement::forSigning();
 
-    auto credResult = credentialProvider(authReq);
-    if (credResult.status == Auth::CredentialResult::Status::UserCancelled) {
-        return {SigningResult::userCancelled(), {}};
+        auto credResult = credentialProvider(authReq);
+        if (credResult.status == Auth::CredentialResult::Status::UserCancelled) {
+            return {SigningResult::userCancelled(), {}};
+        }
+        if (credResult.status != Auth::CredentialResult::Status::Ok) {
+            // CredentialResult::userMessage is mandatory in 4.0 —
+            // collapse it into diagnosticDetail by preferring the defaultText.
+            // The structured LocalizedText is not passed through as the signing
+            // result's userMessage here because a provider-side error surfaces as
+            // SigningEngineError to the user anyway; the original message is
+            // logged but not user-presented.
+            const auto& lt = credResult.userMessage;
+            std::string diag = !lt.defaultText.empty()
+                                   ? lt.defaultText
+                                   : (!lt.key.empty() ? lt.key : std::string{"CredentialProvider reported error"});
+            return {SigningResult::signingEngineErrorDiagnosticOnly(std::move(diag)), {}};
+        }
+        const LibreSCRS::Secure::String* pinPtr = credResult.find("pin");
+        if (pinPtr == nullptr || pinPtr->empty()) {
+            return {SigningResult::invalidRequest(LocalizedText{"librescrs.signing.error.invalidRequest",
+                                                                "Signing request is missing required fields."},
+                                                  std::string{"CredentialProvider returned Ok but no pin field"}),
+                    {}};
+        }
+        // Go directly from Secure::String::view() into Secure::Buffer — no
+        // intermediate std::string to escape cleansing. Both the source
+        // Secure::String (owned by credResult.values) and this Secure::Buffer
+        // cleanse their storage on destruction; no manual OPENSSL_cleanse needed
+        // here.
+        pinBuffer = LibreSCRS::Secure::Buffer(pinPtr->view());
     }
-    if (credResult.status != Auth::CredentialResult::Status::Ok) {
-        // CredentialResult::userMessage is mandatory in 4.0 —
-        // collapse it into diagnosticDetail by preferring the defaultText.
-        // The structured LocalizedText is not passed through as the signing
-        // result's userMessage here because a provider-side error surfaces as
-        // SigningEngineError to the user anyway; the original message is
-        // logged but not user-presented.
-        const auto& lt = credResult.userMessage;
-        std::string diag = !lt.defaultText.empty()
-                               ? lt.defaultText
-                               : (!lt.key.empty() ? lt.key : std::string{"CredentialProvider reported error"});
-        return {SigningResult::signingEngineErrorDiagnosticOnly(std::move(diag)), {}};
-    }
-    const LibreSCRS::Secure::String* pinPtr = credResult.find("pin");
-    if (pinPtr == nullptr || pinPtr->empty()) {
-        return {SigningResult::invalidRequest(LocalizedText{"librescrs.signing.error.invalidRequest",
-                                                            "Signing request is missing required fields."},
-                                              std::string{"CredentialProvider returned Ok but no pin field"}),
-                {}};
-    }
-    // Go directly from Secure::String::view() into Secure::Buffer — no
-    // intermediate std::string to escape cleansing. Both the source
-    // Secure::String (owned by credResult.values) and this Secure::Buffer
-    // cleanse their storage on destruction; no manual OPENSSL_cleanse needed
-    // here.
-    LibreSCRS::Secure::Buffer pinBuffer(pinPtr->view());
 
     // Translate TrustConfig to libresign::TrustConfig.
     libresign::TrustConfig libTrust;
@@ -275,8 +307,8 @@ SigningService::Impl::runSignPipeline(const SigningRequest& request, const Auth:
 
     libresign::SigningRequest libReq;
     // Translate all request-sourced fields (fileName, format, packaging,
-    // level, signature-dictionary fields, the CKA_ID key discriminator, and
-    // visual appearance when configured) via the extracted bridge helper.
+    // level, signature-dictionary fields, and visual appearance when
+    // configured) via the extracted bridge helper.
     // Document bytes and TSA configuration are populated below because they
     // draw on state that lives outside the public SigningRequest (the loaded
     // input bytes and the resolved TSA URL).
@@ -323,6 +355,7 @@ SigningResult SigningService::sign(const SigningRequest& request, std::span<cons
                                    const std::shared_ptr<const LibreSCRS::Plugin::CardPlugin>& cardPlugin,
                                    const std::shared_ptr<LibreSCRS::SmartCard::CardSession>& session,
                                    const LibreSCRS::Plugin::CertificateData& signer,
+                                   const LibreSCRS::Plugin::KeyData& signerKey,
                                    std::span<const LibreSCRS::Plugin::CertificateData> cardCerts) noexcept
 try {
     std::string tsaUrl;
@@ -347,7 +380,7 @@ try {
 
     std::vector<std::uint8_t> document(input.begin(), input.end());
 
-    const SignerChoice choice{signer, cardCerts};
+    const SignerChoice choice{signer, signerKey, cardCerts};
     auto outcome = d->runSignPipeline(request, credentialProvider, cardPlugin, session, std::move(document),
                                       std::move(tsaUrl), choice);
     if (outcome.failure) {

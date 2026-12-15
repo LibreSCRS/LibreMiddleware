@@ -9,6 +9,9 @@
 #include "ecdsa_signature.h"
 
 #include "ec_test_key.h"
+#include "test_certificate.h"
+
+#include <LibreSCRS/Plugin/SignatureCheck.h>
 
 #include <gtest/gtest.h>
 
@@ -26,16 +29,28 @@ using LibreSCRS::TestSupport::ecdsaRawOf;
 using LibreSCRS::TestSupport::EcTestKey;
 using LibreSCRS::TestSupport::fixedWidthSequence;
 using LibreSCRS::TestSupport::makeEcTestKey;
+using LibreSCRS::TestSupport::spkiOf;
 using pkcs15::EcdsaRawCheck;
 using pkcs15::ecdsaRawFromCardReply;
-using pkcs15::ecdsaRawVerifiesWithCertificate;
+
+// Whether @p rawRs is a signature over @p hash by the key @p spki, by the
+// shared judge; the mechanism is the one whose digest is as long as @p hash.
+bool verifiesWithKey(std::span<const std::uint8_t> spki, std::span<const std::uint8_t> hash,
+                     std::span<const std::uint8_t> rawRs)
+{
+    using LibreSCRS::Plugin::SignMechanism;
+    const auto mechanism = hash.size() == 32   ? SignMechanism::ECDSA_SHA256
+                           : hash.size() == 48 ? SignMechanism::ECDSA_SHA384
+                                               : SignMechanism::ECDSA_SHA512;
+    return LibreSCRS::Plugin::signatureVerifies(spki, mechanism, hash, rawRs);
+}
 
 // The check the plugin passes: the candidate is a signature over @p hash by
 // the public key in @p key's certificate.
 EcdsaRawCheck checkedBy(const EcTestKey& key, std::span<const std::uint8_t> hash)
 {
-    return [&key, hash](std::span<const std::uint8_t> candidate) {
-        return ecdsaRawVerifiesWithCertificate(key.certDer, hash, candidate);
+    return [spki = spkiOf(key.certDer), hash](std::span<const std::uint8_t> candidate) {
+        return verifiesWithKey(spki, hash, candidate);
     };
 }
 
@@ -286,13 +301,13 @@ TEST(EcdsaCertificateCheck, AcceptsOnlyItsOwnKeysSignature)
     const std::vector<std::uint8_t> hash(32, 0x6E);
     const auto raw = ecdsaRawOf(key.signDer(hash), key.fieldBytes);
 
-    EXPECT_TRUE(ecdsaRawVerifiesWithCertificate(key.certDer, hash, raw));
-    EXPECT_FALSE(ecdsaRawVerifiesWithCertificate(other.certDer, hash, raw));
+    EXPECT_TRUE(verifiesWithKey(spkiOf(key.certDer), hash, raw));
+    EXPECT_FALSE(verifiesWithKey(spkiOf(other.certDer), hash, raw));
     auto flipped = raw;
     flipped.back() ^= 0x01;
-    EXPECT_FALSE(ecdsaRawVerifiesWithCertificate(key.certDer, hash, flipped));
-    EXPECT_FALSE(ecdsaRawVerifiesWithCertificate(std::vector<std::uint8_t>{0x30, 0x00}, hash, raw));
-    EXPECT_FALSE(ecdsaRawVerifiesWithCertificate(key.certDer, hash, std::span(raw).first(63)));
+    EXPECT_FALSE(verifiesWithKey(spkiOf(key.certDer), hash, flipped));
+    EXPECT_FALSE(verifiesWithKey(std::vector<std::uint8_t>{0x30, 0x00}, hash, raw));
+    EXPECT_FALSE(verifiesWithKey(spkiOf(key.certDer), hash, std::span(raw).first(63)));
 }
 
 // r || s must be exactly the width of the certificate's curve. Zeros on the
@@ -304,8 +319,8 @@ TEST(EcdsaCertificateCheck, RefusesAWidthOtherThanTheCurves)
     const std::vector<std::uint8_t> hash(32, 0x6E);
     const auto der = key.signDer(hash);
 
-    EXPECT_TRUE(ecdsaRawVerifiesWithCertificate(key.certDer, hash, ecdsaRawOf(der, 32))) << "control";
-    EXPECT_FALSE(ecdsaRawVerifiesWithCertificate(key.certDer, hash, ecdsaRawOf(der, 66)));
+    EXPECT_TRUE(verifiesWithKey(spkiOf(key.certDer), hash, ecdsaRawOf(der, 32))) << "control";
+    EXPECT_FALSE(verifiesWithKey(spkiOf(key.certDer), hash, ecdsaRawOf(der, 66)));
     EXPECT_FALSE(ecdsaRawFromCardReply(der, 66, checkedBy(key, hash)).has_value())
         << "a caller's wrong width finds no reading that verifies";
 }

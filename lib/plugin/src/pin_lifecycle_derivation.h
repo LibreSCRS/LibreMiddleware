@@ -19,7 +19,9 @@
 ///
 /// LIBRESCRS_INTERNAL: not part of public API.
 
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
+#include <LibreSCRS/Plugin/PluginTypes.h>
 
 #include <cstdint>
 #include <optional>
@@ -49,7 +51,11 @@ struct FamilyQuirks; // defined in pin_family_quirks.h
 struct PinEvidence
 {
     std::string label;
-    std::uint8_t reference = 0;
+    /// @brief What names this PIN, as the plugin resolved it from the card's
+    ///        declaration. Carried to @ref PinStatusEntry::id unchanged, and
+    ///        to @ref PinStatusEntry::unblockedBy of every PIN this one
+    ///        unblocks.
+    PinId id;
     /// @brief This auth object's own AODF object id bytes
     ///        (CommonAuthObjectAttributes id; libopensc
     ///        @c sc_pkcs15_auth_info.auth_id). Lets the derivation match
@@ -88,13 +94,6 @@ struct PinEvidence
 ///        unblocking authority. A name that resolves to no other entry is
 ///        left unresolved.
 void resolveAuthIdChains(std::vector<PinEvidence>& evidence);
-
-/// @brief The card's user PIN among @p evidence (chains already resolved):
-///        the first entry whose derived kind is UserPin, preferring an
-///        initialized local one, then any initialized one. The one rule both
-///        card plugins apply when an operation names no PIN; nothing when
-///        none qualifies.
-[[nodiscard]] std::optional<std::size_t> selectUserPin(const std::vector<PinEvidence>& evidence);
 
 /// @brief Derives kind/state/capabilities for one credential.
 ///
@@ -147,6 +146,31 @@ struct UnblockApdu
 /// @return The resolved P1 and on-wire data shape.
 [[nodiscard]] UnblockApdu resolveUnblockApdu(UnblockStyle style, const FamilyQuirks& quirks, std::string_view puk,
                                              std::string_view newPin) noexcept;
+
+/// @brief Whether an unblock request fits the PIN it is for, decided from
+///        that PIN's own entry before any command is sent.
+///
+/// The request is in order when @p puk is the PIN @p entry names as its
+/// unblocking PIN and a new PIN value is present or absent as the entry's
+/// unblock style says: @ref UnblockStyle::ResetOnly takes none,
+/// @ref UnblockStyle::SetsNewPin needs one, @ref
+/// UnblockStyle::UnblockAndChange takes either.
+///
+/// Pure function over its arguments (API-POLICY §8): no card I/O, no
+/// state.
+///
+/// @param entry     The entry @ref derivePinStatus gave for the PIN to
+///                  unblock.
+/// @param puk       The unblocking PIN the request names.
+/// @param hasNewPin Whether the request carries a new PIN value.
+/// @return @c std::nullopt when the request is in order. Otherwise the
+///         outcome to refuse it with: @ref PINResultOutcome::Unsupported
+///         when the entry names no unblocking PIN or no known unblock
+///         style (there is no unblock operation for this PIN), @ref
+///         PINResultOutcome::PluginError when the request does not fit the
+///         operation there is.
+[[nodiscard]] std::optional<PINResultOutcome> unblockRequestRefusal(const PinStatusEntry& entry, const PinId& puk,
+                                                                    bool hasNewPin) noexcept;
 
 /// @brief Resolved CHANGE REFERENCE DATA P1 + on-wire data shape for one
 ///        transport-PIN activation attempt.

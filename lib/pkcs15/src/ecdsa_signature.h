@@ -17,8 +17,10 @@
 namespace pkcs15 {
 
 /// Answers whether a candidate r || s is a valid signature by the key the
-/// caller expects; see ecdsaRawFromCardReply.
-using EcdsaRawCheck = std::function<bool(std::span<const std::uint8_t> rawRs)>;
+/// caller expects; see ecdsaRawFromCardReply. The same shape judges an RSA
+/// signature: PKCS15Card::sign hands it every answer of the card, whatever the
+/// key's family.
+using EcdsaRawCheck = std::function<bool(std::span<const std::uint8_t> signature)>;
 
 /// The card's answer to an ECDSA PSO as the plugin contract's raw r || s: two
 /// big-endian integers of exactly @p fieldBytes each, left-padded with zeros --
@@ -32,19 +34,12 @@ using EcdsaRawCheck = std::function<bool(std::span<const std::uint8_t> rawRs)>;
 /// or as 81 xx (a P-521 SEQUENCE is longer than 127 bytes), and nothing may
 /// follow the SEQUENCE. A reply of exactly 2 * fieldBytes bytes is also read as
 /// raw r || s. Every reading goes to @p verifies -- the plugin checks it with
-/// the certificate's public key -- and the one reading it accepts is the
-/// answer. The lenient read is safe only because of that check: what comes
-/// back is a signature by the key, whatever shape the card gave it.
+/// the key's public key -- and the one reading it accepts is the answer. The
+/// lenient read is safe only because of that check: what comes back is a
+/// signature by the key, whatever shape the card gave it.
 /// @return std::nullopt when no reading passes or two do, when @p verifies is
 ///         empty, and for @p fieldBytes of 0 or wider than P-521's 66.
 [[nodiscard]] std::optional<std::vector<std::uint8_t>>
 ecdsaRawFromCardReply(std::span<const std::uint8_t> reply, std::size_t fieldBytes, const EcdsaRawCheck& verifies);
-
-/// True when @p rawRs (r || s, each half exactly the curve's byte width) is a
-/// valid ECDSA signature over @p hash by the EC public key of the X.509
-/// certificate @p certDer.
-[[nodiscard]] bool ecdsaRawVerifiesWithCertificate(std::span<const std::uint8_t> certDer,
-                                                   std::span<const std::uint8_t> hash,
-                                                   std::span<const std::uint8_t> rawRs) noexcept;
 
 } // namespace pkcs15

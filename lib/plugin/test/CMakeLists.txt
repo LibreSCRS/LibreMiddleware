@@ -37,6 +37,55 @@ target_include_directories(PinLifecycleFieldsTests PRIVATE ${PROJECT_SOURCE_DIR}
 target_compile_definitions(PinLifecycleFieldsTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
 gtest_discover_tests(PinLifecycleFieldsTests)
 
+# KeyIdentityTests — anchors the key and PIN identity value types: byte-wise
+# KeyId ordering, PinId scope as part of the identity, the conservative
+# zero defaults and the single offersKey predicate. Header-only surface.
+add_executable(KeyIdentityTests KeyIdentityTests.cpp)
+target_link_libraries(KeyIdentityTests PRIVATE
+    LibreSCRS::Plugin
+    GTest::gtest_main
+)
+gtest_discover_tests(KeyIdentityTests)
+
+# CanonicalPublicKeyTests — anchors the canonical public key: one key gives
+# one KeyId whatever encoding it arrives in. Links the shared library only,
+# never CardPlugin_Impl, so it also proves the four factories are exported.
+# The internal include path and define are for the header-only OpenSSL
+# handle aliases the test key builders use.
+add_executable(CanonicalPublicKeyTests CanonicalPublicKeyTests.cpp)
+target_link_libraries(CanonicalPublicKeyTests PRIVATE
+    LibreSCRS::Plugin
+    OpenSSL_Crypto
+    GTest::gtest_main
+)
+target_include_directories(CanonicalPublicKeyTests PRIVATE
+    ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
+    ${PROJECT_SOURCE_DIR}/test/include
+)
+target_compile_definitions(CanonicalPublicKeyTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+gtest_discover_tests(CanonicalPublicKeyTests)
+
+# SignatureCheckTests — anchors the shared signature check: every mechanism's
+# own signature verifies under its key and under no other key, input or
+# mechanism. Links the shared library only, never CardPlugin_Impl, so it also
+# proves the function is exported. The internal include path and define are
+# for the header-only helpers the test key builders use.
+add_executable(SignatureCheckTests SignatureCheckTests.cpp)
+target_link_libraries(SignatureCheckTests PRIVATE
+    LibreSCRS::Plugin
+    OpenSSL_Crypto
+    GTest::gtest_main
+)
+# sign_mechanism_rules.h (lib/plugin/src): the form an RSA reply is brought to
+# before the check, shared by the card plugins.
+target_include_directories(SignatureCheckTests PRIVATE
+    ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
+    ${PROJECT_SOURCE_DIR}/lib/plugin/src
+    ${PROJECT_SOURCE_DIR}/test/include
+)
+target_compile_definitions(SignatureCheckTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+gtest_discover_tests(SignatureCheckTests)
+
 # ActivatedProtocolTests — anchors the CardSession::activatedProtocol()
 # no-channel contract (nullopt on a freshly detached session) that the
 # eMRTD plugin's protocol-label fallback relies on. Reaches the LM-internal
@@ -161,6 +210,42 @@ target_include_directories(PinLifecycleDerivationTests PRIVATE
 )
 target_compile_definitions(PinLifecycleDerivationTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
 gtest_discover_tests(PinLifecycleDerivationTests)
+
+# KeyPairingTests — anchors the one rule that pairs certificates with keys:
+# by public key, with the card's own iD only finding candidates. The rule is a
+# pure function in an internal header under lib/plugin/src, so the wiring
+# mirrors PinLifecycleDerivationTests; the test include path and OpenSSL are
+# for the shared test key builders.
+add_executable(KeyPairingTests KeyPairingTests.cpp)
+target_link_libraries(KeyPairingTests PRIVATE
+    LibreSCRS::Plugin
+    $<BUILD_INTERFACE:CardPlugin_Impl>
+    OpenSSL_Crypto
+    GTest::gtest_main
+)
+target_include_directories(KeyPairingTests PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/lib/plugin/src
+    ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
+    ${PROJECT_SOURCE_DIR}/test/include
+)
+target_compile_definitions(KeyPairingTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+gtest_discover_tests(KeyPairingTests)
+
+# CardFileObjectTests — anchors what is taken for the object of a card file:
+# the first element by its own length, with nothing but zero filling behind
+# it. A header-only rule in an internal header under lib/plugin/src.
+add_executable(CardFileObjectTests CardFileObjectTests.cpp)
+target_link_libraries(CardFileObjectTests PRIVATE GTest::gtest_main)
+# card_file_object.h decodes a length through ber.h (lib/smartcard/src), a
+# constexpr body in that header: include paths only, nothing to link.
+target_include_directories(CardFileObjectTests PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/lib/plugin/src
+    ${PROJECT_SOURCE_DIR}/lib/smartcard/src
+)
+target_compile_definitions(CardFileObjectTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+gtest_discover_tests(CardFileObjectTests)
 
 # ProbeOrderTests pins the strict weak ordering probing uses, including the
 # tie-break that keeps two equal-priority plugins from reordering with the

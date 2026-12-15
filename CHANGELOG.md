@@ -7,6 +7,52 @@ Notable user-visible changes per release. Format follows
 
 ### Added
 
+- **A card key has one name: the fingerprint of its public key. A PIN has
+  one too: its reference and scope.** Until now a host named a key by a
+  plugin-defined handle, by the card's own object identifier or by a label,
+  and a PIN by its label — names that two keys, two PINs or two cards can
+  share. The plugin interface now carries identities instead, in three new
+  headers (`<LibreSCRS/Plugin/KeyIdentity.h>`, `<LibreSCRS/Plugin/KeyData.h>`,
+  `<LibreSCRS/Plugin/SignatureCheck.h>`):
+  - `KeyId` is the SHA-256 of the key's SubjectPublicKeyInfo in one canonical
+    encoding. `CanonicalPublicKey` is the one place that encoding is made —
+    from a SubjectPublicKeyInfo, a certificate, a PKCS#1 `RSAPublicKey` or an
+    EC point with its curve — so the same key gives the same `KeyId` whatever
+    form the card stores it in. An input that does not decode, or whose
+    algorithm has no canonical form, is a `CanonicalPublicKey::Error`
+    (`Malformed` / `UnsupportedAlgorithm`), never a guess.
+  - `CardPlugin::readKeys` returns one `KeyData` per key the plugin can name:
+    its `KeyId`, public key, algorithm and size, label, how it is protected
+    (`KeyProtection`: by a named PIN, by no PIN object, or unknown) and what
+    the plugin will do with it (`canSign`, `canDecipher`, `canDerive`,
+    `canSignPss`, `alwaysAuthenticate`). A key whose public key cannot be
+    obtained has no name and is not listed.
+  - `PinId` is the reference byte the card declares for a PIN plus its
+    `PinScope` (`Global`, `Application`, or `Df` with the path of that DF),
+    so the same reference in two directories is two PINs. Each
+    `PinStatusEntry` carries its `id`, the PIN that unblocks it
+    (`unblockedBy`) and the keys it protects (`protects`).
+  - `Pairing` says how a certificate relates to a key, decided by public key:
+    `Proven` when the card holds its own copy of the key's public key and it
+    equals the certificate's, `CardDeclared` when the card has no such copy
+    and the pair is the one it files together, `KeyMismatch` when the card's
+    own copy differs, `NoKey` otherwise. `CertificateData::pairing` carries
+    it, `CertificateData::key` the paired `KeyId`, and `offersKey()` is the
+    one rule for "this certificate's key can be used".
+  - `signatureVerifies` checks a signature in the form `CardPlugin::sign`
+    returns against a public key, for every `SignMechanism`.
+    `SignResultOutcome::KeyMismatch` (appended) is what `sign` answers when
+    the card returned a signature the named key does not verify.
+  - `CardPlugin::depositPin` deposits the value of one PIN, by `PinId`, for
+    the plugin to present inside a later operation with a key that PIN
+    protects (`KeyData::pin`); a plugin presents only the value deposited
+    under that id.
+  - The entry points this release adds name what they work on the same way:
+    `CardPlugin::decipher` and `activateSigningKey` take a `KeyId`,
+    `activateTransportPin` takes a `PinId`.
+  - `Auth::ErrorKeys::publicKeyMalformed` and `publicKeyUnsupported` are the
+    messages of the two `CanonicalPublicKey` failures.
+
 - **`ParsedCertificate::isQualifiedESignature()`.** True when the certificate
   is a qualified certificate for electronic signatures in the sense of ETSI EN
   319 412-5: its QCStatements extension carries QcCompliance and a QcType that
@@ -16,13 +62,13 @@ Notable user-visible changes per release. Format follows
 
 - **RSA-PSS signatures through the OpenSC plugin:
   `SignMechanism::RSA_PSS_SHA256`, `RSA_PSS_SHA384`, `RSA_PSS_SHA512` and
-  `CertificateData::canSignPss`.** The three mechanisms are appended to
+  `KeyData::canSignPss`.** The three mechanisms are appended to
   `SignMechanism` (values 8, 9 and 10). Unlike `RSA_SHA*`, their input is the
   digest the caller computed (32, 48 or 64 bytes), not the raw message; the
   signature is RSASSA-PSS (RFC 8017) with MGF1 over the same hash and a salt as
   long as the digest, which is what TLS 1.3 client authentication asks for.
-  `canSignPss` says, per certificate, whether the plugin will make such a
-  signature with its key, so a host offers RSA-PSS only where it will run. The
+  `canSignPss` says, per key, whether the plugin will make such a
+  signature with it, so a host offers RSA-PSS only where it will run. The
   OpenSC plugin reports it for an RSA signing key on a card whose driver
   offers the raw RSA operation for the key's size (the OpenSC drivers for the
   Serbian CardEdge eID and for PIV cards declare it): OpenSC builds the PSS
@@ -144,10 +190,12 @@ Notable user-visible changes per release. Format follows
   it rather than treat the reader as gone. Appended to the enum; a `switch`
   over `OpenError::Kind` needs the new case.
 - **Sign with a key the host already chose.** `SigningService::sign` takes
-  the `CertificateData` the user picked and the certificates the host read, so one signature reads the card's
-  certificates once and one rule decides which key signs.
+  the `CertificateData` the user picked, the `KeyData` of its key and the
+  certificates the host read, so one signature reads the card's certificates
+  and keys once and one rule decides which key signs.
 - **`LibreSCRS::Plugin::ScopedPinDeposit`** (`<LibreSCRS/Plugin/PinDeposit.h>`):
-  the signing PIN deposited in a card plugin for one operation, erased when the
+  the PIN of one key (`KeyData::pin`) deposited in a card plugin for one
+  operation, erased when the
   scope ends unless kept for the session; an erase the plugin refuses is
   logged as a warning. `SigningService::sign` now documents
   that after a successful signature with an ordinary key the PIN stays
@@ -187,21 +235,20 @@ Notable user-visible changes per release. Format follows
   point in, the raw shared secret Z out) through OpenSC's own derive path,
   with the deposited PIN presented in the same card transaction; a point of
   the wrong length or form is refused before the card sees it.
-  `CertificateData::canDerive` says when a plugin will run ECDH for a key: the
+  `KeyData::canDerive` says when a plugin will run ECDH for a key: the
   card's `derive` usage bit *and* an implementation in that plugin — for the
   OpenSC plugin, a card driver that offers raw ECDH for the key's field. The
   PKCS#15 plugin implements none and leaves it `false`, with one log line when
-  the card would allow it. Plugin ABI 9: the new member fills padding, so the
-  aggregate keeps its size.
+  the card would allow it.
 
-  **Key handles of the generic PKCS#15 plugin.** `CertificateData::keyFID` now
-  follows the card command's own key selection: the key reference when the
-  key directory carries one, otherwise the last two bytes of the key's path.
-  Two keys in one directory no longer share a handle; a handle that two keys
-  in different directories still share is refused by `sign` before the PIN is
-  presented, rather than guessed. The value is opaque and is passed back to
-  `sign` unchanged, so callers that do not store it see no difference; one
-  that stored a handle must read it again.
+  **Keys of the generic PKCS#15 plugin.** A key is named by its `KeyId`, and
+  the plugin has no key handle to hand out any more. Inside the plugin the
+  card command still selects the key the card's own way — the key reference
+  when the key directory carries one, otherwise the last two bytes of the
+  key's path — but that value never leaves it, so two keys can no longer be
+  confused by sharing one. A `KeyId` that names no key of the card, or more
+  than one, is refused by `sign` before the PIN is presented, rather than
+  guessed.
 
 - **Every release carries a source tarball this project built**, cosigned and
   listed in the signed `SHA256SUMS` manifest like every other asset — so the
@@ -302,10 +349,10 @@ Notable user-visible changes per release. Format follows
   compute the digest on the card rather than accepting a pre-hashed
   value.
 - **On-card RSA decipher** over a single-session libopensc bridge.
-- **CKA_ID key selection** for PKCS#11 signing, so a specific key can be
-  targeted by its identifier when a card exposes several. Both public
-  `libresign::Pkcs11Token` constructors gained a `std::vector<uint8_t>
-  const&` `keyId` parameter carrying it.
+- **A signing request can name its key**, so a specific key is targeted
+  when a card exposes several: `SigningRequest::Builder::keyId` takes the
+  key's `KeyId`, and a request that names another key than the one the host
+  passes to `SigningService::sign` is refused.
 - **CSCA master-list import API.** New public `LibreSCRS::Trust`
   functions read an ICAO 9303-12 country-signing master list: verify the
   signed object and return the trust anchors it carries, compute the
@@ -397,6 +444,15 @@ Notable user-visible changes per release. Format follows
   докумената у апликацијама је и раније тражило PIN сваки пут. Остале картице
   су непромењене.
 
+- **A PIN for a key is deposited by `PinId`; `setCredentials(session, "pin", …)`
+  no longer reaches the card plugins.** The call still compiles, and the
+  PKCS#15 and OpenSC plugins now ignore the `"pin"` credential: a signature
+  or decryption after it runs as if no PIN had been given. A host deposits the
+  value with `CardPlugin::depositPin`, or `ScopedPinDeposit` for one
+  operation, under the `PinId` the key names (`KeyData::pin`).
+  `setCredentials` keeps its other credentials (the `"can"` of a card that
+  needs PACE).
+
 - **`card_type` is the document type.** The Serbian eID plugin reports `ID`,
   `IF`, `RP` or `EL`, taken from the document description of the application
   that answered the select, instead of a generation guess. The ATR does not
@@ -408,16 +464,17 @@ Notable user-visible changes per release. Format follows
 - **A card operation that throws inside a plugin no longer throws at its
   host.** One plugin caught every exception, another let its PIN and
   certificate calls throw and left the host to catch. `CardPlugin` now settles
-  it for the eight card operations: `changePIN`, `getPINList`,
-  `readCertificates`, `activateTransportPin` and
-  `activateSigningKey` are non-virtual wrappers over protected `do…` virtuals,
+  it for its eleven wrapped entry points: `changePIN`, `unblockPIN`,
+  `getPINList`, `readCertificates`, `readKeys`, `activateTransportPin`,
+  `activateSigningKey` and `depositPin` are non-virtual wrappers over
+  protected `do…` virtuals,
   as `readCard`, `sign` and `decipher` already were, and every one of these
   wrappers catches. A throw is logged and comes back as the call's failure:
   `PluginError` for a PIN, signing or decryption result, a communication error
-  for a read, and an empty result for a list. The other virtuals
-  (`canHandleConnection`, `preReadAuth`, `readTokenInfo`, `setCredentials`,
-  …) are still called directly and must not throw, as the class
-  documentation says.
+  for a read, `false` for a deposit, and an empty result for a list. The
+  other virtuals (`canHandleConnection`, `preReadAuth`, `readTokenInfo`,
+  `setCredentials`, …) are still called directly and must not throw, as the
+  class documentation says.
   **Plugin authors** override `doChangePIN`, `doReadCertificates` and so on
   instead of the public names; the plugin ABI stays 9, which has not been
   released.
@@ -447,16 +504,60 @@ Notable user-visible changes per release. Format follows
   PKCS#11 module and its OpenSC provider are not built for macOS, and nothing
   shipped for macOS links PCSC.framework.
 
+- **Card operations take a key and a PIN by identity, and no signature
+  leaves a plugin unchecked.**
+  - `CardPlugin::sign` takes the `KeyId` of the key (`KeyData::id`) where it
+    took a plugin-defined 16-bit key reference. `changePIN` and `unblockPIN`
+    take the `PinId` of the PIN (`PinStatusEntry::id`) where they took its
+    label, and `unblockPIN` names the unblocking PIN by `PinId` too
+    (`PinStatusEntry::unblockedBy`). An identity that names no key or PIN of
+    the card, or more than one, is refused before a PIN is presented — there
+    is no "default" key or PIN to fall back to.
+  - `CardPlugin::unblockPIN` takes an empty new PIN to mean "keep the
+    value", and refuses, before any command is sent, a request the card's
+    unblock form does not fit and a card family with no confirmed unblock
+    command. No card family the PKCS#15 plugin recognises has such a command
+    yet, so today its answer is `Unsupported`.
+  - The PIN of a signature is not verified in a call of its own any more: it
+    is deposited with `CardPlugin::depositPin` under the `PinId` the key
+    names and presented inside the operation's own card transaction.
+  - A plugin checks every signature the card returns with the public key of
+    the key that was named, and returns it only if it verifies; otherwise
+    the answer is `SignResultOutcome::KeyMismatch` and no signature. The
+    signing service then verifies it once more with the public key of the
+    signer's certificate before placing it in a document, in every format,
+    and refuses a signer certificate that carries another key than the one
+    it was given before the holder is asked for a PIN. An RSA signature is
+    returned at exactly the modulus length: a shorter card reply is
+    left-padded with zeros.
+  - A certificate is paired with a key by public key, not by the card's
+    object identifier. A certificate whose key differs from the card's own
+    copy of the key filed beside it is reported as `Pairing::KeyMismatch`
+    and its key is not offered; a card that files one certificate under two
+    keys, with no public key of its own to tell them apart, has neither key
+    described.
+  - What `KeyData` says a key can do is enforced: `sign` with a key whose
+    `canSign` is false, and `decipher` with one whose `canDecipher` or
+    `canDerive` is false, are refused before the PIN is presented, as is any
+    operation with a key whose protection is `KeyProtection::Unknown`.
+
+  **Hosts** read keys with `readKeys`, pick a certificate whose
+  `offersKey(pairing)` is true, take its `key`, deposit the PIN under that
+  key's `pin` and pass the `KeyId` to `sign`. **Plugin authors** implement
+  `doReadKeys`, publish one `PinId` per PIN and call `signatureVerifies`
+  before returning a signature; `docs/CONTRIBUTING-PLUGIN.md` has the rules.
+  The plugin ABI stays 9, which has not been released.
+
 - **A document signature uses the session it was given.** The signing service
   signs through the card plugin on the one session the caller already holds:
   no PKCS#11 module is loaded into the signing process, no second connection is
-  opened to the card, and no other reader is touched. The signer's certificate
-  is the one the plugin reads from the card whose CKA_ID, or else label, the
-  request names, or the card's only key; a request that matches two keys is
-  refused as ambiguous rather than signed with the first, and a key id longer
-  than a PKCS#15 identifier (255 bytes) is refused as `InvalidRequest` before
-  the card is read. The card's verdict on the PIN reaches the caller with its
-  own status in every format, PAdES, CAdES and ASiC-E included:
+  opened to the card, and no other reader is touched. The signer is the
+  certificate and the key the host passes; the service does not choose. A
+  request that names a key (`SigningRequest::keyId`, now a `KeyId`) must name
+  that same key, and a certificate that names or carries another key than
+  the one passed is refused as `InvalidRequest` before the PIN is asked for.
+  The card's verdict on the PIN reaches the caller with its own status in
+  every format, PAdES, CAdES and ASiC-E included:
   `PinVerificationFailed` for a refused PIN, `CardBlocked` for a blocked one,
   and `UserCancelled` when the card's plugin reports the signature cancelled.
 
@@ -472,7 +573,7 @@ Notable user-visible changes per release. Format follows
   `CommonObjectAttributes` carry a `userConsent` (non-zero, or zero-length,
   which counts as consent: fail-closed) — and an OpenSC key
   with `user_consent`, such as the PIV Digital Signature key (9C) — is reported
-  through the new `CertificateData::alwaysAuthenticate` and published by the
+  through the new `KeyData::alwaysAuthenticate` and published by the
   middleware's PKCS#11 module with `CKA_ALWAYS_AUTHENTICATE = TRUE`. The module
   implements `C_Login(CKU_CONTEXT_SPECIFIC)` for such a key: the PIN given after
   `C_SignInit` is verified, presented to the card in the same transaction as
@@ -481,7 +582,7 @@ Notable user-visible changes per release. Format follows
   `CKR_USER_NOT_LOGGED_IN`. `userConsent` is now read as a whole INTEGER, with
   or without a label (a value of 256 used to read as absent). The middleware's
   own signing path authorises each signature this way. A plugin given a PIN
-  through `setCredentials("pin")` presents it in the same card transaction as
+  through `CardPlugin::depositPin` presents it in the same card transaction as
   `sign` / `decipher`, which report a refused PIN as `PinIncorrect` or
   `PinBlocked`.
 
@@ -500,14 +601,16 @@ Notable user-visible changes per release. Format follows
 
   **Behaviour change for hosts of the OpenSC card plugin.** The plugin no
   longer lets OpenSC keep or replay a cached PIN. A host deposits the PIN
-  with the operation (`setCredentials("pin")`), so that it is presented
+  with the operation (`CardPlugin::depositPin`, under the key's
+  `KeyData::pin`), so that it is presented
   inside that operation's own card transaction. A key the card
   guards with no PIN, such as the PIV Card Authentication key (9E), runs
   without one whether or not a PIN is deposited.
 
-  **Rebuild the host and its plugins together.** `CertificateData` grows
-  (88 -> 96 bytes) and `SignResultOutcome` / `DecipherResultOutcome` gain two
-  values within plugin ABI 9, which has not been released. The registry checks
+  **Rebuild the host and its plugins together.** `CertificateData` and
+  `PinStatusEntry` change shape, the `CardPlugin` table gains three slots at
+  its end and `SignResultOutcome` / `DecipherResultOutcome` gain values, all
+  within plugin ABI 9, which has not been released. The registry checks
   only the ABI number, so a host and plugins built on either side of this
   change load each other without complaint while disagreeing on the layout.
   Rebuild every component that loads plugins from the same revision, and do
@@ -601,6 +704,29 @@ Notable user-visible changes per release. Format follows
   rather than an absolute path, flagging a fragile module lookup.
 
 ### Fixed
+
+- **A certificate or public key in a card file larger than itself is read as
+  the object, not as the file.** A card keeps a certificate in a file of a
+  fixed size and leaves what the certificate does not reach as zero bytes.
+  The PKCS#15 plugin handed out the whole file as
+  `CertificateData::derBytes`, and described no key from it; the card's own
+  copy of a public key, kept the same way, did not decode either. The plugin
+  now takes the object by its own length and drops zero filling behind it.
+  What else may follow the object is judged apart for the two kinds:
+  - A certificate file that holds anything but zero filling behind the
+    certificate is handed out by the PKCS#15 plugin as the card holds it, and
+    no key is described from it: what is published as a certificate is never
+    a part of a file. The OpenSC plugin keeps OpenSC's reading -- the first
+    object, whatever follows -- and now names the certificate in a log
+    warning when what follows is not zero filling.
+  - A public key copy is only compared with the certificate's key. Both
+    plugins take the first object of its file when it decodes, with a log
+    warning when what follows is not zero filling, so that a copy which
+    contradicts the certificate is never left out because of what follows it.
+  The OpenSC plugin now also reads a copy of an EC public key that writes its
+  curve out as explicit parameters. It took such a copy for no copy, so a
+  certificate over another key was offered with the card's key instead of
+  being reported as `KeyMismatch`.
 
 - **The OpenSC plugin holds OpenSC's card lock from VERIFY until the key
   operation returns (PIV Digital Signature key, 9C).** The plugin presented
@@ -902,15 +1028,21 @@ Notable user-visible changes per release. Format follows
   label. A `TrustAnchor` is now its certificate.
 
 - **`CardPlugin::discoverKeyReferences` and `KeyReference`.** No host listed
-  a card's keys this way: the key a certificate pairs with is its
-  `CertificateData::keyFID`, which is what `sign` and `decipher` take.
+  a card's keys this way: `CardPlugin::readKeys` lists them as `KeyData`, and
+  the key a certificate pairs with is its `CertificateData::key`, the
+  `KeyId` that `sign` and `decipher` take.
 
-- **`CardPlugin::verifyPIN` and `unblockPIN`.** No host verified a PIN in a
-  call of its own or unblocked one with a PUK through the plugin: a PIN for a
-  signature or a decryption is deposited with `setCredentials("pin")` and
-  presented inside that operation's card transaction, and no card family has
-  a confirmed unblock command. Plugins drop their `doVerifyPIN` and
-  `doUnblockPIN` overrides.
+- **`CardPlugin::verifyPIN`.** No host verified a PIN in a call of its own:
+  a PIN for a signature or a decryption is deposited with
+  `CardPlugin::depositPin` and presented inside that operation's card
+  transaction. Plugins drop their `doVerifyPIN` overrides.
+
+- **Names of keys and PINs that were not identities.**
+  `CertificateData::keyFID`, the plugin-defined key handle: a certificate
+  names its key by `CertificateData::key`, and `CardPlugin::sign` takes that
+  `KeyId`. `PinStatusEntry::reference`: the reference is part of
+  `PinStatusEntry::id`. Naming a PIN by its label in `changePIN` and
+  `unblockPIN`: the label stays in `PinStatusEntry::label`, for display.
 
 - **`CardPlugin::readCounters` and the `CredentialCounters` header.** No host
   read a credential's counters this way, and `CredentialCounters.h` is gone:

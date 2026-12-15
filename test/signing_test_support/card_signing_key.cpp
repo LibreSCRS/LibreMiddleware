@@ -14,9 +14,11 @@
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -85,12 +87,20 @@ std::unique_ptr<SigningKey> openCardSigningKey(const TestConfig& config, std::st
             if (!c.derBytes.empty())
                 chain.push_back(c.derBytes);
         }
+        const auto keys = plugin->readKeys(*session);
         for (const auto& c : certs) {
-            if (!c.keyFID || (!config.keyAlias.empty() && c.label != config.keyAlias))
+            if (!c.key || (!config.keyAlias.empty() && c.label != config.keyAlias))
+                continue;
+            // Only a key a PIN protects: the configured PIN is deposited for
+            // the PIN that key names.
+            const auto named = std::ranges::find_if(keys, [&c](const LibreSCRS::Plugin::KeyData& k) {
+                return k.id == *c.key && k.protection == LibreSCRS::Plugin::KeyProtection::Pin && k.pin.has_value();
+            });
+            if (named == keys.end())
                 continue;
             const LibreSCRS::Secure::Buffer pin(config.pin);
-            auto key = std::make_unique<PluginSigningKey>(plugin, session, c, pin, chain,
-                                                          std::span<const std::uint8_t>{}, LibreSCRS::CancelToken{});
+            auto key = std::make_unique<PluginSigningKey>(plugin, session, c, *named, pin, chain, std::nullopt,
+                                                          LibreSCRS::CancelToken{});
             return std::make_unique<CardSigningKey>(std::move(plugins), std::move(key));
         }
     }

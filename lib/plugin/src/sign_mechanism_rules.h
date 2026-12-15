@@ -7,11 +7,15 @@
 
 #pragma once
 
+#include <LibreSCRS/Certificate/ParsedCertificate.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS_internal/Crypto/DigestInfo.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
+#include <vector>
 
 namespace LibreSCRS::Plugin::Internal {
 
@@ -141,5 +145,38 @@ static_assert(!rsaMessageHash(SignMechanism::RSA_PSS_SHA256) && !rsaMessageHash(
               !rsaMessageHash(SignMechanism::RSA_PSS_SHA512));
 static_assert(!isEcdsaMechanism(SignMechanism::RSA_PSS_SHA256) && !isEcdsaMechanism(SignMechanism::RSA_PSS_SHA384) &&
               !isEcdsaMechanism(SignMechanism::RSA_PSS_SHA512));
+
+/// The width a signature of the key @p key describes leaves at, in bytes: an
+/// RSA key's modulus, an EC key's field. 0 for a key of another family than
+/// @p family, or one whose description has no size.
+[[nodiscard]] constexpr std::size_t signatureWidthBytes(const LibreSCRS::Certificate::PublicKeyInfo& key,
+                                                        LibreSCRS::Certificate::PublicKeyAlgorithm family) noexcept
+{
+    if (key.algorithm != family || key.bitLength <= 0)
+        return 0;
+    return (static_cast<std::size_t>(key.bitLength) + 7) / 8;
+}
+
+/// An RSA card reply as the signature of exactly the modulus length of the key
+/// @p key describes -- the form @c CardPlugin::sign returns and
+/// @c signatureVerifies takes. A shorter reply is the same integer written
+/// without its leading zero bytes and is left-padded (RFC 8017 4.1, I2OSP).
+/// Nothing for an empty reply, one longer than the modulus, or a key that is
+/// not an RSA key with a size: that is no signature of this key.
+///
+/// The one place both card plugins bring an RSA reply to that form, with one
+/// source for the width: the description of the key's canonical public key
+/// (@c KeyData::keyInfo).
+/// @throws std::bad_alloc
+[[nodiscard]] inline std::optional<std::vector<std::uint8_t>>
+rsaSignatureAtModulusLength(std::span<const std::uint8_t> reply, const LibreSCRS::Certificate::PublicKeyInfo& key)
+{
+    const std::size_t modulusBytes = signatureWidthBytes(key, LibreSCRS::Certificate::PublicKeyAlgorithm::RSA);
+    if (reply.empty() || reply.size() > modulusBytes)
+        return std::nullopt;
+    std::vector<std::uint8_t> signature(modulusBytes - reply.size(), std::uint8_t{0});
+    signature.insert(signature.end(), reply.begin(), reply.end());
+    return signature;
+}
 
 } // namespace LibreSCRS::Plugin::Internal

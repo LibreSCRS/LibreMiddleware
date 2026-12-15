@@ -9,6 +9,7 @@
 ///        @ref LibreSCRS::Signing::SigningRequest::Builder.
 
 #include <LibreSCRS/Export.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Signing/Enums.h>
 #include <LibreSCRS/Signing/TsaProvider.h>
 #include <LibreSCRS/Signing/VisualSignatureParams.h>
@@ -103,16 +104,19 @@ public:
     /// @note Returned reference is valid while this object is alive.
     /// @note Pure accessor, @c noexcept per API-POLICY §5.3.
     [[nodiscard]] const std::string& location() const noexcept;
-    /// @brief Card-side CKA_ID of the signing key/cert pair — the REUSE-SAFE
-    ///        name of the EXACT key. When set, it must name the key of the
-    ///        signer passed to @ref SigningService::sign; a request whose key
-    ///        id names another key is refused rather than signed with the
-    ///        signer it was handed. Empty leaves the choice to that signer
-    ///        alone. A key id longer than a PKCS#15 identifier (255 bytes) is
-    ///        refused with @ref SigningResult::Status::InvalidRequest.
+    /// @brief Identity of the EXACT signing key
+    ///        (@ref LibreSCRS::Plugin::KeyData::id), when the request names
+    ///        one. It must then be the key passed to
+    ///        @ref SigningService::sign; a request that names another key is
+    ///        refused with @ref SigningResult::Status::InvalidRequest rather
+    ///        than signed with the key it was handed. Disengaged leaves the
+    ///        choice to that key alone.
+    /// @note Returned reference is valid while this object is alive.
     /// @note Pure accessor, @c noexcept per API-POLICY §5.3.
+    /// @par Thread-safety
+    /// Thread-compatible: concurrent calls on one request are safe.
     /// @since 5.0
-    [[nodiscard]] const std::vector<std::uint8_t>& keyId() const noexcept;
+    [[nodiscard]] const std::optional<LibreSCRS::Plugin::KeyId>& keyId() const noexcept;
     /// @brief Name of the document being signed — the only name the signing
     ///        engines have for it.
     ///
@@ -229,9 +233,12 @@ public:
     ///       regardless of whether @ref visualParams is configured. An invisible
     ///       signature still carries this field.
     Builder& location(std::string loc);
-    /// @brief Set the card-side CKA_ID that names the EXACT signing key; see
-    ///        @ref SigningRequest::keyId. @since 5.0
-    Builder& keyId(std::vector<std::uint8_t> id);
+    /// @brief Name the EXACT signing key by its identity; see
+    ///        @ref SigningRequest::keyId.
+    /// @par Thread-safety
+    /// As every Builder setter: one thread builds one request.
+    /// @since 5.0
+    Builder& keyId(LibreSCRS::Plugin::KeyId id);
     /// @brief Name the document being signed.
     ///
     /// Required for container formats: this is what names the ASiC-E

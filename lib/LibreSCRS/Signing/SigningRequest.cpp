@@ -21,8 +21,8 @@ struct LIBRESCRS_INTERNAL SigningRequest::Impl
     PackagingMode packaging = PackagingMode::Enveloped;
     std::string reason;
     std::string location;
-    std::string documentName;        // names the in-memory document
-    std::vector<std::uint8_t> keyId; // CKA_ID of the signing key/cert pair (reuse-safe selector)
+    std::string documentName;                      // names the in-memory document
+    std::optional<LibreSCRS::Plugin::KeyId> keyId; // identity of the signing key, when the request names one
     std::optional<VisualSignatureParams> visualParams;
     TsaProvider tsaOverride; // empty URL: the service-level authority
     bool allowExpiredCert = false;
@@ -57,7 +57,7 @@ const std::string& SigningRequest::documentName() const noexcept
 {
     return d->documentName;
 }
-const std::vector<std::uint8_t>& SigningRequest::keyId() const noexcept
+const std::optional<LibreSCRS::Plugin::KeyId>& SigningRequest::keyId() const noexcept
 {
     return d->keyId;
 }
@@ -123,9 +123,9 @@ SigningRequest::Builder& SigningRequest::Builder::documentName(std::string name)
     d->req.d->documentName = std::move(name);
     return *this;
 }
-SigningRequest::Builder& SigningRequest::Builder::keyId(std::vector<std::uint8_t> id)
+SigningRequest::Builder& SigningRequest::Builder::keyId(LibreSCRS::Plugin::KeyId id)
 {
-    d->req.d->keyId = std::move(id);
+    d->req.d->keyId = id;
     return *this;
 }
 SigningRequest::Builder& SigningRequest::Builder::visualParams(VisualSignatureParams&& v)

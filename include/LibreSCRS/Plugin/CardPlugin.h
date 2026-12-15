@@ -13,6 +13,8 @@
 #include <LibreSCRS/Export.h>
 #include <LibreSCRS/Plugin/ActivationProfile.h>
 #include <LibreSCRS/Plugin/CardData.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Plugin/ReadResult.h>
@@ -58,8 +60,8 @@ struct CardPluginActivationAccessor;
 /// Plugins are instantiated once by @ref CardPluginService and shared across
 /// readers. Methods are @c const with respect to plugin identity and
 /// configuration, with the documented exception of the session-keyed mutators
-/// @ref setCredentials and @ref clearCredentials (see their Doxygen for the
-/// per-session storage invariant).
+/// @ref setCredentials, @ref depositPin and @ref clearCredentials (see their
+/// Doxygen for the per-session storage invariant).
 ///
 /// @par Thread-safety
 /// Plugins are required to be **thread-safe** (see API-POLICY §8): a single
@@ -71,11 +73,11 @@ struct CardPluginActivationAccessor;
 /// to be well-defined; concurrent calls against the *same* session are
 /// the caller's responsibility (see
 /// @ref LibreSCRS::SmartCard::CardSession's thread-safety contract).
-/// Plugin-internal per-session storage (the @ref setCredentials cache, any
-/// session-keyed mutables) MUST be keyed by `&session` (or an equivalent
-/// per-session identity) and protected by an internal mutex when updated
-/// concurrently — a plugin-scoped map keyed only by a credential label
-/// would corrupt cross-session state.
+/// Plugin-internal per-session storage (the @ref setCredentials cache, the
+/// PINs of @ref depositPin, any session-keyed mutables) MUST be keyed by
+/// `&session` (or an equivalent per-session identity) and protected by an
+/// internal mutex when updated concurrently — a plugin-scoped map keyed only
+/// by a credential name or a @ref PinId would corrupt cross-session state.
 ///
 /// @note ABI version is @c 9 (see `kCardPluginAbiVersion`). Plugin loaders
 ///       reject any plugin whose `card_plugin_abi_version()` differs from
@@ -89,32 +91,51 @@ struct CardPluginActivationAccessor;
 ///       `readCounters` virtual was inserted into the MIDDLE of the
 ///       vtable rather than appended, and this class grew three members
 ///       (`sizeof` 80 -> 168). v9 is also the first plugin ABI revision
-///       that moves together with the shared objects' SONAME. v9 also grows
-///       @ref CertificateData by its @c alwaysAuthenticate, @c canDerive and
-///       @c canSignPss members.
+///       that moves together with the shared objects' SONAME.
 ///       The `RSA_PSS_SHA*` values appended to @ref SignMechanism travel
 ///       through the existing @ref doSign slot and move nothing.
 ///
+/// @note v9 also carries the identity of keys and PINs. Every entry point
+///       that uses a key takes its @ref KeyId (@ref sign, @ref decipher,
+///       @ref activateSigningKey) and every one that names a PIN takes its
+///       @ref PinId (@ref changePIN, @ref unblockPIN,
+///       @ref activateTransportPin, @ref depositPin); each of those virtuals
+///       changed its parameters in the slot it already had. Three slots are
+///       appended at the end of the table, in this order: @ref doReadKeys,
+///       @ref doUnblockPIN and @ref doDepositPin. @ref CertificateData and
+///       @ref PinStatusEntry changed shape with them: the key handle, the
+///       card's key iD and the per-key flags left @ref CertificateData for
+///       @ref KeyData, which @ref readKeys returns, and a certificate now
+///       carries its @ref Pairing and the @ref KeyId it is paired with; a
+///       @ref PinStatusEntry carries its @ref PinId, the PIN that unblocks it
+///       and the keys it protects in place of the bare reference byte and the
+///       key-activation fields. @ref SignResultOutcome::KeyMismatch is
+///       appended. The number stays 9 because v9 has not been released; a
+///       host and its plugins are rebuilt from one revision.
+///
 /// @par Exceptions
-/// The card operations — @ref readCard, @ref readCertificates,
-/// @ref getPINList, @ref changePIN, @ref sign,
-/// @ref decipher, @ref activateTransportPin and
-/// @ref activateSigningKey — are public non-virtual wrappers over the
-/// protected @c do… virtual a plugin overrides. The wrapper catches whatever
+/// Eleven entry points are public non-virtual wrappers over the protected
+/// @c do… virtual a plugin overrides: the card operations @ref readCard,
+/// @ref readCertificates, @ref readKeys, @ref getPINList, @ref changePIN,
+/// @ref unblockPIN, @ref sign, @ref decipher, @ref activateTransportPin and
+/// @ref activateSigningKey, and @ref depositPin. The wrapper catches whatever
 /// that override throws, logs it, and returns the failure the result type
-/// already has (a @c PluginError outcome, a communication error, or an empty
-/// result where the type has no failure value). A plugin may therefore throw
-/// from those overrides, and a host never sees an exception from them,
-/// whichever plugin it loaded. The remaining virtuals are called directly and
-/// must not throw.
+/// already has (a @c PluginError outcome, a communication error, @c false, or
+/// an empty result where the type has no failure value). A plugin may
+/// therefore throw from those overrides, and a host never sees an exception
+/// from them, whichever plugin it loaded. The remaining virtuals are called
+/// directly and must not throw.
 ///
 /// Method groups:
 ///  - Identification (@ref pluginId, @ref probePriority) — set via @ref setIdentity
 ///  - Capabilities (@ref capabilities)
 ///  - Card matching (@ref canHandle, @ref canHandleConnection)
 ///  - Data reading (@ref readCard — unified, with optional streaming callback)
-///  - PKI (@ref readCertificates, PIN, signing, @ref decipher)
-///  - Auth (@ref preReadAuth, @ref changePIN)
+///  - Keys and certificates (@ref readKeys, @ref readCertificates, @ref sign,
+///    @ref decipher, @ref activateSigningKey)
+///  - PINs (@ref getPINList, @ref changePIN, @ref unblockPIN,
+///    @ref activateTransportPin, @ref depositPin)
+///  - Auth (@ref preReadAuth)
 ///  - Session credentials (@ref setCredentials, @ref clearCredentials) —
 ///    non-`const`, mutate per-session storage
 class LIBRESCRS_PUBLIC_API CardPlugin
@@ -282,6 +303,10 @@ public:
     // -- PKI -----------------------------------------------------------------
 
     /// @brief Return all certificates accessible on the card.
+    ///
+    /// Each entry says how it relates to a key of @ref readKeys
+    /// (@ref CertificateData::pairing) and, when its key is offered for
+    /// operations, which key that is (@ref CertificateData::key).
     /// @return The certificates; empty when the card has none, the plugin
     ///         does not read them, or its implementation threw.
     /// @note NVI wrapper. Plugins override @ref doReadCertificates instead.
@@ -302,6 +327,69 @@ public:
     /// @note NVI wrapper. Plugins override @ref doGetPINList instead.
     [[nodiscard]] std::vector<PinStatusEntry> getPINList(LibreSCRS::SmartCard::CardSession& session) const;
 
+    /// @brief Return every key on the card the plugin can name.
+    ///
+    /// Each entry is named by its @ref KeyData::id, the value the key-taking
+    /// entry points accept. A key whose public key the plugin cannot obtain
+    /// has no identity and is not listed. No two entries carry the same id.
+    ///
+    /// One signature, from the list of keys to the result. @c pinFromUser is
+    /// the value the host has just collected from the holder (a
+    /// @ref LibreSCRS::Secure::String), @c digest the SHA-256 of the message;
+    /// @ref ScopedPinDeposit is in `<LibreSCRS/Plugin/PinDeposit.h>`. The
+    /// mechanism follows the key: the example takes an EC key, which signs
+    /// that digest with @c ECDSA_SHA256; for an RSA key
+    /// (@c PublicKeyAlgorithm::RSA) it would be one of the RSA mechanisms,
+    /// with the input that mechanism names.
+    /// @code
+    /// const std::vector<KeyData> keys = plugin.readKeys(session);
+    /// const auto key = std::ranges::find_if(keys, [](const KeyData& k) {
+    ///     return k.canSign && k.protection != KeyProtection::Unknown &&
+    ///            k.keyInfo.algorithm == LibreSCRS::Certificate::PublicKeyAlgorithm::ECDSA;
+    /// });
+    /// if (key == keys.end())
+    ///     return; // the card has no EC key this plugin signs with
+    ///
+    /// // The PIN lives in the plugin for this operation and no longer. A
+    /// // plugin that does not take the deposit makes the constructor throw
+    /// // (depositPin answered false): nothing is signed without it.
+    /// std::optional<ScopedPinDeposit> deposit;
+    /// try {
+    ///     if (key->protection == KeyProtection::Pin)
+    ///         deposit.emplace(plugin, session, *key->pin, pinFromUser);
+    /// } catch (const std::runtime_error&) {
+    ///     return; // not deposited
+    /// }
+    ///
+    /// const SignResult r = plugin.sign(session, key->id, digest, SignMechanism::ECDSA_SHA256);
+    /// switch (r.outcome) {
+    /// case SignResultOutcome::Ok:
+    ///     use(r.signature); // already checked with key->publicKey
+    ///     break;
+    /// case SignResultOutcome::KeyMismatch:
+    ///     // The card answered, but not with a signature of the key that was
+    ///     // named. Nothing is returned, and another PIN prompt cannot help:
+    ///     // report the card as unusable for this key.
+    ///     break;
+    /// case SignResultOutcome::PinIncorrect:
+    /// case SignResultOutcome::PinBlocked:
+    ///     // getPINList says how many tries the PIN *key->pin has left.
+    ///     break;
+    /// default:
+    ///     break; // not signed; PluginError is not a hint to retry
+    /// }
+    /// @endcode
+    ///
+    /// @param session Live card session.
+    /// @return The keys; empty when the card has none, the plugin does not
+    ///         list them, or its implementation threw.
+    /// @par Thread-safety
+    /// As for the class: safe against calls on other sessions; calls on the
+    /// same @p session are serialised by the caller.
+    /// @note NVI wrapper. Plugins override @ref doReadKeys instead.
+    /// @since 5.0
+    [[nodiscard]] std::vector<KeyData> readKeys(LibreSCRS::SmartCard::CardSession& session) const;
+
 protected:
     /// @brief Plugin-side implementation of @ref getPINList. Default: empty.
     [[nodiscard]] virtual std::vector<PinStatusEntry> doGetPINList(LibreSCRS::SmartCard::CardSession& /*session*/) const
@@ -310,24 +398,68 @@ protected:
     }
 
 public:
-    /// @brief Change the PIN identified by @p pinLabel.
+    /// @brief Change the PIN @p pin.
     ///
-    /// In the 4.0 ABI (v6) plugin callers pass the old and new PIN directly as
+    /// Callers pass the old and new PIN directly as
     /// @ref LibreSCRS::Secure::String. Collecting them from the user is the
     /// caller's responsibility.
     ///
     /// @param session   Live card session.
-    /// @param pinLabel  PIN selector (plugin-specific — e.g. "UserPIN",
-    ///                  "SignaturePIN", "pin_<reference>"). Labels are not
-    ///                  secret material.
+    /// @param pin       The PIN to change, as published in
+    ///                  @ref PinStatusEntry::id. There is no "default PIN":
+    ///                  an id that names no PIN of the card, or more than
+    ///                  one, is refused before anything but reading reaches
+    ///                  the card.
     /// @param oldPin    Current PIN value; cleansed on @p oldPin destruction.
     /// @param newPin    New PIN value; cleansed on @p newPin destruction.
     /// @return PINResult describing the outcome;
-    ///         @ref PINResultOutcome::PluginError when the implementation threw.
+    ///         @ref PINResultOutcome::PluginError when @p pin names no
+    ///         single PIN of the card, or when the implementation threw.
+    /// @par Thread-safety
+    /// As for the class: safe against calls on other sessions; calls on the
+    /// same @p session are serialised by the caller.
     /// @note NVI wrapper. Plugins override @ref doChangePIN instead.
-    [[nodiscard]] PINResult changePIN(LibreSCRS::SmartCard::CardSession& session, std::string_view pinLabel,
+    [[nodiscard]] PINResult changePIN(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
                                       const LibreSCRS::Secure::String& oldPin,
                                       const LibreSCRS::Secure::String& newPin) const;
+
+    /// @brief Unblock the PIN @p pin with the unblocking code @p puk.
+    ///
+    /// @param session  Live card session.
+    /// @param pin      The blocked PIN, as published in @ref PinStatusEntry.
+    /// @param puk      The unblocking code that resets @p pin.
+    /// @param pukValue Value of the unblocking code; cleansed on destruction.
+    /// @param newPin   New value for @p pin; cleansed on destruction. EMPTY
+    ///                 means "no new PIN": the card keeps the value @p pin
+    ///                 had. Whether a new value is required, forbidden or
+    ///                 optional is a property of the card; a request that
+    ///                 does not fit is refused before any command is sent.
+    /// @return PINResult describing the outcome (@c retriesLeft refers to
+    ///         the unblocking code);
+    ///         @ref PINResultOutcome::Unsupported when the plugin or the card
+    ///         has no unblock operation for @p pin
+    ///         (@ref PinStatusEntry::unblockable is @c false, or its
+    ///         @ref PinStatusEntry::unblockStyle is
+    ///         @ref UnblockStyle::Unknown);
+    ///         @ref PINResultOutcome::PluginError when @p pin names no single
+    ///         PIN of the card, when @p puk is not the PIN that unblocks it
+    ///         (@ref PinStatusEntry::unblockedBy), when @p newPin is present
+    ///         where the card takes none or absent where the card requires
+    ///         one, or when the implementation threw;
+    ///         @ref PINResultOutcome::InvalidPin when @p pukValue is empty or
+    ///         longer than the card stores, or @p newPin breaks the length
+    ///         rule of @p pin, and when the card refuses the unblocking code;
+    ///         @ref PINResultOutcome::Blocked when the card reports the
+    ///         unblocking code blocked. Every refusal but the card's own
+    ///         comes before any command that could spend a try.
+    /// @par Thread-safety
+    /// As for the class: safe against calls on other sessions; calls on the
+    /// same @p session are serialised by the caller.
+    /// @note NVI wrapper. Plugins override @ref doUnblockPIN instead.
+    /// @since 5.0
+    [[nodiscard]] PINResult unblockPIN(LibreSCRS::SmartCard::CardSession& session, const PinId& pin, const PinId& puk,
+                                       const LibreSCRS::Secure::String& pukValue,
+                                       const LibreSCRS::Secure::String& newPin) const;
 
 protected:
     /// @brief Plugin-side implementation of @ref changePIN.
@@ -335,7 +467,7 @@ protected:
     ///       (`outcome == PINResultOutcome::Unsupported`), so a caller that
     ///       reaches the default base implementation can distinguish "plugin
     ///       did not implement changePIN" from a real card-side failure.
-    [[nodiscard]] virtual PINResult doChangePIN(LibreSCRS::SmartCard::CardSession& session, std::string_view pinLabel,
+    [[nodiscard]] virtual PINResult doChangePIN(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
                                                 const LibreSCRS::Secure::String& oldPin,
                                                 const LibreSCRS::Secure::String& newPin) const
     {
@@ -349,7 +481,7 @@ protected:
         static_assert(LibreSCRS::Auth::SecretParameter<decltype(newPin)>,
                       "doChangePIN newPin parameter must be Secure::String const&");
         (void)session;
-        (void)pinLabel;
+        (void)pin;
         (void)oldPin;
         (void)newPin;
         PINResult r;
@@ -358,7 +490,7 @@ protected:
     }
 
 public:
-    /// @brief Perform on-card signing with the key identified by @p keyReference.
+    /// @brief Perform on-card signing with the key @p key names.
     ///
     /// Public non-virtual entry point (NVI, *Effective C++* 3e Item 39 —
     /// same rationale as @ref readCard: a public non-virtual interface
@@ -367,9 +499,10 @@ public:
     /// @ref doSign when @ref LibreSCRS::CancelToken::isCancelled() returns true).
     ///
     /// @param session      Live card session.
-    /// @param keyReference Raw on-card key reference: the
-    ///                     @ref CertificateData::keyFID of the certificate
-    ///                     whose key signs.
+    /// @param key          Identity of the key that signs: a @ref KeyData::id
+    ///                     @ref readKeys reported for @p session. An identity
+    ///                     that names no key of the card, or more than one,
+    ///                     is refused before a PIN is presented.
     /// @param data         Bytes to sign. Interpretation (raw vs. hash) is
     ///                     defined by @p mechanism. The wrapper does NOT take
     ///                     ownership of @p data and does NOT zero the buffer
@@ -380,29 +513,47 @@ public:
     /// @param token Cancellation token. Default = no cancellation. Observed at
     ///              the wrapper for pre-dispatch short-circuit.
     /// @return @ref SignResult whose @ref SignResult::ok evaluates to false on
-    ///         any failure. The wrapper sets
-    ///         @ref SignResultOutcome::Cancelled for the early short-circuit
-    ///         case (since 4.0), and @ref SignResultOutcome::PluginError when
-    ///         the implementation threw.
-    /// @note PIN for the operation: when a @c "pin" credential is deposited for
-    ///       @p session (@ref setCredentials), a plugin that signs presents it
-    ///       to the card (VERIFY) and signs in ONE card transaction, so nothing
-    ///       can come between the two. A host using a key whose
-    ///       CertificateData says the card wants the PIN for every operation
-    ///       MUST use this path -- deposit, call this, then erase with an empty
-    ///       @c "pin": the card is never asked to verify the PIN in a
-    ///       separate call, because such a key's verified state does not
-    ///       survive between two plugin calls. A
-    ///       refused PIN is reported as @ref SignResultOutcome::PinIncorrect, or
-    ///       @ref SignResultOutcome::PinBlocked when the card reports the PIN blocked.
+    ///         any failure. A signature that comes back was checked with the
+    ///         public key of @p key (@ref KeyData::publicKey) first:
+    ///         @ref SignResultOutcome::KeyMismatch when what the card
+    ///         returned does not verify with the named key's public key --
+    ///         no signature is returned then.
+    ///         @ref SignResultOutcome::PluginError when @p key names no
+    ///         single key of the card, names a key the plugin does not sign
+    ///         with (@ref KeyData::canSign is @c false) or one whose
+    ///         protection is @ref KeyProtection::Unknown -- all three before
+    ///         a PIN is presented -- and when the implementation threw. The
+    ///         wrapper sets @ref SignResultOutcome::Cancelled for the early
+    ///         short-circuit case (since 4.0).
+    /// @note PIN for the operation: the value deposited for @p session under
+    ///       the PIN the key names (@ref depositPin with @ref KeyData::pin) is
+    ///       what a plugin that signs presents to the card (VERIFY), and it
+    ///       signs in the SAME card transaction, so nothing can come between
+    ///       the two. A deposit under any other @ref PinId is not used. A
+    ///       host using a key whose @ref KeyData::alwaysAuthenticate is
+    ///       @c true MUST use this path -- deposit, call this, then erase the
+    ///       deposit (@ref ScopedPinDeposit does both ends): the card is
+    ///       never asked to verify the PIN in a separate call, because such a
+    ///       key's verified state does not survive between two plugin calls.
+    ///       A refused PIN is reported as @ref SignResultOutcome::PinIncorrect,
+    ///       or @ref SignResultOutcome::PinBlocked when the card reports the
+    ///       PIN blocked. A key of @ref KeyProtection::None runs without a
+    ///       VERIFY whatever is deposited.
+    /// @note With nothing deposited for the PIN of a @ref KeyProtection::Pin
+    ///       key, a plugin is free to refuse or to let the card decide: the
+    ///       PKCS#15 plugin answers @ref SignResultOutcome::PluginError and
+    ///       presents no PIN; the OpenSC plugin sends the operation to the
+    ///       card without a VERIFY unless the key is
+    ///       @ref KeyData::alwaysAuthenticate, and the card answers by the
+    ///       state the session is in.
     /// @since 4.0
     /// @note NVI wrapper. Plugins override @ref doSign instead.
-    [[nodiscard]] SignResult sign(LibreSCRS::SmartCard::CardSession& session, std::uint16_t keyReference,
+    [[nodiscard]] SignResult sign(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                   std::span<const std::uint8_t> data, SignMechanism mechanism,
                                   CancelToken token = {}) const;
 
     /// @brief RSA decryption or EC key agreement with the on-card key
-    ///        @p keyReference.
+    ///        @p key names (a @ref KeyData::id @ref readKeys reported).
     ///
     /// Public NVI (mirrors @ref sign): the wrapper observes @p token and
     /// short-circuits to @ref DecipherResultOutcome::Cancelled before
@@ -415,32 +566,56 @@ public:
     /// comes back IS -- the caller owns cleansing the returned bytes. An
     /// implementation that throws is reported as
     /// @ref DecipherResultOutcome::PluginError.
-    /// @note PIN for the operation: when a @c "pin" credential is deposited for
-    ///       @p session (@ref setCredentials), a plugin that deciphers presents it
-    ///       to the card (VERIFY) and deciphers in ONE card transaction, so nothing
-    ///       can come between the two. A host using a key whose
-    ///       CertificateData says the card wants the PIN for every operation
-    ///       MUST use this path -- deposit, call this, then erase with an empty
-    ///       @c "pin": the card is never asked to verify the PIN in a
-    ///       separate call, because such a key's verified state does not
-    ///       survive between two plugin calls. A
-    ///       refused PIN is reported as @ref DecipherResultOutcome::PinIncorrect, or
-    ///       @ref DecipherResultOutcome::PinBlocked when the card reports the PIN blocked.
+    /// A plugin that implements the mechanism refuses, with
+    /// @ref DecipherResultOutcome::PluginError and before a PIN is presented,
+    /// a @p key that names no single key of the card, a key whose
+    /// @ref KeyData::canDecipher (for @ref DecipherMechanism::RSA_PKCS1_V15)
+    /// or @ref KeyData::canDerive (for @ref DecipherMechanism::ECDH_RAW) is
+    /// @c false, and a key of @ref KeyProtection::Unknown. A plugin that does
+    /// not implement it answers @ref DecipherResultOutcome::NotImplemented.
+    /// @note PIN for the operation: as for @ref sign. The value deposited for
+    ///       @p session under the PIN the key names (@ref depositPin with
+    ///       @ref KeyData::pin) is presented to the card (VERIFY) in the SAME
+    ///       card transaction as the operation. A host using a key whose
+    ///       @ref KeyData::alwaysAuthenticate is @c true MUST use this path
+    ///       -- deposit, call this, then erase the deposit: such a key's
+    ///       verified state does not survive between two plugin calls. A
+    ///       refused PIN is reported as @ref DecipherResultOutcome::PinIncorrect,
+    ///       or @ref DecipherResultOutcome::PinBlocked when the card reports
+    ///       the PIN blocked.
     /// @since 5.0
     /// @note NVI wrapper. Plugins override @ref doDecipher instead.
-    [[nodiscard]] DecipherResult decipher(LibreSCRS::SmartCard::CardSession& session, std::uint16_t keyReference,
+    [[nodiscard]] DecipherResult decipher(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                           std::span<const std::uint8_t> ciphertext, DecipherMechanism mechanism,
                                           CancelToken token = {}) const;
 
 protected:
     /// @brief Plugin-side implementation of @ref sign. Operation is treated as
     ///        atomic; the base wrapper handles the pre-dispatch short-circuit.
+    ///
+    /// What an override owes the host, beyond signing:
+    /// - @p key is looked up among the keys the plugin describes
+    ///   (@ref doReadKeys). No key, more than one, a key whose
+    ///   @ref KeyData::canSign is @c false or whose protection is
+    ///   @ref KeyProtection::Unknown is answered with
+    ///   @ref SignResultOutcome::PluginError, before a PIN is presented.
+    /// - The PIN presented is the one deposited under the key's own
+    ///   @ref KeyData::pin (@ref doDepositPin), in the transaction that signs.
+    /// - The card's answer is brought to the form @ref SignMechanism states
+    ///   -- ECDSA as raw `r || s`, an RSA signature of exactly the modulus
+    ///   length, a shorter card reply left-padded with zeros (the same
+    ///   integer, RFC 8017 I2OSP) -- and then checked with
+    ///   @ref signatureVerifies against the key's @ref KeyData::publicKey.
+    ///   What does not verify is @ref SignResultOutcome::KeyMismatch with an
+    ///   empty signature; a signature never leaves the plugin unchecked. An
+    ///   RSA signature shorter than the modulus is refused by that check and
+    ///   by the signing service's own.
     /// @since 4.0
-    [[nodiscard]] virtual SignResult doSign(LibreSCRS::SmartCard::CardSession& session, std::uint16_t keyReference,
+    [[nodiscard]] virtual SignResult doSign(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                             std::span<const std::uint8_t> data, SignMechanism mechanism) const
     {
         (void)session;
-        (void)keyReference;
+        (void)key;
         (void)data;
         (void)mechanism;
         SignResult r;
@@ -480,14 +655,9 @@ public:
     ///       SHOULD exclude `CardCapabilities::PinManagement` from its
     ///       @ref capabilities bitfield and leave this method at the
     ///       no-op default.
-    /// @note For the key @c "pin" an EMPTY @p value erases the PIN stored for
-    ///       @p session and nothing else: the session's other plugin state (its
-    ///       secure-messaging requirement, cached card structure, a CAN) stays,
-    ///       unlike @ref clearCredentials, which forgets the whole session. A
-    ///       host that signs with a key whose @ref CertificateData says the
-    ///       card wants the PIN per operation erases it this way after each
-    ///       operation. A later sign without a new @c "pin" fails without
-    ///       sending anything to the card.
+    /// @note The PIN of a key is not a credential of this method: it is
+    ///       deposited with @ref depositPin, under the @ref PinId it belongs
+    ///       to. A key this method does not know is ignored.
     /// @note Non-`const` since ABI v6 (4.0). The earlier `const`
     ///       qualifier was cosmetic — plugins held their per-session cache
     ///       in `mutable` members guarded by an internal mutex, which hid
@@ -512,6 +682,44 @@ public:
     /// reader. Non-`const` since ABI v6 (4.0) — see the note on
     /// @ref setCredentials for why.
     virtual void clearCredentials(LibreSCRS::SmartCard::CardSession& /*session*/) noexcept {}
+
+    /// @brief Deposit @p value for the PIN @p pin on @p session, for the
+    ///        plugin to present to the card inside a later operation.
+    ///
+    /// An EMPTY @p value erases the deposit for @p pin and nothing else:
+    /// deposits for other PINs and the session's other plugin state stay,
+    /// unlike @ref clearCredentials, which forgets the whole session. Nothing
+    /// is sent to the card; a @p pin the card does not know is accepted and
+    /// simply never used. The value is used only by an operation with a key
+    /// whose @ref KeyData::pin equals @p pin (@ref sign, @ref decipher); a
+    /// host that holds it for longer than one operation erases it when it is
+    /// done, and @ref ScopedPinDeposit does that for one scope.
+    ///
+    /// Where a plugin keeps the value decides when it can take one. A plugin
+    /// that keys its deposits by the session alone takes a value at any time
+    /// (the PKCS#15 plugin). A plugin that keeps them in the state it creates
+    /// when it recognises the card has nowhere to put a value before
+    /// @ref canHandleConnection accepted @p session, and answers @c false
+    /// (the OpenSC plugin). A host deposits for the plugin the registry
+    /// matched with the card, after the match, and reads @c false as "not
+    /// deposited".
+    ///
+    /// @param session Live card session — the per-session key of the deposit.
+    /// @param pin     The PIN the value belongs to.
+    /// @param value   PIN value; cleansed on destruction.
+    /// @return @c true when the plugin's state after the call is the one
+    ///         asked for: the value is held, or (empty @p value) no value is
+    ///         held for @p pin. @c false when the plugin does not keep PINs
+    ///         or has no state for @p session yet, and was asked to hold a
+    ///         value, or when its implementation threw.
+    /// @par Thread-safety
+    /// As for @ref setCredentials: non-`const`, mutates per-session storage;
+    /// safe against calls on other sessions, and calls on the same
+    /// @p session are serialised by the caller.
+    /// @note NVI wrapper. Plugins override @ref doDepositPin instead.
+    /// @since 5.0
+    [[nodiscard]] bool depositPin(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
+                                  const LibreSCRS::Secure::String& value);
 
 protected:
     // -- Channel activation --------------------------------------------------
@@ -729,22 +937,22 @@ protected:
     /// @note Appended as a single new vtable slot in 5.0 (ABI-additive,
     ///       introduced under ABI v8) rather than shifting the existing
     ///       slots. Do not relocate it above an existing virtual. Later
-    ///       additions (@ref doActivateTransportPin, @ref doActivateSigningKey)
+    ///       additions (@ref doActivateTransportPin, @ref doActivateSigningKey,
+    ///       @ref doReadKeys, @ref doUnblockPIN, @ref doDepositPin)
     ///       appended after it; the append anchor for future virtuals sits
-    ///       on @ref doActivateSigningKey — the true LAST virtual. The v8 ->
+    ///       on @ref doDepositPin — the true LAST virtual. The v8 ->
     ///       v9 bump (removal of the superseded `getPINTriesLeft` slot, and
     ///       the readCounters virtual's mid-table insertion earlier in
     ///       this class) does not move any slot in this decipher region; nor
     ///       does v9's turning the PIN and certificate entry points into
     ///       wrappers, which renamed each of their virtuals in its slot.
     /// @since 5.0
-    [[nodiscard]] virtual DecipherResult doDecipher(LibreSCRS::SmartCard::CardSession& session,
-                                                    std::uint16_t keyReference,
+    [[nodiscard]] virtual DecipherResult doDecipher(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                                     std::span<const std::uint8_t> ciphertext,
                                                     DecipherMechanism mechanism) const
     {
         (void)session;
-        (void)keyReference;
+        (void)key;
         (void)ciphertext;
         (void)mechanism;
         DecipherResult r;
@@ -759,39 +967,56 @@ public:
     ///        the issuance transport value (card op: CHANGE REFERENCE DATA;
     ///        exact command form is family-specific).
     /// @param session         Live card session.
-    /// @param pinLabel        PIN selector (plugin-specific; not secret).
+    /// @param pin             The transport-mode PIN, as published in
+    ///                        @ref PinStatusEntry::id.
     /// @param transportValue  Transport PIN value; cleansed on destruction.
     /// @param newPin          Holder's new PIN value; cleansed on destruction.
     /// @return PINResult describing the outcome;
-    ///         @ref PINResultOutcome::PluginError when the implementation threw.
+    ///         @ref PINResultOutcome::PluginError when @p pin names no
+    ///         single PIN of the card, or when the implementation threw.
+    /// @par Thread-safety
+    /// As for the class: safe against calls on other sessions; calls on the
+    /// same @p session are serialised by the caller.
     /// @note NVI wrapper. Plugins override @ref doActivateTransportPin instead.
     /// @since 5.0
-    [[nodiscard]] PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession& session, std::string_view pinLabel,
+    [[nodiscard]] PINResult activateTransportPin(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
                                                  const LibreSCRS::Secure::String& transportValue,
                                                  const LibreSCRS::Secure::String& newPin) const;
 
-    /// @brief Activate the (deactivated) signing key: VERIFY the operational
-    ///        SIGN PIN and perform the key ACTIVATE, self-contained within
-    ///        one locked session/transaction (PIN-ALWAYS lock discipline).
-    ///        On success the plugin clears any security state it established
-    ///        before returning.
+    /// @brief Activate the (deactivated) signing key @p key: VERIFY the PIN
+    ///        that protects it and perform the key ACTIVATE, self-contained
+    ///        within one locked session/transaction (PIN-ALWAYS lock
+    ///        discipline). On success the plugin clears any security state
+    ///        it established before returning.
     /// @param session  Live card session.
-    /// @param signPin  Operational SIGN PIN; cleansed on destruction.
-    /// @return `Ok` on success; `InvalidPin`/`Blocked` when the VERIFY step
-    ///         fails (retriesLeft refers to the SIGN PIN);
+    /// @param key      The key to activate, as published in @ref KeyData::id.
+    /// @param signPin  Value of the PIN that protects @p key
+    ///                 (@ref KeyData::pin); cleansed on destruction.
+    /// @return `Ok` on success; `Unsupported` when the plugin cannot
+    ///         activate @p key (@ref KeyData::activatable is false), or
+    ///         knows no activation command for the card's family — the PIN
+    ///         is then not presented; `InvalidPin`/`Blocked` when the
+    ///         VERIFY step fails (retriesLeft refers to the key's PIN), and
+    ///         `InvalidPin` without a VERIFY when @p signPin breaks the
+    ///         length rule of that PIN;
     ///         `KeyActivationFailed` when VERIFY succeeded but ACTIVATE failed;
-    ///         `PluginError` when the implementation threw.
+    ///         `PluginError` when @p key names no single key of the card,
+    ///         when the key is not protected by a PIN the plugin can name
+    ///         (@ref KeyData::protection is not @ref KeyProtection::Pin), or
+    ///         when the implementation threw.
+    /// @par Thread-safety
+    /// As for the class: safe against calls on other sessions; calls on the
+    /// same @p session are serialised by the caller.
     /// @note NVI wrapper. Plugins override @ref doActivateSigningKey instead.
     /// @since 5.0
-    [[nodiscard]] PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession& session,
+    [[nodiscard]] PINResult activateSigningKey(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                                const LibreSCRS::Secure::String& signPin) const;
 
 protected:
     /// @brief Plugin-side implementation of @ref activateTransportPin.
     /// @note Safe default: `PINResultOutcome::Unsupported` (base not overridden).
     /// @since 5.0
-    [[nodiscard]] virtual PINResult doActivateTransportPin(LibreSCRS::SmartCard::CardSession& session,
-                                                           std::string_view pinLabel,
+    [[nodiscard]] virtual PINResult doActivateTransportPin(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
                                                            const LibreSCRS::Secure::String& transportValue,
                                                            const LibreSCRS::Secure::String& newPin) const
     {
@@ -800,7 +1025,7 @@ protected:
         static_assert(LibreSCRS::Auth::SecretParameter<decltype(newPin)>,
                       "doActivateTransportPin newPin parameter must be Secure::String const&");
         (void)session;
-        (void)pinLabel;
+        (void)pin;
         (void)transportValue;
         (void)newPin;
         PINResult r;
@@ -810,20 +1035,74 @@ protected:
 
     /// @brief Plugin-side implementation of @ref activateSigningKey.
     /// @note Safe default: `PINResultOutcome::Unsupported`.
-    /// @note Declared as the LAST virtual in the class: future virtuals
-    ///       must be appended AFTER this one so every existing vtable
-    ///       slot keeps its position (ABI-additive evolution).
     /// @since 5.0
-    [[nodiscard]] virtual PINResult doActivateSigningKey(LibreSCRS::SmartCard::CardSession& session,
+    [[nodiscard]] virtual PINResult doActivateSigningKey(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                                          const LibreSCRS::Secure::String& signPin) const
     {
         static_assert(LibreSCRS::Auth::SecretParameter<decltype(signPin)>,
                       "doActivateSigningKey signPin parameter must be Secure::String const&");
         (void)session;
+        (void)key;
         (void)signPin;
         PINResult r;
         r.outcome = PINResultOutcome::Unsupported;
         return r;
+    }
+
+    /// @brief Plugin-side implementation of @ref readKeys. Default: empty.
+    ///
+    /// An override returns one @ref KeyData per key it can name: the identity
+    /// and public key from @ref CanonicalPublicKey, the PIN from the key's
+    /// own record (@ref KeyData::pin, the same @ref PinId
+    /// @ref doGetPINList publishes for that PIN), and capability flags that
+    /// are @c true only for what the plugin will actually run -- they are
+    /// enforced by @ref doSign and @ref doDecipher, not advisory. The
+    /// certificates @ref doReadCertificates returns pair with these keys by
+    /// public key (@ref Pairing).
+    /// @note First of the three slots v9 appends for key and PIN identity;
+    ///       @ref doUnblockPIN and @ref doDepositPin follow it.
+    /// @since 5.0
+    [[nodiscard]] virtual std::vector<KeyData> doReadKeys(LibreSCRS::SmartCard::CardSession& /*session*/) const
+    {
+        return {};
+    }
+
+    /// @brief Plugin-side implementation of @ref unblockPIN.
+    /// @note Safe default: `PINResultOutcome::Unsupported`.
+    /// @since 5.0
+    [[nodiscard]] virtual PINResult doUnblockPIN(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
+                                                 const PinId& puk, const LibreSCRS::Secure::String& pukValue,
+                                                 const LibreSCRS::Secure::String& newPin) const
+    {
+        static_assert(LibreSCRS::Auth::SecretParameter<decltype(pukValue)>,
+                      "doUnblockPIN pukValue parameter must be Secure::String const&");
+        static_assert(LibreSCRS::Auth::SecretParameter<decltype(newPin)>,
+                      "doUnblockPIN newPin parameter must be Secure::String const&");
+        (void)session;
+        (void)pin;
+        (void)puk;
+        (void)pukValue;
+        (void)newPin;
+        PINResult r;
+        r.outcome = PINResultOutcome::Unsupported;
+        return r;
+    }
+
+    /// @brief Plugin-side implementation of @ref depositPin.
+    /// @note Safe default: a plugin that keeps no PIN has nothing to erase
+    ///       and cannot take one, so only an empty @p value is honoured.
+    /// @note Declared as the LAST virtual in the class: future virtuals
+    ///       must be appended AFTER this one so every existing vtable
+    ///       slot keeps its position (ABI-additive evolution).
+    /// @since 5.0
+    [[nodiscard]] virtual bool doDepositPin(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
+                                            const LibreSCRS::Secure::String& value)
+    {
+        static_assert(LibreSCRS::Auth::SecretParameter<decltype(value)>,
+                      "doDepositPin value parameter must be Secure::String const&");
+        (void)session;
+        (void)pin;
+        return value.empty();
     }
 
 protected:

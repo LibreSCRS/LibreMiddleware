@@ -9,14 +9,17 @@
 
 #include <LibreSCRS/Logging.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 
+#include <stdexcept>
+
 namespace LibreSCRS::Plugin {
 
-/// @brief Deposits a PIN in a card plugin for @p session (the plugin's
-///        `"pin"` credential) and erases it again when the scope ends,
-///        whichever way it ends.
+/// @brief Deposits the value of one PIN in a card plugin for @p session
+///        (@ref CardPlugin::depositPin) and erases that deposit again when
+///        the scope ends, whichever way it ends.
 ///
 /// The one rule every host follows for the PIN of a signature: it lives in
 /// the plugin for the operation and no longer -- unless the operation
@@ -25,25 +28,36 @@ namespace LibreSCRS::Plugin {
 /// (@ref keepForLease). A kept PIN stays deposited until the host erases it
 /// or calls @ref CardPlugin::clearCredentials for the session.
 ///
-/// A deposit that throws half-way is erased before the exception leaves the
-/// constructor. Erasing never throws out of the destructor; an erase that
+/// A deposit the plugin does not take is erased and reported as
+/// @c std::runtime_error from the constructor: nothing is left half
+/// deposited. Erasing never throws out of the destructor; an erase that
 /// fails is logged as a warning, since the PIN may then still be in the
-/// plugin until its session ends.
+/// plugin until its session ends. Only the deposit for the PIN named here is
+/// erased; deposits for other PINs stay.
 ///
 /// Header-only: nothing here is an exported symbol.
+///
+/// @par Thread-safety
+/// Not thread-safe: one object belongs to the one operation that made it. The
+/// calls it makes on the plugin are the plugin's own
+/// (@ref CardPlugin::depositPin).
 /// @since 5.0
 class ScopedPinDeposit
 {
 public:
-    ScopedPinDeposit(CardPlugin& plugin, LibreSCRS::SmartCard::CardSession& session,
-                     const LibreSCRS::Secure::String& pin)
-        : plugin(&plugin), session(session)
+    /// @param plugin  The plugin that keeps the deposit.
+    /// @param session The session the deposit is for.
+    /// @param pin     The PIN the value belongs to (@ref KeyData::pin of the
+    ///                key the operation uses).
+    /// @param value   The PIN's value.
+    /// @throws std::runtime_error when the plugin does not take the deposit.
+    ScopedPinDeposit(CardPlugin& plugin, LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
+                     const LibreSCRS::Secure::String& value)
+        : plugin(&plugin), session(session), pin(pin)
     {
-        try {
-            plugin.setCredentials(session, "pin", pin);
-        } catch (...) {
+        if (!plugin.depositPin(session, this->pin, value)) {
             erase();
-            throw;
+            throw std::runtime_error("the card plugin did not take the PIN deposit");
         }
     }
 
@@ -69,10 +83,12 @@ private:
     {
         if (plugin == nullptr)
             return;
+        // depositPin contains what its implementation throws; false means the
+        // plugin's own session teardown is then what forgets the PIN.
         try {
-            plugin->setCredentials(session, "pin", LibreSCRS::Secure::String{});
+            if (!plugin->depositPin(session, pin, LibreSCRS::Secure::String{}))
+                reportFailedErase();
         } catch (...) {
-            // The plugin's own session teardown is then what forgets the PIN.
             reportFailedErase();
         }
         plugin = nullptr;
@@ -91,6 +107,7 @@ private:
 
     CardPlugin* plugin;
     LibreSCRS::SmartCard::CardSession& session;
+    PinId pin;
 };
 
 } // namespace LibreSCRS::Plugin

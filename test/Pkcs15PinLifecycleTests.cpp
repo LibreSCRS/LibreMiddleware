@@ -22,6 +22,7 @@
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/CardPluginService.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
@@ -34,6 +35,7 @@
 #include "pkcs15_card.h"
 
 #include "ScriptedPkcs15Card.h"
+#include "ec_test_key.h"
 
 #include <apdu.h>
 #include <pcsc_connection.h>
@@ -55,7 +57,10 @@ namespace {
 
 using LibreSCRS::Plugin::CardPlugin;
 using LibreSCRS::Plugin::CardPluginService;
+using LibreSCRS::Plugin::KeyId;
+using LibreSCRS::Plugin::PinId;
 using LibreSCRS::Plugin::PinKind;
+using LibreSCRS::Plugin::PinScope;
 using LibreSCRS::Plugin::PinState;
 using LibreSCRS::SecureChannel::PlainChannel;
 using LibreSCRS::SecureChannel::TestSupport::FakePCSCConnection;
@@ -65,6 +70,10 @@ using LibreSCRS::SmartCard::detail::ChannelInjector;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
 using LibreSCRS::SmartCard::Testing::makeDetachedCardSession;
+using LibreSCRS::TestSupport::certificateRecord;
+using LibreSCRS::TestSupport::ecPrivateKeyRecordFor;
+using LibreSCRS::TestSupport::joined;
+using LibreSCRS::TestSupport::makeEcTestKey;
 using LibreSCRS::TestSupport::odfPointingAtAodf;
 using LibreSCRS::TestSupport::pkcs15Aid;
 using LibreSCRS::TestSupport::plainPinAodf;
@@ -140,14 +149,19 @@ bool isActivateCmd(const APDUCommand& cmd)
     return cmd.ins == 0x44; // ISO ACTIVATE
 }
 
+// Neither RESET RETRY COUNTER nor any VERIFY (with or without data) reached
+// the card from @p mark on: nothing an unblock could spend a try with.
+bool noUnblockCommandSince(const std::vector<APDUCommand>& log, std::size_t mark)
+{
+    return std::none_of(log.begin() + static_cast<std::ptrdiff_t>(mark), log.end(),
+                        [](const APDUCommand& cmd) { return cmd.ins == 0x2C || cmd.ins == 0x20; });
+}
+
 // SELECT BY FID for the AODF (0x4408, per odfPointingAtAodf()) —
-// reaching the wire proves a call actually engaged card.readProfile(),
-// distinguishing "the override ran its full evidence-scan/derivation logic
-// and correctly found no keyActivatable candidate" from "the call never
-// reached the override at all" (the base CardPlugin::activateSigningKey
-// default touches the session/channel not at all, so it could never
-// produce this SELECT either) — needed because both paths otherwise report
-// the SAME PINResultOutcome::Unsupported.
+// reaching the wire proves a call actually engaged card.readProfile(): the
+// plugin's override ran and looked the card up, where the base
+// CardPlugin::activateSigningKey default touches the session/channel not at
+// all and could never produce this SELECT.
 bool isSelectAodfFid(const APDUCommand& cmd)
 {
     return cmd.ins == 0xA4 && cmd.p1 == 0x00 && cmd.data.size() == 2 && cmd.data[0] == 0x44 && cmd.data[1] == 0x08;
@@ -180,6 +194,21 @@ const LibreSCRS::Plugin::PinStatusEntry& findByLabel(const std::vector<LibreSCRS
     const auto it = std::find_if(entries.begin(), entries.end(), [label](const auto& e) { return e.label == label; });
     EXPECT_NE(it, entries.end()) << "no entry with the requested label";
     return it == entries.end() ? sentinel : *it;
+}
+
+// The id the plugin publishes for the PIN it lists under @p label: what a PIN
+// operation names that PIN by.
+PinId listedPinId(const CardPlugin& plugin, CardSession& session, std::string_view label)
+{
+    return findByLabel(plugin.getPINList(session), label).id;
+}
+
+// An identity no key of any scripted card has.
+KeyId noSuchKey()
+{
+    KeyId id;
+    id.bytes.fill(0xEE);
+    return id;
 }
 
 // ---------------------------------------------------------------------------
@@ -389,6 +418,29 @@ FakeCardRig makeIssuerToolFamilyRig(const char* readerName)
                    {{0x01, 3}});
 }
 
+// @p files with one EC key added (object id 01, reference 0x47) and the
+// certificate @p certDer over it: the ODF names a private key directory and a
+// certificate directory beside the AODF. The key is protected by the PIN whose
+// object id is @p authId; empty, it names none.
+std::map<std::uint16_t, std::vector<std::uint8_t>> withOneKey(std::map<std::uint16_t, std::vector<std::uint8_t>> files,
+                                                              const std::vector<std::uint8_t>& certDer,
+                                                              const std::vector<std::uint8_t>& authId = {0x01})
+{
+    files[0x5031] = joined({{0xA0, 0x06, 0x30, 0x04, 0x04, 0x02, 0x44, 0x01},
+                            {0xA4, 0x06, 0x30, 0x04, 0x04, 0x02, 0x44, 0x04},
+                            odfPointingAtAodf()});
+    files[0x4401] = ecPrivateKeyRecordFor(0x01, 0x47, authId, 0x5015, false);
+    files[0x4404] = certificateRecord(0x01, 0x4410);
+    files[0x4410] = certDer;
+    return files;
+}
+
+// The plain PIN behind @p tokenInfo, as a file set.
+std::map<std::uint16_t, std::vector<std::uint8_t>> plainPinCard(std::vector<std::uint8_t> tokenInfo)
+{
+    return {{0x5031, odfPointingAtAodf()}, {0x5032, std::move(tokenInfo)}, {0x4408, plainPinAodf()}};
+}
+
 std::shared_ptr<CardPlugin> loadPkcs15Plugin(CardPluginService& registry)
 {
     for (const auto& p : registry.plugins()) {
@@ -436,7 +488,7 @@ TEST(Pkcs15PinLifecycle, AppletSuiteGen1AodfProducesClassifiedEntries)
     // overclaim — a non-PACE family keeps a disabled service PIN as a PIN.
     // The CAN has no VERIFY-able reference, so its counter stays absent.
     EXPECT_EQ(can.label, "PACE CAN");
-    EXPECT_EQ(can.reference, 0x02);
+    EXPECT_EQ(can.id.reference, 0x02);
     EXPECT_EQ(can.kind, PinKind::Can);
     EXPECT_FALSE(can.canChange); // change-disabled AODF veto + Can is never changeable
     EXPECT_FALSE(can.unblockable);
@@ -449,7 +501,7 @@ TEST(Pkcs15PinLifecycle, AppletSuiteGen1AodfProducesClassifiedEntries)
     // NOT advertised (RRC variant not hardware-verified) even though the
     // AODF chains it to the PUK.
     EXPECT_EQ(user.label, "User PIN");
-    EXPECT_EQ(user.reference, 0x86);
+    EXPECT_EQ(user.id.reference, 0x86);
     EXPECT_EQ(user.kind, PinKind::UserPin);
     EXPECT_EQ(user.state, PinState::Operational);
     EXPECT_TRUE(user.canChange);
@@ -473,7 +525,7 @@ TEST(Pkcs15PinLifecycle, AppletSuiteGen1AodfProducesClassifiedEntries)
     // the regression guard against a DOCP-less card spuriously reporting
     // usage/unblock counters it never asserted.
     EXPECT_EQ(puk.label, "Global PUK");
-    EXPECT_EQ(puk.reference, 0x93);
+    EXPECT_EQ(puk.id.reference, 0x93);
     EXPECT_EQ(puk.kind, PinKind::Puk);
     EXPECT_EQ(puk.state, PinState::Operational);
     EXPECT_FALSE(puk.canChange);
@@ -488,7 +540,7 @@ TEST(Pkcs15PinLifecycle, AppletSuiteGen1AodfProducesClassifiedEntries)
     // (path 3F00 0DF5), separating it from a user PIN; the row advertises
     // change and retriesMax=3.
     EXPECT_EQ(sign.label, "Signature PIN");
-    EXPECT_EQ(sign.reference, 0x92);
+    EXPECT_EQ(sign.id.reference, 0x92);
     EXPECT_EQ(sign.kind, PinKind::SignPin);
     EXPECT_EQ(sign.state, PinState::Operational);
     EXPECT_TRUE(sign.canChange);
@@ -524,7 +576,7 @@ TEST(Pkcs15PinLifecycle, DisabledServicePinOnNonPaceCardStaysUserPin)
         {{0x03, 3}});
     const auto entries = plugin->getPINList(*rig.session);
     ASSERT_EQ(entries.size(), 1u);
-    EXPECT_EQ(entries[0].reference, 0x03);
+    EXPECT_EQ(entries[0].id.reference, 0x03);
     EXPECT_EQ(entries[0].kind, PinKind::UserPin); // NOT Can
     EXPECT_FALSE(entries[0].canChange);           // change-disabled veto
 }
@@ -546,7 +598,7 @@ TEST(Pkcs15PinLifecycle, UnknownCardEntriesStayConservative)
 
     const auto& pin = entries[0];
     EXPECT_EQ(pin.label, "PIN");
-    EXPECT_EQ(pin.reference, 0x01);
+    EXPECT_EQ(pin.id.reference, 0x01);
     // Plain initialized PIN with a non-zero reference and no auxiliary
     // flags classifies as a user PIN on card-asserted evidence alone.
     EXPECT_EQ(pin.kind, PinKind::UserPin);
@@ -610,9 +662,9 @@ TEST(Pkcs15PinLifecycle, TriesLeftProbeGatedByProbeSafe)
 // ---------------------------------------------------------------------------
 // The issuer-tool key-activation family resolves from the hardware-captured
 // EF.TokenInfo manufacturerID. Family resolution is observable through
-// getPINList as the row's key-activation guidance reaching the entry: a card
-// with no family row leaves that field absent (UnknownCardEntriesStayConservative
-// above covers the quirkless shape), so the guidance IS the marker's effect.
+// readKeys as the row's key-activation guidance reaching every key a PIN
+// protects: a card with no family row leaves that field absent, so the
+// guidance IS the marker's effect.
 // ---------------------------------------------------------------------------
 
 TEST(Pkcs15PinLifecycle, IssuerToolFamilyResolvesFromCapturedManufacturerId)
@@ -620,34 +672,64 @@ TEST(Pkcs15PinLifecycle, IssuerToolFamilyResolvesFromCapturedManufacturerId)
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
+    const auto key = makeEcTestKey("P-256");
 
-    auto rig = makeIssuerToolFamilyRig("Pkcs15 Lifecycle ManufacturerMarker Reader 0");
+    auto rig = makeRig("Pkcs15 Lifecycle ManufacturerMarker Reader 0",
+                       withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
+                                                                                 std::string(kSyntheticHolderLabel))),
+                                  key.certDer),
+                       {{0x01, 3}});
     const auto entries = plugin->getPINList(*rig.session);
     ASSERT_EQ(entries.size(), 1u);
 
     const auto& pin = entries[0];
     EXPECT_EQ(pin.label, "PIN");
-    EXPECT_EQ(pin.reference, 0x01);
+    EXPECT_EQ(pin.id.reference, 0x01);
     EXPECT_EQ(pin.kind, PinKind::UserPin);
+
     // The family row's display-only guidance: present exactly because the
     // manufacturerID marker matched.
-    EXPECT_TRUE(pin.keyActivationGuidance.has_value());
+    const auto keys = plugin->readKeys(*rig.session);
+    ASSERT_EQ(keys.size(), 1u);
+    ASSERT_EQ(pin.protects.size(), 1u);
+    EXPECT_EQ(pin.protects[0], keys[0].id);
+    EXPECT_TRUE(keys[0].activationGuidance.has_value());
     // Resolution alone must not assert a pending activation — that needs key
     // or certificate state evidence no plugin reads yet.
-    EXPECT_FALSE(pin.keyActivationPending);
-    EXPECT_FALSE(pin.keyActivatable);
+    EXPECT_FALSE(keys[0].activationPending);
+    EXPECT_FALSE(keys[0].activatable);
 
-    // Control: the SAME AODF and probe script behind a generic
-    // manufacturerID stays quirkless, so the guidance is attributable to the
-    // marker and not to the card shape.
-    auto control = makeRig("Pkcs15 Lifecycle ManufacturerMarker Reader 1",
-                           {{0x5031, odfPointingAtAodf()},
-                            {0x5032, tokenInfoWithManufacturerAndLabel("Generic Vendor", "Generic Token")},
-                            {0x4408, plainPinAodf()}},
-                           {{0x01, 3}});
-    const auto controlEntries = plugin->getPINList(*control.session);
-    ASSERT_EQ(controlEntries.size(), 1u);
-    EXPECT_FALSE(controlEntries[0].keyActivationGuidance.has_value());
+    // Control: the SAME card behind a generic manufacturerID stays
+    // quirkless, so the guidance is attributable to the marker and not to
+    // the card shape.
+    auto control = makeRig(
+        "Pkcs15 Lifecycle ManufacturerMarker Reader 1",
+        withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel("Generic Vendor", "Generic Token")), key.certDer),
+        {{0x01, 3}});
+    const auto controlKeys = plugin->readKeys(*control.session);
+    ASSERT_EQ(controlKeys.size(), 1u);
+    EXPECT_FALSE(controlKeys[0].activationGuidance.has_value());
+}
+
+// The guidance concerns a key the holder unlocks with a PIN: a key of the
+// same family whose record names no PIN is described, offered for nothing,
+// and carries no guidance.
+TEST(Pkcs15PinLifecycle, IssuerToolFamilyKeyThatNamesNoPinCarriesNoGuidance)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+    const auto key = makeEcTestKey("P-256");
+
+    auto rig = makeRig("Pkcs15 Lifecycle ManufacturerMarker Reader 2",
+                       withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
+                                                                                 std::string(kSyntheticHolderLabel))),
+                                  key.certDer, {}),
+                       {{0x01, 3}});
+    const auto keys = plugin->readKeys(*rig.session);
+    ASSERT_EQ(keys.size(), 1u);
+    EXPECT_EQ(keys[0].protection, LibreSCRS::Plugin::KeyProtection::Unknown);
+    EXPECT_FALSE(keys[0].activationGuidance.has_value());
 }
 
 // ---------------------------------------------------------------------------
@@ -672,16 +754,19 @@ TEST(Pkcs15PinLifecycle, HolderLabelIsNeverUsedAsAFamilyMarker)
     ASSERT_NE(plugin, nullptr);
 
     {
-        // manufacturerID marker text sitting in the LABEL: no resolution.
-        auto rig = makeRig(
-            "Pkcs15 Lifecycle MarkerField Reader 0",
-            {{0x5031, odfPointingAtAodf()},
-             {0x5032, tokenInfoWithManufacturerAndLabel("Generic Vendor", std::string(kIssuerToolManufacturerId))},
-             {0x4408, plainPinAodf()}},
-            {{0x01, 3}});
+        // manufacturerID marker text sitting in the LABEL: no resolution,
+        // so the card's key carries none of that family's guidance.
+        const auto key = makeEcTestKey("P-256");
+        auto rig = makeRig("Pkcs15 Lifecycle MarkerField Reader 0",
+                           withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(
+                                          "Generic Vendor", std::string(kIssuerToolManufacturerId))),
+                                      key.certDer),
+                           {{0x01, 3}});
+        const auto keys = plugin->readKeys(*rig.session);
+        ASSERT_EQ(keys.size(), 1u);
+        EXPECT_FALSE(keys[0].activationGuidance.has_value());
         const auto entries = plugin->getPINList(*rig.session);
         ASSERT_EQ(entries.size(), 1u);
-        EXPECT_FALSE(entries[0].keyActivationGuidance.has_value());
         EXPECT_FALSE(entries[0].probeSafe);
         EXPECT_EQ(entries[0].retriesLeft, std::nullopt);
         EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isEmptyVerifyProbe));
@@ -750,20 +835,19 @@ TEST(Pkcs15PinLifecycle, DisabledFlagsAloneDoNotMakeACan)
 
     const auto& svc = entries[0];
     EXPECT_EQ(svc.label, "SVC");
-    EXPECT_EQ(svc.reference, 0x03);
+    EXPECT_EQ(svc.id.reference, 0x03);
     EXPECT_EQ(svc.kind, PinKind::UserPin);
     EXPECT_FALSE(svc.canChange); // change-disabled AODF veto
     EXPECT_FALSE(svc.unblockable);
 }
 
 // ---------------------------------------------------------------------------
-// An empty AODF label is advertised as the documented non-aliasing
-// "pin_<reference>" selector — never as "" (the changePIN contract
-// reserves the empty selector for the legacy default-PIN fallback, so
-// advertising "" would alias this record onto a different credential).
+// A label is the card's, byte for byte: a record without one is listed with
+// an empty label, never with a name made up from its reference. Two unlabeled
+// records are told apart by their id, which is what a PIN operation names.
 // ---------------------------------------------------------------------------
 
-TEST(Pkcs15PinLifecycle, EmptyAodfLabelAdvertisesReferenceSelector)
+TEST(Pkcs15PinLifecycle, EmptyAodfLabelIsListedAsTheCardCarriesIt)
 {
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
@@ -777,9 +861,10 @@ TEST(Pkcs15PinLifecycle, EmptyAodfLabelAdvertisesReferenceSelector)
     ASSERT_EQ(entries.size(), 2u);
 
     EXPECT_EQ(entries[0].label, "PIN");
-    EXPECT_EQ(entries[0].reference, 0x01);
-    EXPECT_EQ(entries[1].label, "pin_5");
-    EXPECT_EQ(entries[1].reference, 0x05);
+    EXPECT_EQ(entries[0].id.reference, 0x01);
+    EXPECT_EQ(entries[1].label, "");
+    EXPECT_EQ(entries[1].id.reference, 0x05);
+    EXPECT_NE(entries[0].id, entries[1].id);
 }
 
 // ---------------------------------------------------------------------------
@@ -1262,11 +1347,9 @@ TEST(Pkcs15ChangeReferenceDataActivation, PriorAuthFormIntraVerbDropAfterVerifyP
 // the caller-supplied P1/P2 actually reached the wire.
 //
 // Coverage note (front-loaded — read before the plugin-funnel section
-// further below): per derivePinStatus's own doc comment
-// (pin_lifecycle_derivation.cpp), PinStatusEntry::keyActivatable /
-// keyActivationPending keep their conservative FALSE default for EVERY
-// family today — there is no FamilyQuirks/PinEvidence field at all whose
-// value could flip them (unlike rrcVariantKnown, which a
+// further below): KeyData::activatable and KeyData::activationPending keep
+// their conservative FALSE default for EVERY family today — there is no
+// FamilyQuirks field and no key evidence at all whose value could flip them (unlike rrcVariantKnown, which a
 // future hardware campaign COULD flip). So pkcs15-plugin's
 // activateSigningKey override has NO reachable success path through the
 // real registry funnel for any family, including AppletSuiteGen1 — the
@@ -1464,11 +1547,9 @@ TEST(Pkcs15KeyActivation, IntraVerbDropAfterVerifyPropagatesAndReselectRecovers)
 // above, plus the synthetic transportSignPinAodf() rig for the one
 // reachable success form.
 //
-// Credential resolution hard-fails on ANY findPinByLabel miss — including
-// the EMPTY selector, unlike changePIN's legacy default-PIN
-// fallback (see the override's doc comment in pkcs15_card_plugin.cpp for
-// why: findUserPin() requires pin.initialized, which a transport-state
-// SIGN PIN by definition is not).
+// The PIN is the one the caller names by its published id; an id that names
+// no PIN of the card -- a reference it does not have, or one it has under
+// another scope -- is a hard failure, never a fallback to some other PIN.
 //
 // The non-activatable fallback is the anti-hardcode proof: the REAL
 // hardware-captured AppletSuiteGen1 Signature PIN (already personalized,
@@ -1489,7 +1570,7 @@ TEST(Pkcs15KeyActivation, IntraVerbDropAfterVerifyPropagatesAndReselectRecovers)
 // for that coverage.
 // ---------------------------------------------------------------------------
 
-TEST(Pkcs15PinLifecycle, ActivateTransportPinNonEmptySelectorMissIsHardFailure)
+TEST(Pkcs15PinLifecycle, ActivateTransportPinUnknownPinIdIsHardFailure)
 {
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
@@ -1498,17 +1579,18 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinNonEmptySelectorMissIsHardFailure)
     auto rig = makeAppletSuiteGen1Rig("Pkcs15 Activate SelectorMiss Reader 0");
     LibreSCRS::Secure::String transport{std::string_view{"87654321"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
-    const auto result = plugin->activateTransportPin(*rig.session, "Not A Real Label", transport, newPin);
+    const auto result =
+        plugin->activateTransportPin(*rig.session, PinId{0x77, PinScope::Global, {}}, transport, newPin);
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
 }
 
-TEST(Pkcs15PinLifecycle, ActivateTransportPinEmptySelectorIsAlsoHardFailure)
+TEST(Pkcs15PinLifecycle, ActivateTransportPinReferenceUnderAnotherScopeIsHardFailure)
 {
-    // Unlike changePIN, there is no "empty selector -> default
-    // PIN" fallback for activation (findUserPin() requires initialized,
-    // which a transport-state SIGN PIN never is) — an empty selector is
-    // therefore ALSO a hard-fail here, not merely the non-empty-miss case.
+    // The card's one PIN is reference 0x92 of DF 0DF5. The same reference as
+    // a PIN of the whole card, or of the application, is another PIN -- one
+    // this card does not have -- and the transport PIN is not activated in
+    // its place.
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
@@ -1516,8 +1598,11 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinEmptySelectorIsAlsoHardFailure)
     auto rig = makeAppletSuiteGen1TransportSignRig("Pkcs15 Activate EmptySelector Reader 0");
     LibreSCRS::Secure::String transport{std::string_view{"87654321"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
-    const auto result = plugin->activateTransportPin(*rig.session, "", transport, newPin);
-    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
+    ASSERT_EQ(listedPinId(*plugin, *rig.session, "Sign PIN"), (PinId{0x92, PinScope::Df, {0x0D, 0xF5}}));
+    for (const auto scope : {PinScope::Global, PinScope::Application}) {
+        const auto result = plugin->activateTransportPin(*rig.session, PinId{0x92, scope, {}}, transport, newPin);
+        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
+    }
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
 }
 
@@ -1535,7 +1620,8 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinAlreadyOperationalSignPinFallsBackT
     auto rig = makeAppletSuiteGen1Rig("Pkcs15 Activate AlreadyOperational Reader 0");
     LibreSCRS::Secure::String transport{std::string_view{"87654321"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
-    const auto result = plugin->activateTransportPin(*rig.session, "Signature PIN", transport, newPin);
+    const auto result = plugin->activateTransportPin(*rig.session, listedPinId(*plugin, *rig.session, "Signature PIN"),
+                                                     transport, newPin);
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isRealVerify));
@@ -1550,7 +1636,8 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinUnknownFamilyFallsBackToUnsupported
     auto rig = makeUnknownRig("Pkcs15 Activate Unknown Reader 0");
     LibreSCRS::Secure::String transport{std::string_view{"87654321"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
-    const auto result = plugin->activateTransportPin(*rig.session, "PIN", transport, newPin);
+    const auto result =
+        plugin->activateTransportPin(*rig.session, listedPinId(*plugin, *rig.session, "PIN"), transport, newPin);
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
 }
@@ -1570,7 +1657,8 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinOneShotFormSucceedsAndSendsTranspor
     // below a direct, unambiguous concatenation.
     LibreSCRS::Secure::String transport{std::string_view{"8765"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
-    const auto result = plugin->activateTransportPin(*rig.session, "Sign PIN", transport, newPin);
+    const auto result =
+        plugin->activateTransportPin(*rig.session, listedPinId(*plugin, *rig.session, "Sign PIN"), transport, newPin);
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
 
     const auto& log = rig.card->log;
@@ -1592,27 +1680,15 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinOneShotFormSucceedsAndSendsTranspor
 // AppletSuiteGen1 / unknown-family fixtures as getPINList/
 // activateTransportPin above.
 //
-// Unlike activateTransportPin, this override's base virtual
-// signature carries NO pin-label selector (CardPlugin.h ~737): there is no
-// "selector miss" case to test here — the credential is resolved entirely
-// from the derived evidence set (PinStatusEntry::keyActivatable), never a
-// caller-supplied label.
-//
-// Both tests below observe the SAME outcome (Unsupported, zero ACTIVATE
-// APDUs) for a different reason each: the first because the family is
-// unrecognized at all; the second — the anti-hardcode proof — because the
-// AppletSuiteGen1 family row already carries ISO-default `keyActivate`
-// bytes (still [HW-VERIFY]) yet still correctly reports
-// Unsupported, since no credential's derived record ever asserts
-// keyActivatable today (see the Pkcs15KeyActivation block's coverage note
-// above). A "success"
-// fixture test belongs alongside these once a future increment teaches
-// derivePinStatus to assert keyActivatable from real key/certificate
-// evidence — no activateSigningKey change required at that point, exactly
-// as for rrcVariantKnown.
+// The caller names the key to activate. These cards describe no key, so
+// every identity names none: the request is refused as PluginError after the
+// profile is read, whatever the family -- before any VERIFY, so no try of
+// any PIN is spent, and before any ACTIVATE. A key the card does describe is
+// covered next to the signing rigs (Pkcs15PluginKeyActivation), which carry
+// keys.
 // ---------------------------------------------------------------------------
 
-TEST(Pkcs15PinLifecycle, ActivateSigningKeyUnknownFamilyFallsBackToUnsupported)
+TEST(Pkcs15PinLifecycle, ActivateSigningKeyUnknownKeyIdIsRefusedOnAnUnknownFamily)
 {
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
@@ -1620,43 +1696,136 @@ TEST(Pkcs15PinLifecycle, ActivateSigningKeyUnknownFamilyFallsBackToUnsupported)
 
     auto rig = makeUnknownRig("Pkcs15 ActivateKey Unknown Reader 0");
     LibreSCRS::Secure::String signPin{std::string_view{"1234"}};
-    const auto result = plugin->activateSigningKey(*rig.session, signPin);
-    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
-    // The AODF SELECT DOES reach the wire (readProfile runs first, to
-    // resolve the family) — proving the call reached the override's own
-    // body rather than the inherited base default (which touches the
-    // session/channel not at all); the family then resolves to Unknown, so
-    // no quirk row exists and the override exits before any VERIFY/ACTIVATE.
+    const auto result = plugin->activateSigningKey(*rig.session, noSuchKey(), signPin);
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
+    // The AODF SELECT DOES reach the wire (readProfile runs first, to find
+    // the key) — proving the call reached the override's own body rather
+    // than the inherited base default.
     EXPECT_TRUE(std::any_of(rig.card->log.begin(), rig.card->log.end(), isSelectAodfFid));
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isActivateCmd));
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isRealVerify));
 }
 
-TEST(Pkcs15PinLifecycle, ActivateSigningKeyAppletSuiteGen1FallsBackToUnsupportedUntilKeyEvidenceExists)
+TEST(Pkcs15PinLifecycle, ActivateSigningKeyUnknownKeyIdIsRefusedOnAppletSuiteGen1)
 {
     CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     // The AppletSuiteGen1 rig (hardware-captured AODF): the family row DOES
-    // carry the ISO-default keyActivate bytes (still [HW-VERIFY]), but no AODF
-    // object's derived record is ever keyActivatable (derivePinStatus keeps
-    // it conservatively false for every family today) — proving the gate
-    // reads live derived evidence, never just "this family supports key
-    // activation in general".
+    // carry the ISO-default keyActivate bytes (still [HW-VERIFY]), and the
+    // card has a signature PIN -- but the request names no key of the card,
+    // and "this family can activate a key" never stands in for the key.
     auto rig = makeAppletSuiteGen1Rig("Pkcs15 ActivateKey AppletSuiteGen1 Reader 0");
     LibreSCRS::Secure::String signPin{std::string_view{"1234"}};
-    const auto result = plugin->activateSigningKey(*rig.session, signPin);
-    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
-    // The profile IS read and the family IS resolved + quirk-matched (this
-    // rig's label positively resolves AppletSuiteGen1, unlike the unknown-
-    // family test above) — proving the override engaged the full
-    // evidence-scan/derivation path and STILL correctly found no
-    // keyActivatable credential, rather than short-circuiting on a missing
-    // quirk row. No ACTIVATE attempt, and no VERIFY consumption either.
+    const auto result = plugin->activateSigningKey(*rig.session, noSuchKey(), signPin);
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
     EXPECT_TRUE(std::any_of(rig.card->log.begin(), rig.card->log.end(), isSelectAodfFid));
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isActivateCmd));
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isRealVerify));
+}
+
+// ---------------------------------------------------------------------------
+// unblockPIN through the plugin: the refusals only.
+//
+// Coverage note (the same shape as the key-activation note above): an
+// unblock is offered only for a family whose row carries a verified RESET
+// RETRY COUNTER variant for the PIN's kind, and no family this plugin
+// resolves has one -- so no call through the registry funnel gets past the
+// "can this PIN be unblocked" gate, for any card, and there is no rig that
+// would show a successful unblock here. What the override composes behind
+// that gate is covered where it can be reached: whether the request fits
+// the PIN (the unblocking PIN it names, a new value present or absent) by
+// UnblockRequestRefusal.* over the pure function, the command's P1 and data
+// shape by ResolveUnblockApdu.*, and the card verb with its status-word
+// mapping by Pkcs15ResetRetryCounter.* above.
+//
+// Every refusal here comes after the profile is read and before anything
+// else: no RESET RETRY COUNTER and no VERIFY, so no try of the PIN or of
+// the unblocking code is spent.
+// ---------------------------------------------------------------------------
+
+TEST(Pkcs15PinLifecycle, UnblockUnknownPinIdIsRefused)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    // The card's PUK is reference 0x93 of the whole card; no PIN of it is
+    // reference 0x77. The unblocking code that IS on the card never makes
+    // up for a PIN that is not.
+    auto rig = makeAppletSuiteGen1Rig("Pkcs15 Unblock UnknownPin Reader 0");
+    LibreSCRS::Secure::String pukValue{std::string_view{"87654321"}};
+    LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
+    const auto result = plugin->unblockPIN(*rig.session, PinId{0x77, PinScope::Global, {}},
+                                           PinId{0x93, PinScope::Global, {}}, pukValue, newPin);
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
+    EXPECT_EQ(result.retriesLeft, std::nullopt);
+    EXPECT_FALSE(result.blocked);
+    // The profile is read to find the PIN: the override ran, not the
+    // inherited default.
+    EXPECT_TRUE(std::any_of(rig.card->log.begin(), rig.card->log.end(), isSelectAodfFid));
+    EXPECT_TRUE(noUnblockCommandSince(rig.card->log, 0));
+
+    // The PIN the card does have, under a scope it does not have it in, is
+    // another PIN: refused the same way.
+    const auto entries = plugin->getPINList(*rig.session);
+    ASSERT_EQ(entries.size(), 4u);
+    ASSERT_EQ(entries[1].id, (PinId{0x86, PinScope::Global, {}}));
+    ASSERT_EQ(entries[2].id, (PinId{0x93, PinScope::Global, {}}));
+    const auto mark = rig.card->log.size();
+    const auto otherScope =
+        plugin->unblockPIN(*rig.session, PinId{0x86, PinScope::Application, {}}, entries[2].id, pukValue, newPin);
+    EXPECT_EQ(otherScope.outcome, LibreSCRS::Plugin::PINResultOutcome::PluginError);
+    EXPECT_TRUE(noUnblockCommandSince(rig.card->log, mark));
+}
+
+TEST(Pkcs15PinLifecycle, UnblockWithoutFamilyRowIsUnsupported)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    // A card of no known family: the PIN is found, and the plugin has no
+    // verified unblock command for it.
+    auto rig = makeUnknownRig("Pkcs15 Unblock Unknown Reader 0");
+    const auto pin = listedPinId(*plugin, *rig.session, "PIN");
+    const auto mark = rig.card->log.size();
+    LibreSCRS::Secure::String pukValue{std::string_view{"87654321"}};
+    LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
+    const auto result = plugin->unblockPIN(*rig.session, pin, PinId{0x02, PinScope::Global, {}}, pukValue, newPin);
+    EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
+    EXPECT_EQ(result.retriesLeft, std::nullopt);
+    EXPECT_TRUE(noUnblockCommandSince(rig.card->log, mark));
+}
+
+TEST(Pkcs15PinLifecycle, UnblockNotUnblockableIsUnsupported)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    // The family row exists and the card chains its User PIN to the PUK, but
+    // the row carries no verified unblock variant: the entry is not
+    // unblockable, and "the card names a PUK" never stands in for that.
+    auto rig = makeAppletSuiteGen1Rig("Pkcs15 Unblock NotUnblockable Reader 0");
+    const auto entries = plugin->getPINList(*rig.session);
+    ASSERT_EQ(entries.size(), 4u);
+    const auto& user = entries[1];
+    const auto& puk = entries[2];
+    ASSERT_EQ(user.kind, PinKind::UserPin);
+    ASSERT_EQ(puk.kind, PinKind::Puk);
+    ASSERT_FALSE(user.unblockable);
+    const auto mark = rig.card->log.size();
+
+    LibreSCRS::Secure::String pukValue{std::string_view{"87654321"}};
+    for (const std::string_view newValue : {std::string_view{}, std::string_view{"4321"}}) {
+        LibreSCRS::Secure::String newPin{newValue};
+        const auto result = plugin->unblockPIN(*rig.session, user.id, puk.id, pukValue, newPin);
+        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
+        EXPECT_EQ(result.retriesLeft, std::nullopt);
+    }
+    EXPECT_TRUE(noUnblockCommandSince(rig.card->log, mark));
 }
 
 // ---------------------------------------------------------------------------
@@ -1676,7 +1845,8 @@ TEST(Pkcs15PinLifecycle, ChangePinNewValueLongerThanTheCardStoresIsRefusedBefore
     LibreSCRS::Secure::String oldPin{std::string_view{"123456"}};
     LibreSCRS::Secure::String newPin{std::string_view{"1234567"}};
     LibreSCRS::Plugin::PINResult result;
-    EXPECT_NO_THROW(result = plugin->changePIN(*rig.session, "User PIN", oldPin, newPin));
+    EXPECT_NO_THROW(
+        result = plugin->changePIN(*rig.session, listedPinId(*plugin, *rig.session, "User PIN"), oldPin, newPin));
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::InvalidPin);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
 }
@@ -1691,7 +1861,8 @@ TEST(Pkcs15PinLifecycle, ChangePinOldValueLongerThanTheCardStoresIsRefusedBefore
     LibreSCRS::Secure::String oldPin{std::string_view{"1234567"}};
     LibreSCRS::Secure::String newPin{std::string_view{"654321"}};
     LibreSCRS::Plugin::PINResult result;
-    EXPECT_NO_THROW(result = plugin->changePIN(*rig.session, "User PIN", oldPin, newPin));
+    EXPECT_NO_THROW(
+        result = plugin->changePIN(*rig.session, listedPinId(*plugin, *rig.session, "User PIN"), oldPin, newPin));
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::InvalidPin);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
 }
@@ -1708,7 +1879,8 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinValueLongerThanTheCardStoresIsRefus
     LibreSCRS::Secure::String transport{std::string_view{"87654"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
     LibreSCRS::Plugin::PINResult result;
-    EXPECT_NO_THROW(result = plugin->activateTransportPin(*rig.session, "Sign PIN", transport, newPin));
+    EXPECT_NO_THROW(result = plugin->activateTransportPin(*rig.session, listedPinId(*plugin, *rig.session, "Sign PIN"),
+                                                          transport, newPin));
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::InvalidPin);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isRealVerify));
@@ -1729,7 +1901,8 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinValueShorterThanTheHolderRuleStillR
     rig.card->acceptedChangeRefP1 = 0x00;
     LibreSCRS::Secure::String transport{std::string_view{"876"}};
     LibreSCRS::Secure::String newPin{std::string_view{"4321"}};
-    const auto result = plugin->activateTransportPin(*rig.session, "Sign PIN", transport, newPin);
+    const auto result =
+        plugin->activateTransportPin(*rig.session, listedPinId(*plugin, *rig.session, "Sign PIN"), transport, newPin);
     EXPECT_NE(result.outcome, LibreSCRS::Plugin::PINResultOutcome::InvalidPin);
     EXPECT_EQ(std::count_if(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd), 1);
 }
@@ -1745,7 +1918,8 @@ TEST(Pkcs15PinLifecycle, ActivateTransportPinNewValueLongerThanTheCardStoresIsRe
     LibreSCRS::Secure::String transport{std::string_view{"8765"}};
     LibreSCRS::Secure::String newPin{std::string_view{"43210"}};
     LibreSCRS::Plugin::PINResult result;
-    EXPECT_NO_THROW(result = plugin->activateTransportPin(*rig.session, "Sign PIN", transport, newPin));
+    EXPECT_NO_THROW(result = plugin->activateTransportPin(*rig.session, listedPinId(*plugin, *rig.session, "Sign PIN"),
+                                                          transport, newPin));
     EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::InvalidPin);
     EXPECT_TRUE(std::none_of(rig.card->log.begin(), rig.card->log.end(), isChangeReferenceDataCmd));
 }
