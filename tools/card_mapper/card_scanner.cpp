@@ -12,6 +12,7 @@
 
 #include <pkcs15_card.h>
 
+#include <LibreSCRS_internal/Hex.h>
 #include <LibreSCRS_internal/SecureChannel/PlainChannel.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <apdu.h>
@@ -21,11 +22,14 @@
 #include <tlv.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <format>
 #include <iostream>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace card_mapper {
 
@@ -461,8 +465,23 @@ std::string probeCertPath(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, 
     return "[path exhausted]";
 }
 
+// What a PrKDF record says about its key, labelled as the record's claim:
+// the iD the state table names the key by, the type, and the size when the
+// record carries one. The record of an EC key carries none.
+std::string directoryKey(const pkcs15::PrivateKeyInfo& key)
+{
+    const auto id = LibreSCRS::Internal::hexEncode(key.id);
+    const std::string_view family = key.keyType == pkcs15::KeyType::Ec ? "EC" : "RSA";
+    if (key.keySizeBits == 0)
+        return std::format("id={}, {} per directory record", id, family);
+    return std::format("id={}, {} {}-bit per directory record", id, family, key.keySizeBits);
+}
+
 // PKCS#15 smart probe: use the PKCS#15 parser to navigate ODF→CDF/PrKDF/AODF
 // instead of brute-forcing FID ranges. Returns true if PKCS#15 structure was read.
+//
+// The rows are the directory files' records, as written at personalisation.
+// What the card holds now is in the state table, which discoverCard adds.
 bool probePKCS15(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, FileNode& df, AppletInfo& applet)
 {
     try {
@@ -547,12 +566,11 @@ bool probePKCS15(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, FileNode&
         for (const auto& key : profile.privateKeys) {
             if (key.path.size() >= 2) {
                 FileNode ef;
-                ef.name = std::format("Key: {} ({}, {}b)", key.label,
-                                      formatFid(key.path[key.path.size() - 2], key.path[key.path.size() - 1]),
-                                      key.keySizeBits);
+                ef.name = std::format("Key: {} ({})", key.label,
+                                      formatFid(key.path[key.path.size() - 2], key.path[key.path.size() - 1]));
                 ef.fidHi = key.path[key.path.size() - 2];
                 ef.fidLo = key.path[key.path.size() - 1];
-                ef.format = std::format("RSA-{}", key.keySizeBits);
+                ef.format = directoryKey(key);
                 df.children.push_back(ef);
             }
         }
@@ -609,11 +627,15 @@ bool probePKCS15(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, FileNode&
             DataFile dataFile;
             dataFile.name = std::format("PIN: {}", pin.label);
             TagInfo tag;
-            tag.tag = pin.pinReference;
+            // The reference is in the example; it is not a data element's tag.
+            tag.tagless = true;
             tag.name = pin.label;
-            tag.type = pin.initialized ? "initialized" : "transport";
+            tag.type = "AODF record";
             tag.fieldKey = "pin";
-            tag.example = std::format("ref=0x{:02X}, local={}, tries={}", pin.pinReference, pin.local, pin.maxRetries);
+            // The flag is what the directory record says, not what the card
+            // holds: a PIN can carry it and still be in transport mode.
+            tag.example = std::format("ref=0x{:02X}, local={}, AODF pinFlags initialized: {}", pin.pinReference,
+                                      pin.local, pin.initialized ? "yes" : "no");
             dataFile.tags.push_back(tag);
             applet.dataFiles.push_back(dataFile);
         }
@@ -835,7 +857,7 @@ std::string matchProfile(const std::vector<std::vector<uint8_t>>& detectedAIDs)
     return "";
 }
 
-ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bool verbose)
+ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bool verbose, const CardState& state)
 {
     ScanResult result;
     try {
@@ -860,6 +882,10 @@ ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bo
 
     std::vector<std::vector<uint8_t>> detectedAIDs;
     std::vector<LibreSCRS::SmartCard::Internal::EfDirEntry> efDirEntries;
+
+    // The applications whose PKCS#15 directory was mapped: the documents the
+    // state table goes into.
+    std::vector<std::size_t> mappedDirectories;
 
     // Try reading EF.DIR (2F00) at MF level — ISO 7816-4 application directory
     // This lists all applications on the card regardless of country/vendor
@@ -951,8 +977,11 @@ ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bo
 
         // Smart path for PKCS#15: parse ODF→CDF/PrKDF/AODF structure
         if (entry.aid == cardedge::protocol::AID_PKCS15) {
-            if (!probePKCS15(conn, df, applet))
+            if (probePKCS15(conn, df, applet)) {
+                mappedDirectories.push_back(result.detectedApplets.size());
+            } else {
                 walkFidRanges(conn, df, applet, SweepScope::CurrentDf);
+            }
         } else if (entry.aid == pivAid) {
             if (!probePIV(conn, df, applet))
                 walkFidRanges(conn, df, applet, SweepScope::CurrentDf);
@@ -997,7 +1026,9 @@ ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bo
 
             // Smart path for PKCS#15: parse ODF→CDF/PrKDF/AODF structure
             if (probe.canonicalAid == cardedge::protocol::AID_PKCS15) {
-                if (!probePKCS15(conn, df, applet)) {
+                if (probePKCS15(conn, df, applet)) {
+                    mappedDirectories.push_back(result.detectedApplets.size());
+                } else {
                     tryProbe(conn, probe);
                     walkFidRanges(conn, df, applet, SweepScope::CurrentDf);
                 }
@@ -1016,6 +1047,8 @@ ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bo
             result.detectedApplets.push_back(applet);
         }
     }
+
+    result.stateShown = showState(result.detectedApplets, mappedDirectories, state);
 
     // MF-level sweep, once, with the MF actually selected: this is where the
     // Serbian LK's `0DF5` lives (child SELECT answers 6A82; `00 A4 00 00`
@@ -1066,9 +1099,12 @@ ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bo
         result.profile.applets.push_back(ref);
     }
 
-    if (verbose) {
+    if (verbose)
         conn.clearTransmitFilter();
-        auto trace = logger.formatTrace();
+    // Both phases: a trace of the file walk alone would hide what the state
+    // phase sent.
+    const auto trace = joinTraces(state.trace, verbose ? logger.formatTrace() : std::string{});
+    if (!trace.empty()) {
         // Attach the full trace to each detected applet
         for (auto& applet : result.detectedApplets) {
             applet.apduTrace = trace;

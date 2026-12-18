@@ -5,6 +5,9 @@
 
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+#include <string>
+
 TEST(CliOptions, DiscoverModeDefault)
 {
     const char* argv[] = {"card_mapper", "--discover"};
@@ -48,26 +51,24 @@ TEST(CliOptions, ReaderSelection)
     EXPECT_EQ(opts.readerName, "Alcor Micro");
 }
 
-TEST(CliOptions, AuthFlags)
+// The tool presents no secret to a card, so no option takes one: an option
+// that parsed and did nothing would promise otherwise, and a value on the
+// command line is readable in the process list.
+TEST(CliOptions, NoOptionTakesASecret)
 {
-    const char* argv[] = {"card_mapper", "--plugin", "emrtd", "--mrz", "P<SRB..."};
-    auto opts = parseOptions(5, argv);
-    EXPECT_EQ(opts.mrz, "P<SRB...");
+    for (const char* option : {"--pin", "--mrz", "--can"}) {
+        const char* argv[] = {"card_mapper", "--plugin", "emrtd", option, "123456"};
+        EXPECT_THROW(parseOptions(5, argv), std::runtime_error) << option;
+    }
 }
 
-TEST(CliOptions, CanAuth)
+TEST(CliOptions, HelpOffersNoSecretOption)
 {
-    const char* argv[] = {"card_mapper", "--plugin", "emrtd", "--can", "123456"};
-    auto opts = parseOptions(5, argv);
-    EXPECT_EQ(opts.can, "123456");
-}
-
-TEST(CliOptions, PinRef)
-{
-    const char* argv[] = {"card_mapper", "--plugin", "cardedge", "--pin", "0x80"};
-    auto opts = parseOptions(5, argv);
-    EXPECT_TRUE(opts.pinRequested);
-    EXPECT_EQ(opts.pinRef, 0x80);
+    testing::internal::CaptureStdout();
+    printHelp();
+    const std::string help = testing::internal::GetCapturedStdout();
+    for (const char* option : {"--pin", "--mrz", "--can"})
+        EXPECT_EQ(help.find(option), std::string::npos) << option;
 }
 
 TEST(CliOptions, OutputDir)

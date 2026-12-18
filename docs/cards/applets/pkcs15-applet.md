@@ -136,12 +136,11 @@ Each PIN entry contains:
 | `minLength` | Minimum PIN length |
 | `maxLength` | Maximum PIN length |
 | `storedLength` | Padded length stored on card |
-| `maxRetries` | Maximum retry count before blocking |
 | `padChar` | Padding character |
 | `needsPadding` | `PinFlags` needs-padding bit: the card takes the value filled up to `storedLength` with `padChar` |
 | `path` | File path for PIN verification context |
 | `local` | Whether PIN is local to this DF |
-| `initialized` | Whether PIN has been set |
+| `initialized` | `PinFlags` initialized bit, as written at personalisation; not the PIN's current state |
 | `unblockDisabled` | Whether PIN unblocking is disabled |
 
 A PIN is named by its `PinId`, built from this record: `pinReference` as

@@ -147,7 +147,7 @@ apdu_select_p2_test 2
 bundled_certs_bundle_contents_test 1
 bundled_certs_install_layout_test 1
 bundled_certs_walker_test 1
-card_mapper_tests 58
+card_mapper_tests 83
 cardsession_reentrancy_test 5
 csca_master_list_public_api_test 13
 librescrs-example-shared-cli 1

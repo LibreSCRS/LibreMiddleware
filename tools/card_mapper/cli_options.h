@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -18,10 +17,6 @@ struct CliOptions
     std::string scaffoldName;
     bool verbose = false;
     std::string readerName;
-    std::string mrz;
-    std::string can;
-    uint8_t pinRef = 0;
-    bool pinRequested = false;
     bool help = false;
     bool version = false;
 };

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "card_state.h"
 #include "output_formatter.h"
 
 #include <pcsc_connection.h>
@@ -31,10 +32,13 @@ struct ScanResult
     std::vector<uint8_t> atr;
     std::vector<AppletInfo> detectedApplets;
     ProfileInfo profile;
+    bool stateShown = false; // a document carries the table of PIN and key state
 };
 
-// Scan unknown card: detect applets, walk file systems
-ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bool verbose);
+// Scan unknown card: detect applets, walk file systems. @p state is what the
+// pkcs15 plugin read about PINs and keys before this connection was opened;
+// the walk itself sends only SELECT and read commands and learns no state.
+ScanResult discoverCard(LibreSCRS::SmartCard::Internal::PCSCConnection& conn, bool verbose, const CardState& state);
 
 // Get list of FID ranges to probe
 std::vector<std::pair<uint16_t, uint16_t>> getProbeRanges();

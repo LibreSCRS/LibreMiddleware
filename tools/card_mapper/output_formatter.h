@@ -27,6 +27,7 @@ struct TagInfo
     std::string name;     // e.g. "Registration number"
     std::string type;     // e.g. "string", "binary"
     std::string example;  // optional example value
+    bool tagless = false; // the row is not a tagged element: the Tag column shows "-"
 };
 
 struct DataFile
@@ -43,6 +44,7 @@ struct AppletInfo
     std::vector<std::vector<uint8_t>> aids;
     std::vector<std::string> aidNames;
     std::string authentication; // "None", "PIN", "PACE"
+    std::string cardState;      // how PIN and key state was obtained; empty when the applet has none
     std::string pluginName;
     FileNode rootNode;
     std::vector<DataFile> dataFiles;

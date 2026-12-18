@@ -322,7 +322,7 @@ TEST(CardScannerDiscover, EfDirEntriesSurviveDedupAndMfFindsParentUnderMf)
         return notFound();
     });
 
-    auto result = card_mapper::discoverCard(conn, false);
+    auto result = card_mapper::discoverCard(conn, false, card_mapper::CardState{});
 
     ASSERT_EQ(result.detectedApplets.size(), 4u);
 

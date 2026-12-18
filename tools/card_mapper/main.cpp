@@ -3,6 +3,7 @@
 
 #include "apdu_logger.h"
 #include "card_scanner.h"
+#include "card_state.h"
 #include "cli_options.h"
 #include "output_formatter.h"
 #include "plugin_mapper.h"
@@ -68,23 +69,19 @@ int runPluginMode(const CliOptions& opts)
 int runDiscoverMode(const CliOptions& opts)
 {
     auto readerName = getReaderName(opts);
+
+    // State first, on the card as it was found, in a session of its own that
+    // is closed before the raw connection opens: a reader carries one
+    // session at a time, and the file walk leaves the card where its last
+    // probe put it.
+    const auto pluginDir = std::filesystem::path(PLUGIN_DIR);
+    const auto state = card_mapper::readCardState(readerName, pluginDir, opts.verbose);
+
     auto connOwner =
         LibreSCRS::SmartCard::Internal::orThrow(LibreSCRS::SmartCard::Internal::openRawDiagnostic(readerName));
     auto& conn = *connOwner;
 
-    // PACE pre-authentication was previously bootstrapped via emrtd::EMRTDCard
-    // and a PCSCConnection transmit filter. The 4.2 SecureChannel migration
-    // moved PACE state into CardSession; this tool has not yet been ported to
-    // that flow. Surfaces a clear refusal when a CAN argument is supplied so
-    // operators don't silently scan a card without the SM activation they
-    // requested.
-    if (!opts.can.empty()) {
-        throw std::runtime_error("card_mapper PACE pre-auth (CAN argument) is not yet ported to the 4.2 SecureChannel; "
-                                 "for PACE-protected card discovery run the card through LibreCelik. "
-                                 "Retry without --can to scan unauthenticated applets only.");
-    }
-
-    auto scanResult = card_mapper::discoverCard(conn, opts.verbose);
+    auto scanResult = card_mapper::discoverCard(conn, opts.verbose, state);
 
     // Output applet docs
     for (const auto& applet : scanResult.detectedApplets) {
@@ -119,6 +116,13 @@ int runDiscoverMode(const CliOptions& opts)
     std::cerr << "  ATR: " << card_mapper::formatHex(scanResult.atr) << "\n";
     std::cerr << "  Detected applets: " << scanResult.detectedApplets.size() << "\n";
     std::cerr << "  Profile: " << scanResult.profile.name << "\n";
+    // The plugin is a file of the build tree; a stale one gives a stale answer.
+    std::cerr << "  PIN and key state: " << card_mapper::describeStateSource(state);
+    if (state.read)
+        std::cerr << (scanResult.stateShown ? "; shown in the table \"PIN and key state from the card\""
+                                            : "; in no document, no application was found to show it with");
+    std::cerr << "\n";
+    std::cerr << "  Plugins loaded from: " << pluginDir.string() << "\n";
 
     return EXIT_SUCCESS;
 }

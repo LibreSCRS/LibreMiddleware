@@ -152,6 +152,9 @@ std::string formatAppletDoc(const AppletInfo& applet)
     }
 
     out << "| Authentication | " << applet.authentication << " |\n";
+    if (!applet.cardState.empty()) {
+        out << "| PIN and key state | " << applet.cardState << " |\n";
+    }
     out << "| Plugin | `" << applet.pluginName << "` |\n";
     out << "\n";
 
@@ -172,12 +175,16 @@ std::string formatAppletDoc(const AppletInfo& applet)
     if (!applet.dataFiles.empty()) {
         out << "## Data Elements\n\n";
         for (const auto& df : applet.dataFiles) {
-            out << "### " << df.name << " (" << formatFid(df.fidHi, df.fidLo) << ")\n";
+            // A table that is no file's content has no file ID to show.
+            out << "### " << df.name;
+            if (df.fidHi != 0 || df.fidLo != 0)
+                out << " (" << formatFid(df.fidHi, df.fidLo) << ")";
+            out << "\n";
             out << "| Tag | Field Key | Name | Type | Example |\n";
             out << "|-----|-----------|------|------|----------|\n";
             for (const auto& tag : df.tags) {
-                out << "| " << tag.tag << " | " << tag.fieldKey << " | " << tag.name << " | " << tag.type << " | "
-                    << tag.example << " |\n";
+                out << "| " << (tag.tagless ? std::string{"-"} : std::to_string(tag.tag)) << " | " << tag.fieldKey
+                    << " | " << tag.name << " | " << tag.type << " | " << tag.example << " |\n";
             }
             out << "\n";
         }

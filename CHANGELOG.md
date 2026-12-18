@@ -818,6 +818,30 @@ Notable user-visible changes per release. Format follows
 
 ### Fixed
 
+- **`card_mapper --discover` reports a card's keys and PINs as the card
+  holds them.** The map described every private key as `RSA-<size>` with the
+  size taken from the directory record, so an EC key appeared as `RSA-0`; it
+  printed `tries=0` for every PIN from a field nothing ever filled; and it
+  labelled the directory's `initialized` flag as the PIN being "initialized"
+  or in "transport". Discovery now starts with a short card session in which
+  the PKCS#15 plugin, and no other, lists the PINs and keys, and the map
+  shows them in a table of its own, "PIN and key state from the card", in
+  the document of every application whose PKCS#15 directory was mapped, or
+  of the first application found when none was: each key's type, size and
+  curve (from the public key the card holds), the PIN that protects it,
+  whether its activation is pending and whether the holder can activate it,
+  and each PIN's state, counters, unblocking PIN and change, unblock and
+  activation offers. A counter the card did not give is printed as `-`,
+  never as zero; a list the plugin could not read is shown as not read. The
+  directory rows stay what the directory files say and are not merged with
+  that table: a key's type is marked `per directory record`, the directory
+  flag is printed as `AODF pinFlags initialized`, and a PIN reference is no
+  longer printed as a tag. The tool presents no secret. On card families
+  known to answer it without using a try, the plugin may ask for a PIN's
+  remaining tries with a VERIFY that carries no value, as it does for an
+  application; with `--verbose` the trace in the document covers this
+  session too, and `tools/card_mapper/README.md` lists what is sent.
+
 - **An empty PIN or PUK value is refused before any PIN command.** Commands
   that carry a PIN are told apart by their data: with one value left out, the
   same header is another command, and a card may accept it. `changePIN`,
@@ -1338,6 +1362,12 @@ Notable user-visible changes per release. Format follows
 
 - **The optional pre-commit formatting hook script.** Nothing ran it; CI's
   format check is the formatting gate.
+
+- **The `card_mapper` options `--pin`, `--mrz` and `--can`.** They were
+  parsed and did nothing: the tool never presented a PIN or ran PACE, and a
+  value given this way was readable in the process list. They are now
+  unknown options. The README section about `LIBRESCRS_TEST_MRZ_*` and
+  `LIBRESCRS_TEST_CAN`, which the tool never read, went with them.
 
 - **The `card_mapper.1` manual page.** No build or package installed it;
   `card_mapper --help` is the reference.

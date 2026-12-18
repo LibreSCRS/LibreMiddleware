@@ -70,6 +70,8 @@ std::string generateProtocolHeader(const std::string& name, const ScanResult& sc
 
             out << "// TLV Tags (16-bit LE) \xe2\x80\x94 rename based on card spec\n";
             for (const auto& tag : df.tags) {
+                if (tag.tagless)
+                    continue;
                 out << std::format("constexpr uint16_t kTag_{:04X} = 0x{:04X};", tag.tag, tag.tag);
                 if (!tag.type.empty()) {
                     out << "  // " << tag.type;

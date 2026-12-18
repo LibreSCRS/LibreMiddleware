@@ -15,11 +15,11 @@
 #include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
+#include <LibreSCRS_internal/Plugin/CardReadDiagnostics.h>
 #include <pcsc_connection.h>
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
@@ -28,7 +28,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <vector>
 
 namespace LibreSCRS::TestSupport::HwReaderRig {
@@ -45,6 +44,14 @@ using LibreSCRS::Plugin::PinStatusEntry;
 using LibreSCRS::Plugin::UnblockStyle;
 using LibreSCRS::SmartCard::CardSession;
 using LibreSCRS::SmartCard::OpenError;
+
+// Shared with the card mapping tool, which reads a card the same way: the
+// retry on a busy reader and the words for a PIN's state, a failed open and
+// a number the card did not give.
+using LibreSCRS::Internal::Plugin::kBusyRetries;
+using LibreSCRS::Internal::Plugin::kBusyWait;
+using LibreSCRS::Internal::Plugin::openSession;
+using LibreSCRS::Internal::Plugin::text;
 
 inline std::optional<std::string> envOpt(std::string_view name)
 {
@@ -109,23 +116,6 @@ inline std::string_view text(PinKind k)
     return "?";
 }
 
-inline std::string_view text(PinState s)
-{
-    switch (s) {
-    case PinState::Unknown:
-        return "Unknown";
-    case PinState::Transport:
-        return "Transport";
-    case PinState::Operational:
-        return "Operational";
-    case PinState::NeedsChange:
-        return "NeedsChange";
-    case PinState::Blocked:
-        return "Blocked";
-    }
-    return "?";
-}
-
 inline std::string_view text(UnblockStyle s)
 {
     switch (s) {
@@ -156,27 +146,6 @@ inline std::string_view text(PinRecovery r)
     return "?";
 }
 
-inline std::string_view text(OpenError::Kind k)
-{
-    switch (k) {
-    case OpenError::Kind::ReaderUnavailable:
-        return "the reader is not available";
-    case OpenError::Kind::NoCardPresent:
-        return "no card";
-    case OpenError::Kind::ProtocolError:
-        return "the card did not negotiate a protocol";
-    case OpenError::Kind::SessionRefused:
-        return "another client holds the card";
-    }
-    return "?";
-}
-
-template <typename Number>
-std::string text(const std::optional<Number>& n)
-{
-    return n ? std::to_string(*n) : std::string{"-"};
-}
-
 inline std::string text(const PinId& pin)
 {
     std::string out =
@@ -205,24 +174,6 @@ inline std::vector<std::string> readersUnderTest()
     if (const auto only = envOpt("LIBRESCRS_TEST_READER"))
         std::erase_if(readers, [&](const std::string& name) { return name != *only; });
     return readers;
-}
-
-// A reader another client holds is asked again this many times, this far
-// apart, before it is given up on.
-inline constexpr int kBusyRetries = 2;
-inline constexpr std::chrono::milliseconds kBusyWait{500};
-
-// Opens @p reader; a reader another client holds is asked again, a fixed
-// number of times.
-inline std::expected<CardSession, OpenError> openSession(const std::string& reader)
-{
-    auto session = CardSession::open(reader);
-    for (int retry = 0; retry < kBusyRetries && !session && session.error().kind == OpenError::Kind::SessionRefused;
-         ++retry) {
-        std::this_thread::sleep_for(kBusyWait);
-        session = CardSession::open(reader);
-    }
-    return session;
 }
 
 // The plugin @p id among those that claim the card of @p session; empty when

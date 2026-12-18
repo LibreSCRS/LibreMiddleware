@@ -584,27 +584,15 @@ card_mapper --plugin eid --verbose --output docs/cards/applets/eid-serbian-apple
 
 # Use a specific reader when multiple are connected
 card_mapper --discover --reader "Alcor Micro AU9560"
-
-# eMRTD with PACE-MRZ authentication
-card_mapper --plugin emrtd --mrz "<MRZ-string>" --verbose
-
-# eMRTD with PACE-CAN authentication
-card_mapper --plugin emrtd --can <CAN>
-
-# CardEdge with PIN (prompts interactively)
-card_mapper --plugin cardedge --pin 0x80
 ```
 
-### Authentication flags
+### No secrets
 
-| Flag | Purpose | Cards |
-|------|---------|-------|
-| `--mrz <MRZ>` | PACE authentication using Machine Readable Zone | eMRTD |
-| `--can <CAN>` | PACE-CAN authentication | eMRTD |
-| `--pin <ref>` | Interactive PIN prompt for the given reference | CardEdge, PKCS#15 |
-
-Without authentication flags, protected files appear as `[AUTH REQUIRED]` in
-the output.
+`card_mapper` takes no PIN, PUK, MRZ or access number and presents none to
+the card. Files the card protects appear as `[AUTH REQUIRED]` in the output,
+and PIN and key state that cannot be read without a secret is printed as
+`Unknown`, a counter as `-`. See `tools/card_mapper/README.md` for what `--discover` reads and
+sends.
 
 ### Output options
 

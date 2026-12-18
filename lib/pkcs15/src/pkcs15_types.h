@@ -131,7 +131,6 @@ struct PinInfo
     int storedLength = 0;
     int maxLength = 0;
     bool hasMaxLength = false;
-    int maxRetries = 0;
     uint8_t padChar = 0x00;
     std::string lastPinChange;
     std::vector<uint8_t> path;
