@@ -172,9 +172,19 @@ struct KeyData
     /// }
     /// @endcode
     bool alwaysAuthenticate = false;
-    /// The key waits for an activation step before its first use.
+    /// The key waits for an activation step before its first use. @c true
+    /// only when the plugin read that state from the card. @c false does not
+    /// say the key is active: a plugin that did not read the state, or got
+    /// no answer, leaves it @c false too.
     bool activationPending = false;
-    /// The plugin can run that activation step.
+    /// The plugin can run that activation step
+    /// (@ref CardPlugin::activateSigningKey): the card declares that the
+    /// key's PIN (@ref pin) may activate the key, and the plugin has the
+    /// command for it. @c false when either is not shown. While that PIN is
+    /// still in transport mode (@ref PinState::Transport),
+    /// @ref CardPlugin::activateSigningKey answers
+    /// @ref PINResultOutcome::Unsupported: the PIN goes through
+    /// @ref CardPlugin::activateTransportPin first.
     bool activatable = false;
 
     /// Member-wise equality.

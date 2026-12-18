@@ -3,6 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <expected>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -110,6 +114,49 @@ TEST(OpenScBridgeTransmit, ConvertsTransmitFailureToScErrorWithoutThrowing)
     int rc = SC_SUCCESS;
     EXPECT_NO_THROW({ rc = bridge.reader.ops->transmit(&bridge.reader, &a); });
     EXPECT_EQ(rc, SC_ERROR_TRANSMIT_FAILED);
+
+    sc_release_context(ctx);
+}
+
+// The same op without a channel: one raw exchange on the connection. The
+// connection answers a command the card's reset left unanswered with a
+// card-reset error, and the bridge passes that on as OpenSC's own.
+TEST(OpenScBridgeTransmit, ReportsACardResetOnTheRawBranch)
+{
+    using LibreSCRS::SmartCard::TransportError;
+    PCSCConnection conn(PCSCConnection::DetachedTag{}, "FakeReaderReset");
+    std::optional<TransportError::Kind> failure = TransportError::Kind::CardReset;
+    conn.setDetachedRawResponder(
+        [&failure](std::span<const std::uint8_t>) -> std::expected<APDUResponse, TransportError> {
+            if (failure)
+                return std::unexpected(TransportError{*failure, "scripted"});
+            return APDUResponse{{}, 0x90, 0x00};
+        });
+    OpenScBridge bridge;
+    bridge.data.conn = &conn;
+    bridge.readerName = "FakeReaderReset";
+
+    sc_context_t* ctx = nullptr;
+    ASSERT_EQ(sc_establish_context(&ctx, "librescrs-bridge-test"), 0);
+    const std::vector<uint8_t> atr{0x3B, 0x00};
+    initBridgeReader(ctx, bridge, atr);
+
+    const auto select = [&] {
+        sc_apdu_t a{};
+        a.cse = SC_APDU_CASE_1;
+        a.cla = 0x00;
+        a.ins = 0xA4;
+        a.p1 = 0x04;
+        a.p2 = 0x0C;
+        return bridge.reader.ops->transmit(&bridge.reader, &a);
+    };
+
+    EXPECT_EQ(select(), SC_ERROR_CARD_RESET);
+    // Any other failed exchange stays a failed transmit, and an answer an answer.
+    failure = TransportError::Kind::ReaderUnavailable;
+    EXPECT_EQ(select(), SC_ERROR_TRANSMIT_FAILED);
+    failure.reset();
+    EXPECT_EQ(select(), SC_SUCCESS);
 
     sc_release_context(ctx);
 }
@@ -336,13 +383,31 @@ TEST_F(OpenScBridgeTunnel, ACardAnswer6F01IsPassedThrough)
     EXPECT_EQ(a.sw2, 0x01u);
 }
 
-// Every transport error, whatever its kind, is a failed transmit; the bridge
-// reads no channel state and leaves cancellation to the caller's token.
-TEST_F(OpenScBridgeTunnel, EveryTransportErrorIsAFailedTransmit)
+// A card that was reset is reported as that: OpenSC then drops what it holds
+// about the card -- the selected file, the verified PINs -- instead of taking
+// the failure for a broken exchange and going on with a state the card lost.
+TEST_F(OpenScBridgeTunnel, ACardResetIsReportedAsACardReset)
+{
+    channel.transmitFailure =
+        LibreSCRS::SmartCard::TransportError{LibreSCRS::SmartCard::TransportError::Kind::CardReset, "scripted"};
+
+    sc_apdu_t a{};
+    a.cse = SC_APDU_CASE_1;
+    a.cla = 0x00;
+    a.ins = 0xA4;
+    a.p1 = 0x04;
+    a.p2 = 0x0C;
+
+    EXPECT_EQ(transmit(&a), SC_ERROR_CARD_RESET);
+}
+
+// Every other transport error, whatever its kind, is a failed transmit; the
+// bridge reads no channel state and leaves cancellation to the caller's token.
+TEST_F(OpenScBridgeTunnel, EveryOtherTransportErrorIsAFailedTransmit)
 {
     using Kind = LibreSCRS::SmartCard::TransportError::Kind;
-    for (const auto kind :
-         {Kind::Cancelled, Kind::IntegrityFailure, Kind::ChannelUnusable, Kind::CardReset, Kind::ReaderUnavailable}) {
+    for (const auto kind : {Kind::Cancelled, Kind::IntegrityFailure, Kind::ChannelUnusable, Kind::ReaderUnavailable,
+                            Kind::NoCardPresent}) {
         channel.transmitFailure = LibreSCRS::SmartCard::TransportError{kind, "scripted"};
 
         sc_apdu_t a{};

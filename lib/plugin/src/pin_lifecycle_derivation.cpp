@@ -8,6 +8,10 @@
 
 #include "pin_family_quirks.h"
 
+#include <cstddef>
+#include <optional>
+#include <utility>
+
 namespace LibreSCRS::Plugin::Internal {
 
 namespace {
@@ -28,6 +32,84 @@ const PinEvidence* resolveChainPuk(const PinEvidence& e, const std::vector<PinEv
             return &candidate;
     }
     return nullptr;
+}
+
+std::optional<std::size_t> asLength(std::optional<int> length) noexcept
+{
+    if (!length.has_value() || *length < 0)
+        return std::nullopt;
+    return static_cast<std::size_t>(*length);
+}
+
+/// The entry of a PIN whose state the plugin reads from the card; @p out
+/// carries id, label and kind. Two rules: change and leaving transport mode
+/// lose the row's offer only on the card's proof, unblock and recovery gain
+/// one only on the card's proof.
+PinStatusEntry deriveFromCardState(const PinEvidence& e, PinStatusEntry out, const FamilyQuirks& quirks)
+{
+    const bool familyTransport = quirks.supportsTransportPin && out.kind == PinKind::SignPin;
+    out.probeSafe = quirks.probeSafe;
+
+    if (!e.card.has_value()) {
+        // Not read. The directory's "initialized" alone is then no state:
+        // whether the PIN is operational only its own object says.
+        if (e.blocked) {
+            out.state = PinState::Blocked;
+        } else if (e.needsChangeSignal) {
+            out.state = PinState::NeedsChange;
+        } else if (!e.initialized && familyTransport) {
+            out.state = PinState::Transport;
+        }
+        out.canChange = !e.changeDisabledFlag && (quirks.canChange(out.kind) || out.state == PinState::NeedsChange);
+        out.activatable = familyTransport && out.state == PinState::Transport;
+        // The counters that were read all the same are the card's; the most
+        // tries it allows is otherwise the row's.
+        out.retriesLeft = e.retriesLeft;
+        out.retriesMax = e.retriesMax.has_value() ? e.retriesMax : quirks.retriesMax(out.kind);
+        out.usesLeft = e.usesLeft;
+        out.usesMax = e.usesMax;
+        out.unblocksLeft = e.unblocksLeft;
+        return out;
+    }
+
+    const PinCardFacts& card = *e.card;
+    if (card.blocked) {
+        out.state = PinState::Blocked;
+    } else if (card.transport) {
+        out.state = PinState::Transport;
+    } else {
+        out.state = PinState::Operational;
+    }
+    out.retriesLeft = card.retriesLeft;
+    out.retriesMax = card.retriesMax;
+    out.usesLeft = card.usesLeft;
+    out.usesMax = card.usesMax;
+    out.unblocksLeft = card.unblocksLeft;
+    out.minLength = asLength(card.minLength);
+    out.maxLength = asLength(card.maxLength);
+
+    // Changing a transport PIN is leaving transport mode: the same commands,
+    // so the same guard for the key that only the transport mode activates.
+    const bool leavingStrandsAKey = card.strandsAKey && out.state == PinState::Transport;
+    out.canChange =
+        !e.changeDisabledFlag && !leavingStrandsAKey && card.changeProven.value_or(quirks.canChange(out.kind));
+    out.activatable =
+        out.state == PinState::Transport && !leavingStrandsAKey && card.changeProven.value_or(familyTransport);
+
+    // Recovery by the holder is published only together with the offer:
+    // without the command shape, or against the directory's veto, this
+    // software cannot perform it.
+    if (card.unblockedBy.has_value() && quirks.rrcAfterVerify && !e.unblockDisabledFlag) {
+        out.unblockable = true;
+        out.unblockedBy = card.unblockedBy;
+        out.unblockStyle = card.unblockStyle;
+        out.recovery = PinRecovery::HolderViaPuk;
+    } else if (card.recovery != PinRecovery::HolderViaPuk) {
+        out.recovery = card.recovery;
+    }
+    if (out.recovery == PinRecovery::IssuerProcess)
+        out.blockedGuidance = issuerUnblockGuidance();
+    return out;
 }
 
 } // namespace
@@ -76,6 +158,10 @@ PinStatusEntry derivePinStatus(const PinEvidence& e, const std::vector<PinEviden
         out.kind = PinKind::UserPin;
     } // soPin-only, non-unblocker → stays Unknown
 
+    // A PIN whose state the plugin reads from the card takes nothing below.
+    if (quirks && e.cardConsulted)
+        return deriveFromCardState(e, std::move(out), *quirks);
+
     // ---- state (precedence: Blocked > NeedsChange > Transport > Operational) --
     const bool familyTransport = quirks && quirks->supportsTransportPin && out.kind == PinKind::SignPin;
     if (e.blocked) {
@@ -121,18 +207,11 @@ PinStatusEntry derivePinStatus(const PinEvidence& e, const std::vector<PinEviden
     return out;
 }
 
-UnblockApdu resolveUnblockApdu(UnblockStyle style, const FamilyQuirks& quirks, std::string_view puk,
-                               std::string_view newPin) noexcept
+UnblockApdu resolveUnblockApdu(const FamilyQuirks& quirks, std::string_view newPin) noexcept
 {
     UnblockApdu out;
-    out.p1 = quirks.rrcP1[static_cast<std::size_t>(style)];
-    out.puk = puk;
-    // Data shape per style: ResetOnly -> PUK only; SetsNewPin ->
-    // PUK||newPin; UnblockAndChange -> PUK||newPin if the caller supplied
-    // one, else PUK only.
-    if (style == UnblockStyle::SetsNewPin || (style == UnblockStyle::UnblockAndChange && !newPin.empty())) {
-        out.newPin = newPin;
-    }
+    out.p1 = newPin.empty() ? quirks.rrcP1WithoutNewValue : quirks.rrcP1WithNewValue;
+    out.newPin = newPin;
     return out;
 }
 

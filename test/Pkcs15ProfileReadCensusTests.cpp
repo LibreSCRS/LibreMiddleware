@@ -52,6 +52,7 @@
 
 #include <LibreSCRS_internal/Crypto/DigestInfo.h>
 
+#include "Pkcs15PluginRig.h"
 #include "ScriptedPkcs15Card.h"
 
 #include <apdu.h>
@@ -84,14 +85,15 @@ using LibreSCRS::Plugin::CardPlugin;
 using LibreSCRS::Plugin::CardPluginService;
 using LibreSCRS::SecureChannel::PlainChannel;
 using LibreSCRS::SmartCard::CardSession;
-using LibreSCRS::SmartCard::detail::ChannelInjector;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
-using LibreSCRS::SmartCard::Testing::makeDetachedCardSession;
 using LibreSCRS::TestSupport::certificateRecord;
 using LibreSCRS::TestSupport::derTlv;
 using LibreSCRS::TestSupport::ecPrivateKeyRecord;
+using LibreSCRS::TestSupport::FakeCardRig;
 using LibreSCRS::TestSupport::joined;
+using LibreSCRS::TestSupport::loadPkcs15Plugin;
+using LibreSCRS::TestSupport::makeRig;
 using LibreSCRS::TestSupport::pkcs15Aid;
 using LibreSCRS::TestSupport::plainPinAodf;
 using LibreSCRS::TestSupport::PublicKeyAtPath;
@@ -316,37 +318,22 @@ std::vector<std::uint8_t> certBlob()
 // Harness.
 // ---------------------------------------------------------------------------
 
-struct FakeCardRig
+FakeCardRig<CensusCard> makeCensusRig(const char* readerName, bool userConsent = false)
 {
-    std::shared_ptr<CardSession> session;
-    std::shared_ptr<CensusCard> card;
-};
-
-FakeCardRig makeRig(const char* readerName, bool userConsent = false)
-{
-    FakeCardRig rig;
-    rig.session = makeDetachedCardSession(readerName);
-    rig.card = std::make_shared<CensusCard>();
-    rig.card->files = {
-        {kEfOdf, fullOdf()},
-        {kEfTokenInfo, tokenInfoWithLabel("Census Token")},
-        {kPrkdfFid, onePrivateKeyPrkdf(userConsent)},
-        {kCdfFid, oneCertCdf()},
-        {kAodfFid, plainPinAodf()},
-        {kCertFid, certBlob()},
-    };
-    rig.card->probeTries = {{0x01, 3}};
-
-    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
-    rig.card->connection = &conn;
-    conn.setDetachedTransactionReleaseObserver([card = rig.card] { ++card->transaction; });
-    conn.setTransmitFilter([card = rig.card](const APDUCommand& cmd) { return (*card)(cmd); });
-
-    // Pre-install a PlainChannel bound to the PKCS#15 AID so the plugin's
-    // activateChannelFor takes the injected-channel fast path (a detached
-    // session cannot run a real SELECT-based activation).
-    ChannelInjector::installForTesting(*rig.session, std::make_unique<PlainChannel>(conn, pkcs15Aid()));
-    return rig;
+    return makeRig<CensusCard>(
+        readerName,
+        {
+            {kEfOdf, fullOdf()},
+            {kEfTokenInfo, tokenInfoWithLabel("Census Token")},
+            {kPrkdfFid, onePrivateKeyPrkdf(userConsent)},
+            {kCdfFid, oneCertCdf()},
+            {kAodfFid, plainPinAodf()},
+            {kCertFid, certBlob()},
+        },
+        {{0x01, 3}}, [](const std::shared_ptr<CensusCard>& card, LibreSCRS::SmartCard::Internal::PCSCConnection& conn) {
+            card->connection = &conn;
+            conn.setDetachedTransactionReleaseObserver([card] { ++card->transaction; });
+        });
 }
 
 std::filesystem::path pluginDir()
@@ -354,23 +341,14 @@ std::filesystem::path pluginDir()
     return std::filesystem::path(PLUGIN_DIR);
 }
 
-std::shared_ptr<CardPlugin> findPkcs15(CardPluginService& registry)
-{
-    for (const auto& p : registry.plugins()) {
-        if (p->pluginId() == "pkcs15")
-            return p;
-    }
-    return nullptr;
-}
-
 // One census row: drive `op` against a FRESH rig and return how many
 // readProfile executions it produced.
 template <typename Op>
 std::size_t profileReadsFor(const char* readerName, Op&& op)
 {
-    auto rig = makeRig(readerName);
+    auto rig = makeCensusRig(readerName);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     EXPECT_NE(plugin, nullptr);
     if (plugin == nullptr)
         return 0;
@@ -388,9 +366,9 @@ std::size_t profileReadsFor(const char* readerName, Op&& op)
 // ---------------------------------------------------------------------------
 TEST(Pkcs15ProfileReadCensus, ReadTokenInfoTouchesCardWithoutReadingTheProfile)
 {
-    auto rig = makeRig("Census Reader TokenInfo");
+    auto rig = makeCensusRig("Census Reader TokenInfo");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto group = plugin->readTokenInfo(*rig.session);
@@ -405,7 +383,7 @@ TEST(Pkcs15ProfileReadCensus, ReadTokenInfoTouchesCardWithoutReadingTheProfile)
 // where its answer ended.
 TEST(Pkcs15ProfileReadCensus, FilesAreAskedForWholeAndShortAnswersAreContinued)
 {
-    auto rig = makeRig("Census Reader Whole Read");
+    auto rig = makeCensusRig("Census Reader Whole Read");
     std::vector<std::uint8_t> cert{0x30, 0x82, 0x07, 0xFC};
     for (std::size_t i = 0; i < 2044; ++i)
         cert.push_back(static_cast<std::uint8_t>((i * 13 + 7) & 0xFF));
@@ -413,7 +391,7 @@ TEST(Pkcs15ProfileReadCensus, FilesAreAskedForWholeAndShortAnswersAreContinued)
     rig.card->perAnswer = 958;
 
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     (void)plugin->readCertificates(*rig.session);
 
@@ -458,7 +436,7 @@ TEST(Pkcs15ProfileReadCensus, ReadCardPerformsExactlyOneProfileRead)
 // result is a communication error with no data.
 TEST(Pkcs15ProfileReadCensus, ReaderFailureMidReadIsACommunicationError)
 {
-    auto rig = makeRig("Census Reader Removed Mid Read");
+    auto rig = makeCensusRig("Census Reader Removed Mid Read");
     auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
     conn.setTransmitFilter(
         [card = rig.card](const APDUCommand& cmd) -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
@@ -469,7 +447,7 @@ TEST(Pkcs15ProfileReadCensus, ReaderFailureMidReadIsACommunicationError)
             return (*card)(cmd);
         });
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto result = plugin->readCard(*rig.session);
@@ -542,9 +520,9 @@ TEST(Pkcs15ProfileReadCensus, ActivateSigningKeyPerformsExactlyOneProfileRead)
 // ---------------------------------------------------------------------------
 TEST(Pkcs15ProfileReadCensus, SequentialEntryPointsShareOneProfileRead)
 {
-    auto rig = makeRig("Census Reader Sequential");
+    auto rig = makeCensusRig("Census Reader Sequential");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto readResult = plugin->readCard(*rig.session);
@@ -567,9 +545,9 @@ TEST(Pkcs15ProfileReadCensus, SequentialEntryPointsShareOneProfileRead)
 // card instead of serving structure that may have outlived a card swap.
 TEST(Pkcs15ProfileReadCensus, ClearCredentialsDropsTheCachedProfile)
 {
-    auto rig = makeRig("Census Reader ClearCredentials");
+    auto rig = makeCensusRig("Census Reader ClearCredentials");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     (void)plugin->readCard(*rig.session);
@@ -634,9 +612,9 @@ PinId listedPin(const CardPlugin& plugin, CardSession& session)
     return pins.empty() ? PinId{} : pins.front().id;
 }
 
-FakeCardRig makeSigningRig(const char* readerName, bool userConsent)
+FakeCardRig<CensusCard> makeSigningRig(const char* readerName, bool userConsent)
 {
-    auto rig = makeRig(readerName, userConsent);
+    auto rig = makeCensusRig(readerName, userConsent);
     rig.card->files[kPrkdfFid] = onePrivateKeyPrkdf(userConsent, 2048);
     rig.card->acceptedPins = {"1234"};
     rig.card->answersSigning = true;
@@ -676,9 +654,9 @@ TEST(Pkcs15PinRefusal, NoTriesLeftIsABlockedPin)
 // the plain channel instead of stopping at the tunnel it cannot open.
 TEST(Pkcs15PluginPinCredential, ErasingThePinKeepsThePaceRequirement)
 {
-    auto rig = makeRig("AA Plugin Reader 0", true);
+    auto rig = makeCensusRig("AA Plugin Reader 0", true);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     plugin->setCredentials(*rig.session, "can", LibreSCRS::Secure::String{std::string_view{"123456"}});
@@ -700,9 +678,9 @@ TEST(Pkcs15PluginPinCredential, ErasingThePinKeepsThePaceRequirement)
 TEST(Pkcs15PluginSignMechanism, MechanismWithoutASchemeNeverReachesTheCard)
 {
     using LibreSCRS::Plugin::SignMechanism;
-    auto rig = makeRig("Scheme Reader 0", true);
+    auto rig = makeCensusRig("Scheme Reader 0", true);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     plugin->setCredentials(*rig.session, "can", LibreSCRS::Secure::String{std::string_view{"123456"}});
     ASSERT_TRUE(plugin->depositPin(*rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
@@ -815,7 +793,7 @@ pkcs15::PublicKeyInfo publicKeyInFile()
 // The file is read to its end, however little the card hands out per answer.
 TEST(Pkcs15CardReadPublicKey, ReturnsTheFileThePathNames)
 {
-    auto rig = makeRig("Public Key Reader 0");
+    auto rig = makeCensusRig("Public Key Reader 0");
     const auto spki = LibreSCRS::TestSupport::spkiOf(LibreSCRS::TestSupport::makeEcTestKey("P-256").certDer);
     ASSERT_GT(spki.size(), 64U);
     rig.card->selectableDfs.push_back(kKeyDf);
@@ -832,7 +810,7 @@ TEST(Pkcs15CardReadPublicKey, ReturnsTheFileThePathNames)
 // cannot show -- an empty answer, not an error.
 TEST(Pkcs15CardReadPublicKey, MissingFileIsEmpty)
 {
-    auto rig = makeRig("Public Key Reader 1");
+    auto rig = makeCensusRig("Public Key Reader 1");
     rig.card->selectableDfs.push_back(kKeyDf);
     auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
     PlainChannel channel(conn, pkcs15Aid());
@@ -857,7 +835,7 @@ TEST(Pkcs15CardReadPublicKey, MissingFileIsEmpty)
 // exception it is, so the caller cannot mistake it for an absent file.
 TEST(Pkcs15CardReadPublicKey, TransportFailureIsNotSwallowed)
 {
-    auto rig = makeRig("Public Key Reader 2");
+    auto rig = makeCensusRig("Public Key Reader 2");
     rig.card->selectableDfs.push_back(kKeyDf);
     rig.card->files[kPublicKeyFid] = publicKeyFile(std::vector<std::uint8_t>(91, 0x5A));
     auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
@@ -878,7 +856,7 @@ TEST(Pkcs15CardReadPublicKey, TransportFailureIsNotSwallowed)
 // A key written into the record needs no card: not one command is sent.
 TEST(Pkcs15CardReadPublicKey, DirectValueIsReturnedWithoutTouchingTheCard)
 {
-    auto rig = makeRig("Public Key Reader 3");
+    auto rig = makeCensusRig("Public Key Reader 3");
     const auto spki = LibreSCRS::TestSupport::spkiOf(LibreSCRS::TestSupport::makeEcTestKey("P-256").certDer);
     const auto keys = pkcs15::parsePuKDF(publicKeyRecord({0x01}, 0x47, PublicKeyInRecord{spki}));
     ASSERT_EQ(keys.size(), 1U);
@@ -895,7 +873,7 @@ TEST(Pkcs15CardReadPublicKey, DirectValueIsReturnedWithoutTouchingTheCard)
 // answer is empty and the card is not asked.
 TEST(Pkcs15CardReadPublicKey, RecordWithoutALocationSendsNothing)
 {
-    auto rig = makeRig("Public Key Reader 4");
+    auto rig = makeCensusRig("Public Key Reader 4");
     auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
     PlainChannel channel(conn, pkcs15Aid());
     pkcs15::PKCS15Card card(channel);
@@ -916,7 +894,7 @@ namespace {
 
 // The census card with a real certificate over its one key, so the key has a
 // public key to be named by.
-FakeCardRig makeDescribedKeyRig(const char* readerName, bool userConsent)
+FakeCardRig<CensusCard> makeDescribedKeyRig(const char* readerName, bool userConsent)
 {
     auto rig = makeSigningRig(readerName, userConsent);
     rig.card->files[kCertFid] = LibreSCRS::TestSupport::makeRsaTestKey().certDer;
@@ -929,7 +907,7 @@ TEST(Pkcs15PluginAlwaysAuthenticate, PerOperationKeyIsReportedInKeyData)
 {
     auto rig = makeDescribedKeyRig("AA Plugin Reader 2", true);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto keys = plugin->readKeys(*rig.session);
@@ -941,7 +919,7 @@ TEST(Pkcs15PluginAlwaysAuthenticate, OrdinaryKeyIsReportedWithoutTheFlag)
 {
     auto rig = makeDescribedKeyRig("AA Plugin Reader 3", false);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto keys = plugin->readKeys(*rig.session);
@@ -969,7 +947,7 @@ const std::vector<std::uint8_t> kHash384(48, 0x37);
 
 struct EcSigningRig
 {
-    FakeCardRig rig;
+    FakeCardRig<CensusCard> rig;
     std::shared_ptr<const EcTestKey> key;
 };
 
@@ -979,7 +957,7 @@ struct EcSigningRig
 EcSigningRig makeEcSigningRig(const char* readerName, bool derive = false)
 {
     EcSigningRig r;
-    r.rig = makeRig(readerName);
+    r.rig = makeCensusRig(readerName);
     r.key = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
     r.rig.card->files[kPrkdfFid] = ecPrivateKeyRecord(0x01, 0x47, derive);
     r.rig.card->files[kCertFid] = r.key->certDer;
@@ -1019,7 +997,7 @@ namespace {
 
 struct RsaSigningRig
 {
-    FakeCardRig rig;
+    FakeCardRig<CensusCard> rig;
     std::shared_ptr<const LibreSCRS::TestSupport::RsaTestKey> key;
 };
 
@@ -1077,7 +1055,7 @@ TEST(Pkcs15PluginRsa, NoKeyIsOfferedForPss)
 {
     auto r = makeRsaSigningRig("RSA Reader PSS");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto keys = plugin->readKeys(*r.rig.session);
@@ -1095,7 +1073,7 @@ TEST(Pkcs15PluginKeyAddressing, KeyFileWithoutAReferenceIsSelectedByItsFile)
 {
     auto r = makeRsaSigningRig("Key Handle Reader 1");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
     ASSERT_EQ(key, keyIdOf(r.key->certDer));
@@ -1119,7 +1097,7 @@ TEST(Pkcs15PluginRsa, DigestInfoIsSignedWithoutPace)
 {
     auto r = makeRsaSigningRig("RSA Reader 0");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1139,7 +1117,7 @@ TEST(Pkcs15PluginRsa, RawMessageIsSignedOverEachHashWithoutPace)
         SCOPED_TRACE(c.name);
         auto r = makeRsaSigningRig(c.name);
         CardPluginService registry{pluginDir()};
-        auto plugin = findPkcs15(registry);
+        auto plugin = loadPkcs15Plugin(registry);
         ASSERT_NE(plugin, nullptr);
         const auto key = depositPin(*plugin, *r.rig.session);
         const auto mark = r.rig.card->log.size();
@@ -1163,7 +1141,7 @@ TEST(Pkcs15PluginRsa, HashOnCardCardGetsItsAlgorithmAndTheMessage)
         SCOPED_TRACE(c.name);
         auto r = makeRsaSigningRig(c.name, {0x02, 0x08});
         CardPluginService registry{pluginDir()};
-        auto plugin = findPkcs15(registry);
+        auto plugin = loadPkcs15Plugin(registry);
         ASSERT_NE(plugin, nullptr);
         const auto key = depositPin(*plugin, *r.rig.session);
         const auto mark = r.rig.card->log.size();
@@ -1188,7 +1166,7 @@ TEST(Pkcs15PluginRsa, SignatureThatDoesNotVerifyIsNeverReturned)
     auto r = makeRsaSigningRig("RSA Reader Verify", {0x02, 0x08});
     r.rig.card->maxPsoData = 64;
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
     const std::vector<std::uint8_t> longMessage(300, 0x6D);
@@ -1207,7 +1185,7 @@ TEST(Pkcs15PluginEcdsa, DerReplyComesBackAsFixedWidthRawSignature)
 {
     auto r = makeEcSigningRig("ECDSA Reader 0");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1233,7 +1211,7 @@ TEST(Pkcs15PluginEcdsa, ShortIntegerIsLeftPadded)
         [der = LibreSCRS::TestSupport::ecdsaDer(std::span(shortRs).first(48), std::span(shortRs).subspan(48))](
             const APDUCommand&) { return der; };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1252,7 +1230,7 @@ TEST(Pkcs15PluginEcdsa, RawReplyOfTheKeysWidthIsKept)
         return LibreSCRS::TestSupport::ecdsaRawOf(key->signDer(cmd.data), key->fieldBytes);
     };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1270,7 +1248,7 @@ TEST(Pkcs15PluginEcdsa, AmbiguousReplyIsSettledByTheCertificate)
     const auto chosen = r.key->signatureWithRawWidthDer();
     r.rig.card->psoReply = [der = chosen.der](const APDUCommand&) { return der; };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1288,7 +1266,7 @@ TEST(Pkcs15PluginEcdsa, ReplyOfNeitherShapeIsRefused)
     auto r = makeEcSigningRig("ECDSA Reader 4");
     r.rig.card->psoReply = [](const APDUCommand&) { return std::vector<std::uint8_t>(50, 0xA5); };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1307,7 +1285,7 @@ TEST(Pkcs15PluginEcdsa, NoCertificateWidthStopsBeforeThePin)
     auto r = makeEcSigningRig("ECDSA Reader 5");
     r.rig.card->files[kCertFid] = certBlob(); // not X.509
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     EXPECT_TRUE(plugin->readKeys(*r.rig.session).empty());
     // The card's PIN is deposited, so it is not a missing deposit that stops it.
@@ -1325,7 +1303,7 @@ TEST(Pkcs15PluginEcdsa, RsaKeyRefusesAnEcdsaMechanism)
 {
     auto r = makeRsaSigningRig("ECDSA Reader 6");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1340,7 +1318,7 @@ TEST(Pkcs15PluginEcdsa, WrongHashLengthNeverReachesTheCard)
 {
     auto r = makeEcSigningRig("ECDSA Reader 7");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
     const auto apdus = r.rig.card->log.size();
@@ -1359,7 +1337,7 @@ TEST(Pkcs15PluginEcdsa, RefusedPinIsReportedAsPinIncorrect)
     auto r = makeEcSigningRig("ECDSA Reader 8");
     r.rig.card->acceptedPins = {"9999"};
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1385,7 +1363,7 @@ TEST(Pkcs15PluginEcdsa, EachKeyInOneDfSignsWithItsOwnReference)
         return (choseSecond ? second : first)->signDer(cmd.data);
     };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     // Both keys name the card's one PIN.
     depositFor(*plugin, *r.rig.session, describedKey(*plugin, *r.rig.session, keyIdOf(r.key->certDer)), "1234");
@@ -1421,7 +1399,7 @@ TEST(Pkcs15PluginKeyAddressing, KeysInOneDfAreDescribedApart)
     r.rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
     r.rig.card->files[kSecondCertFid] = second.certDer;
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto keys = plugin->readKeys(*r.rig.session);
@@ -1457,7 +1435,7 @@ TEST(Pkcs15PluginSignUsage, KeyWithoutASignBitIsRefusedWithoutTheCard)
     r.rig.card->files[kSecondCertFid] = second->certDer;
     r.rig.card->psoReply = [second](const APDUCommand& cmd) { return second->signDer(cmd.data); };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto decryptOnly = describedKey(*plugin, *r.rig.session, keyIdOf(r.key->certDer));
@@ -1492,7 +1470,7 @@ TEST(Pkcs15PluginSignUsage, KeyWithoutASignBitIsRefusedBeforeItsPinOnAFreshSessi
     r.rig.card->files[kPrkdfFid] = LibreSCRS::TestSupport::ecPrivateKeyRecordWithUsage(
         0x01, 0x47, {0x01}, 0x5015, false, LibreSCRS::TestSupport::kKeyUsageDecryptOnly);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     // The card's one PIN, by the name the plugin will give it: reference 01,
     // not local.
@@ -1520,7 +1498,7 @@ TEST(Pkcs15PluginSignUsage, KeyWithOnlyNonRepudiationSigns)
     r.rig.card->files[kPrkdfFid] = LibreSCRS::TestSupport::ecPrivateKeyRecordWithUsage(
         0x01, 0x47, {0x01}, 0x5015, false, LibreSCRS::TestSupport::kKeyUsageNonRepudiationOnly);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     ASSERT_TRUE(plugin->depositPin(*r.rig.session, kAnyPin, LibreSCRS::Secure::String{std::string_view{"1234"}}));
 
@@ -1544,7 +1522,7 @@ TEST(Pkcs15PluginEcdsa, FixedWidthIntegersFromTheCardAreAccepted)
                 LibreSCRS::TestSupport::ecdsaRawOf(key->signDer(cmd.data), key->fieldBytes), zeroPrefix);
         };
         CardPluginService registry{pluginDir()};
-        auto plugin = findPkcs15(registry);
+        auto plugin = loadPkcs15Plugin(registry);
         ASSERT_NE(plugin, nullptr);
         const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1570,7 +1548,7 @@ TEST(Pkcs15PluginEcdsa, KeysSharingAHandleAreNeverGuessed)
     r.rig.card->files[kCdfFid] = joined({certificateRecord(0x01, kCertFid), certificateRecord(0x02, kSecondCertFid)});
     r.rig.card->files[kSecondCertFid] = r.key->certDer;
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto shared = keyIdOf(r.key->certDer);
     EXPECT_TRUE(plugin->readKeys(*r.rig.session).empty()) << "a public key two keys carry describes neither";
@@ -1607,7 +1585,7 @@ TEST(Pkcs15PluginEcdsa, HashLongerThanTheFieldReachesTheCardCut)
         return cmd.data.size() == key->fieldBytes ? key->signDer(cmd.data) : std::vector<std::uint8_t>{};
     };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1705,7 +1683,7 @@ TEST(Pkcs15SignatureJudge, SignRefusesRsaSignatureOfAnotherKey)
     const auto other = LibreSCRS::TestSupport::makeRsaTestKey("another RSA key");
     r.rig.card->rsaKey = &other;
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1725,7 +1703,7 @@ TEST(Pkcs15SignatureJudge, SignRefusesEcdsaSignatureOfAnotherKey)
     const auto other = std::make_shared<const EcTestKey>(LibreSCRS::TestSupport::makeEcTestKey("P-384"));
     r.rig.card->psoReply = [other](const APDUCommand& cmd) { return other->signDer(cmd.data); };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1759,7 +1737,7 @@ TEST(Pkcs15SignatureJudge, ReaderFailureAfterARefusedSignatureIsNotAKeyMismatch)
         return (*card)(cmd);
     });
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1779,7 +1757,7 @@ TEST(Pkcs15PluginPinCredential, ErasedPinStopsTheNextSignBeforeTheCard)
     auto r = makeRsaSigningRig("AA Plugin Reader 1");
     auto& rig = r.rig;
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = soleKey(*plugin, *rig.session);
     ASSERT_TRUE(key.pin.has_value());
@@ -1817,7 +1795,7 @@ TEST(Pkcs15SignatureJudge, SignWithUnreadableCertificateIsRefused)
     auto& rig = r.rig;
     rig.card->files[kCertFid] = certBlob(); // not X.509
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     EXPECT_TRUE(plugin->readKeys(*rig.session).empty());
     ASSERT_TRUE(plugin->depositPin(*rig.session, listedPin(*plugin, *rig.session),
@@ -1845,7 +1823,7 @@ TEST(Pkcs15SignatureJudge, LadderStillFindsTheSecondForm)
         return asked++ == 0 ? wrong : right;
     };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1868,7 +1846,7 @@ TEST(Pkcs15SignatureJudge, RsaReplyShorterThanTheModulusIsLeftPadded)
     const std::vector<std::uint8_t> shortReply(chosen.signature.begin() + 1, chosen.signature.end());
     r.rig.card->psoReply = [shortReply](const APDUCommand&) { return shortReply; };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1892,7 +1870,7 @@ TEST(Pkcs15SignatureJudge, RsaReplyLongerThanTheModulusIsRefused)
     longReply.insert(longReply.begin(), std::uint8_t{0x00});
     r.rig.card->psoReply = [longReply](const APDUCommand&) { return longReply; };
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
 
@@ -1936,7 +1914,7 @@ TEST_F(Pkcs15PluginDerive, CardAllowsDeriveButThisPluginDoesNot)
 {
     auto r = makeEcSigningRig("Derive Reader 0", /*derive=*/true);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto keys = plugin->readKeys(*r.rig.session);
@@ -1962,7 +1940,7 @@ TEST_F(Pkcs15PluginDerive, EcdhIsNotImplemented)
 {
     auto r = makeEcSigningRig("Derive Reader 2", /*derive=*/true);
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = depositPin(*plugin, *r.rig.session);
     std::vector<std::uint8_t> point(97, 0x3C);
@@ -2012,9 +1990,9 @@ constexpr std::uint16_t kThirdCertFid = 0x4412;
 // each, plus a key that names no PIN. Each key has its own certificate, and
 // the card pads and signs the DigestInfo it is handed with the key whose PIN
 // was presented last.
-FakeCardRig makeTwoPinRig(const char* readerName)
+FakeCardRig<CensusCard> makeTwoPinRig(const char* readerName)
 {
-    auto rig = makeRig(readerName);
+    auto rig = makeCensusRig(readerName);
     const auto& aodf = LibreSCRS::test::fixtures::kAppletSuiteGen1Aodf20260718;
     rig.card->files[kAodfFid] = std::vector<std::uint8_t>(aodf.begin(), aodf.end());
     rig.card->files[kPrkdfFid] = joined(
@@ -2049,7 +2027,7 @@ TEST(Pkcs15PluginKeyPin, EachKeyIsSignedWithThePinItNames)
 {
     auto rig = makeTwoPinRig("Two PIN Reader 0");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto& keys = twoPinRigKeys();
     const auto userKey = describedKey(*plugin, *rig.session, keyIdOf(keys[0]->certDer));
@@ -2080,7 +2058,7 @@ TEST(Pkcs15PluginKeyPin, KeyThatNamesNoPinNeverReachesTheCard)
 {
     auto rig = makeTwoPinRig("Two PIN Reader 1");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto& keys = twoPinRigKeys();
     depositFor(*plugin, *rig.session, describedKey(*plugin, *rig.session, keyIdOf(keys[0]->certDer)), "123456");
@@ -2105,7 +2083,7 @@ TEST(Pkcs15PluginKeyPin, PinOfTheWrongLengthNeverReachesTheCard)
 {
     auto rig = makeTwoPinRig("Two PIN Reader 2");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto userKey = describedKey(*plugin, *rig.session, keyIdOf(twoPinRigKeys()[0]->certDer));
     depositFor(*plugin, *rig.session, userKey, "1234567890123");
@@ -2124,7 +2102,7 @@ TEST(Pkcs15PluginKeyPin, PinOfTheWrongLengthNeverReachesTheCard)
 // entry's id addresses that PIN, not one a label rule skips to.
 TEST(Pkcs15PluginUserPin, ChangeAddressesTheUserPinTheListShows)
 {
-    auto rig = makeRig("User PIN Reader 0");
+    auto rig = makeCensusRig("User PIN Reader 0");
     // SAMPLE_AODF's first two entries -- "PACE CAN" (ref 0x02) and "User PIN"
     // (ref 0x86) -- with the User PIN's local flag cleared, so neither is a
     // local PIN and the rule's order alone decides.
@@ -2139,7 +2117,7 @@ TEST(Pkcs15PluginUserPin, ChangeAddressesTheUserPinTheListShows)
     rig.card->files[kAodfFid] = aodf;
     rig.card->acceptedPins = {"123456"};
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
     const auto list = plugin->getPINList(*rig.session);
@@ -2190,7 +2168,7 @@ TEST(Pkcs15PluginKeyActivation, UnknownKeyIdIsRefused)
 {
     auto r = makeRsaSigningRig("Key Activation Reader 0");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     ASSERT_EQ(soleKey(*plugin, *r.rig.session).id, keyIdOf(r.key->certDer));
     KeyId unknown;
@@ -2211,7 +2189,7 @@ TEST(Pkcs15PluginKeyActivation, KnownKeyIsUnsupportedBeforeItsPinIsPresented)
     // and the card.
     r.rig.card->files[kEfTokenInfo] = tokenInfoWithLabel("SSCDv1 PACE MD");
     CardPluginService registry{pluginDir()};
-    auto plugin = findPkcs15(registry);
+    auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
     const auto key = soleKey(*plugin, *r.rig.session);
     ASSERT_EQ(key.id, keyIdOf(r.key->certDer));

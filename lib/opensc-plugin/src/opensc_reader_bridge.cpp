@@ -33,6 +33,16 @@ using LibreSCRS::SecureChannel::ChannelState;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
 
+// What OpenSC is told when an exchange gave no answer. A card that was reset
+// is named as that, so OpenSC drops what it holds about the card -- the
+// selected file, the verified PINs -- and does not go on with a state the
+// card no longer has; every other failure is a failed transmit.
+int failedExchange(const LibreSCRS::SmartCard::TransportError& error) noexcept
+{
+    return error.kind == LibreSCRS::SmartCard::TransportError::Kind::CardReset ? SC_ERROR_CARD_RESET
+                                                                               : SC_ERROR_TRANSMIT_FAILED;
+}
+
 // Tunnel branch: forward one sc_apdu through the live LM secure channel.
 // The sc_apdu is mapped FIELD-BY-FIELD into an APDUCommand (short cases
 // only) — the channel does its own SM wire encoding, so the raw branch's
@@ -73,11 +83,12 @@ int tunnelTransmit(BridgeData& d, sc_apdu_t* apdu)
         auto answer = d.channel->transmit(cmd, d.token);
 
         // SW passes through UNCHANGED, including 6987/6988 and a real card
-        // 6F00. Every transport error is a failed transmit for OpenSC;
-        // cancellation is detected by the caller through the operation token.
+        // 6F00. A transport error is a failed transmit for OpenSC, or a
+        // card reset where it is one (failedExchange); cancellation is
+        // detected by the caller through the operation token.
         if (!answer) {
             LibreSCRS::Internal::warnNoexcept("OpenSC bridge: transmit failed: {}", answer.error().detail);
-            return SC_ERROR_TRANSMIT_FAILED;
+            return failedExchange(answer.error());
         }
         const APDUResponse& resp = *answer;
 
@@ -171,7 +182,7 @@ int librescrs_opensc_bridge_transmit(sc_reader_t* reader, sc_apdu_t* apdu)
         auto answer = d->conn->transmitRaw(std::span<const std::uint8_t>(sbuf, ssize));
         releaseCommand();
         if (!answer)
-            return SC_ERROR_TRANSMIT_FAILED;
+            return failedExchange(answer.error());
         APDUResponse& resp = *answer;
         const WipeOnExit wipeResponse{resp.data};
 

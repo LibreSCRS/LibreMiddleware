@@ -414,7 +414,33 @@ public:
     /// @param newPin    New PIN value; cleansed on @p newPin destruction.
     /// @return PINResult describing the outcome;
     ///         @ref PINResultOutcome::PluginError when @p pin names no
-    ///         single PIN of the card, or when the implementation threw.
+    ///         single PIN of the card, or when the implementation threw;
+    ///         @ref PINResultOutcome::Unsupported when the plugin has no
+    ///         change operation, and, from a plugin that reads the state of
+    ///         the PIN from the card, when @ref PinStatusEntry::canChange of
+    ///         @p pin is @c false on that read -- the card got reads only;
+    ///         @ref PINResultOutcome::InvalidPin when a value is empty or
+    ///         breaks the length rule of @p pin, with no PIN command sent,
+    ///         and when the card refuses @p oldPin (@c retriesLeft is then
+    ///         set); @ref PINResultOutcome::Blocked when the card reports
+    ///         the PIN blocked. Where the plugin presents @p oldPin in a
+    ///         command of its own before the change, a change the card
+    ///         refuses after accepting @p oldPin is
+    ///         @ref PINResultOutcome::PluginError without @c retriesLeft:
+    ///         that answer is no verdict on the PIN. So is, from a plugin
+    ///         that reads the state of the PIN from the card, a call for
+    ///         which the PIN's own object could not be read whole: no
+    ///         value is presented then, and the offer in the PIN list stays.
+    /// @par Empty value
+    /// A plugin that has this entry point answers an empty @p oldPin or
+    /// @p newPin with
+    /// @ref PINResultOutcome::InvalidPin, without @c retriesLeft, and sends
+    /// no PIN command; what the plugin does before every operation (opening
+    /// its channel, binding to the card) may come first. The value is
+    /// checked before @p pin is looked up, so this is the answer for an id
+    /// that names nothing on the card too. The exception is a card or a
+    /// reader that takes the PIN on the device itself: an empty value there
+    /// asks for that entry.
     /// @par Thread-safety
     /// As for the class: safe against calls on other sessions; calls on the
     /// same @p session are serialised by the caller.
@@ -440,7 +466,9 @@ public:
     ///         has no unblock operation for @p pin
     ///         (@ref PinStatusEntry::unblockable is @c false, or its
     ///         @ref PinStatusEntry::unblockStyle is
-    ///         @ref UnblockStyle::Unknown);
+    ///         @ref UnblockStyle::Unknown) -- from a plugin that reads the
+    ///         state of the PIN from the card, as that read shows it at the
+    ///         time of the call;
     ///         @ref PINResultOutcome::PluginError when @p pin names no single
     ///         PIN of the card, when @p puk is not the PIN that unblocks it
     ///         (@ref PinStatusEntry::unblockedBy), when @p newPin is present
@@ -451,7 +479,23 @@ public:
     ///         rule of @p pin, and when the card refuses the unblocking code;
     ///         @ref PINResultOutcome::Blocked when the card reports the
     ///         unblocking code blocked. Every refusal but the card's own
-    ///         comes before any command that could spend a try.
+    ///         comes before any command that could spend a try. Where the
+    ///         plugin presents the unblocking code in a command of its own
+    ///         before the reset, a reset the card refuses after accepting
+    ///         the code is @ref PINResultOutcome::PluginError without
+    ///         @c retriesLeft: that answer is no verdict on the code. The
+    ///         accepted code has all the same spent one of its uses, where
+    ///         the card counts them (@ref PinStatusEntry::usesLeft).
+    /// @par Empty value
+    /// A plugin that has this entry point answers an empty @p pukValue with
+    /// @ref PINResultOutcome::InvalidPin, without @c retriesLeft, and sends
+    /// no PIN command; what the plugin does before every operation (opening
+    /// its channel, binding to the card) may come first. The value is
+    /// checked before @p pin is looked up, so this is the answer for an id
+    /// that names nothing on the card too. The exception is a card or a
+    /// reader that takes the PIN on the device itself: an empty value there
+    /// asks for that entry. An empty @p newPin is not an empty value in
+    /// this sense: it is the form of the call that sets no new PIN.
     /// @par Thread-safety
     /// As for the class: safe against calls on other sessions; calls on the
     /// same @p session are serialised by the caller.
@@ -467,6 +511,11 @@ protected:
     ///       (`outcome == PINResultOutcome::Unsupported`), so a caller that
     ///       reaches the default base implementation can distinguish "plugin
     ///       did not implement changePIN" from a real card-side failure.
+    ///       The default does not look at the values, so an empty one is
+    ///       @c Unsupported here as well. An override answers an empty value
+    ///       with `PINResultOutcome::InvalidPin` (see @ref changePIN), so
+    ///       `InvalidPin` without @c retriesLeft can also mean that the
+    ///       value was empty and the card was not asked.
     [[nodiscard]] virtual PINResult doChangePIN(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
                                                 const LibreSCRS::Secure::String& oldPin,
                                                 const LibreSCRS::Secure::String& newPin) const
@@ -973,7 +1022,36 @@ public:
     /// @param newPin          Holder's new PIN value; cleansed on destruction.
     /// @return PINResult describing the outcome;
     ///         @ref PINResultOutcome::PluginError when @p pin names no
-    ///         single PIN of the card, or when the implementation threw.
+    ///         single PIN of the card, or when the implementation threw;
+    ///         @ref PINResultOutcome::Unsupported when the plugin cannot
+    ///         take @p pin out of transport mode
+    ///         (@ref PinStatusEntry::activatable is @c false; from a plugin
+    ///         that reads the state of the PIN from the card, as that read
+    ///         shows it at the time of the call) -- no value is presented;
+    ///         @ref PINResultOutcome::InvalidPin when a value is empty, when
+    ///         @p transportValue is longer than the card stores or
+    ///         @p newPin breaks the length rule of @p pin, with no PIN
+    ///         command sent, and when the card refuses @p transportValue
+    ///         (@c retriesLeft is then set);
+    ///         @ref PINResultOutcome::Blocked when the card reports the PIN
+    ///         blocked. Where the plugin presents @p transportValue in a
+    ///         command of its own before the change, a change the card
+    ///         refuses after accepting it is
+    ///         @ref PINResultOutcome::PluginError without @c retriesLeft:
+    ///         that answer is no verdict on the PIN. So is, from a plugin
+    ///         that reads the state of the PIN from the card, a call for
+    ///         which the PIN's own object could not be read whole: no
+    ///         value is presented then, and the offer in the PIN list stays.
+    /// @par Empty value
+    /// A plugin that has this entry point answers an empty
+    /// @p transportValue or @p newPin with
+    /// @ref PINResultOutcome::InvalidPin, without @c retriesLeft, and sends
+    /// no PIN command; what the plugin does before every operation (opening
+    /// its channel, binding to the card) may come first. The value is
+    /// checked before @p pin is looked up, so this is the answer for an id
+    /// that names nothing on the card too. The exception is a card or a
+    /// reader that takes the PIN on the device itself: an empty value there
+    /// asks for that entry.
     /// @par Thread-safety
     /// As for the class: safe against calls on other sessions; calls on the
     /// same @p session are serialised by the caller.
@@ -992,18 +1070,34 @@ public:
     /// @param key      The key to activate, as published in @ref KeyData::id.
     /// @param signPin  Value of the PIN that protects @p key
     ///                 (@ref KeyData::pin); cleansed on destruction.
-    /// @return `Ok` on success; `Unsupported` when the plugin cannot
+    /// @return `Ok` on success: from a plugin that reads the state of the
+    ///         key from the card, the key was read after the command and is
+    ///         active; `Unsupported` when the plugin cannot
     ///         activate @p key (@ref KeyData::activatable is false), or
-    ///         knows no activation command for the card's family — the PIN
+    ///         knows no activation command for the card's family, and, from
+    ///         a plugin that reads the state of the key's PIN from the card,
+    ///         when that PIN is not in @ref PinState::Operational — the PIN
     ///         is then not presented; `InvalidPin`/`Blocked` when the
     ///         VERIFY step fails (retriesLeft refers to the key's PIN), and
-    ///         `InvalidPin` without a VERIFY when @p signPin breaks the
-    ///         length rule of that PIN;
-    ///         `KeyActivationFailed` when VERIFY succeeded but ACTIVATE failed;
+    ///         `InvalidPin` without a VERIFY when @p signPin is empty or
+    ///         breaks the length rule of that PIN;
+    ///         `KeyActivationFailed` when VERIFY succeeded but ACTIVATE
+    ///         failed, which includes a command the card accepted after
+    ///         which the key was not read back as active (it carries no
+    ///         retriesLeft: that answer is no verdict on the PIN);
     ///         `PluginError` when @p key names no single key of the card,
     ///         when the key is not protected by a PIN the plugin can name
     ///         (@ref KeyData::protection is not @ref KeyProtection::Pin), or
     ///         when the implementation threw.
+    /// @par Empty value
+    /// A plugin that has this entry point answers an empty @p signPin with
+    /// @ref PINResultOutcome::InvalidPin, without @c retriesLeft, and sends
+    /// no PIN command; what the plugin does before every operation (opening
+    /// its channel, binding to the card) may come first. The value is
+    /// checked before @p key is looked up, so this is the answer for an id
+    /// that names nothing on the card too. The exception is a card or a
+    /// reader that takes the PIN on the device itself: an empty value there
+    /// asks for that entry.
     /// @par Thread-safety
     /// As for the class: safe against calls on other sessions; calls on the
     /// same @p session are serialised by the caller.

@@ -1126,3 +1126,91 @@ TEST(PinLocalBitFallback, OnlyWhenNoOtherPinCarriesTheReference)
     EXPECT_FALSE(pins[1].localBitFallback);
     EXPECT_TRUE(pins[2].localBitFallback);
 }
+
+// =============================================================================
+// parseAODF: the needs-padding flag and the pad character
+// =============================================================================
+
+namespace {
+
+// One authentication object record whose pinFlags are the BIT STRING content @p flags (the unused-bits octet,
+// then the flag octets), with or without a pad character.
+std::vector<uint8_t> pinRecordWithFlags(const std::vector<uint8_t>& flags, const std::vector<uint8_t>& padChar = {})
+{
+    using LibreSCRS::TestSupport::joined;
+    return derTlv(
+        0x30,
+        joined({derTlv(0x30, derTlv(0x0C, {'P', 'I', 'N'})), derTlv(0x30, derTlv(0x04, {0x01})),
+                derTlv(0xA1, derTlv(0x30, joined({derTlv(0x03, flags),
+                                                  {0x0A, 0x01, 0x01},
+                                                  {0x02, 0x01, 0x04},
+                                                  {0x02, 0x01, 0x08},
+                                                  {0x02, 0x01, 0x08},
+                                                  {0x80, 0x01, 0x81},
+                                                  padChar.empty() ? std::vector<uint8_t>{} : derTlv(0x04, padChar),
+                                                  derTlv(0x30, derTlv(0x04, {0x3F, 0x00}))})))}));
+}
+
+} // namespace
+
+TEST(ParseAODF, NeedsPaddingIsBitFiveOfTheFlags)
+{
+    // initialized and needs-padding, six bits used.
+    const auto set = parseAODF(pinRecordWithFlags({0x02, 0x0C}, {0xFF}));
+    ASSERT_EQ(set.size(), 1u);
+    EXPECT_TRUE(set[0].needsPadding);
+    EXPECT_TRUE(set[0].initialized);
+    EXPECT_TRUE(set[0].hasPadChar);
+    EXPECT_EQ(set[0].padChar, 0xFF);
+    EXPECT_EQ(set[0].storedLength, 8);
+
+    // initialized alone: the neighbouring bits are not the flag.
+    for (const uint8_t flags : {uint8_t{0x08}, uint8_t{0x0A}, uint8_t{0xFB}}) {
+        const auto clear = parseAODF(pinRecordWithFlags({0x00, flags}));
+        ASSERT_EQ(clear.size(), 1u);
+        EXPECT_FALSE(clear[0].needsPadding) << static_cast<unsigned>(flags);
+    }
+    // Every bit but that one clear.
+    const auto only = parseAODF(pinRecordWithFlags({0x02, 0x04}));
+    ASSERT_EQ(only.size(), 1u);
+    EXPECT_TRUE(only[0].needsPadding);
+    EXPECT_FALSE(only[0].initialized);
+    EXPECT_FALSE(only[0].local);
+}
+
+TEST(ParseAODF, FlagsTooShortToCarryNeedsPaddingLeaveItClear)
+{
+    // No flag octet at all.
+    const auto empty = parseAODF(pinRecordWithFlags({0x00}));
+    ASSERT_EQ(empty.size(), 1u);
+    EXPECT_FALSE(empty[0].needsPadding);
+    EXPECT_FALSE(empty[0].initialized);
+
+    // Five bits: the place of the sixth is among the unused bits, whatever it holds.
+    const auto fiveBits = parseAODF(pinRecordWithFlags({0x03, 0x0C}));
+    ASSERT_EQ(fiveBits.size(), 1u);
+    EXPECT_FALSE(fiveBits[0].needsPadding);
+    EXPECT_TRUE(fiveBits[0].initialized);
+
+    // A longer string holds the bit in its first octet, however many bits of the last one are unused.
+    const auto twoOctets = parseAODF(pinRecordWithFlags({0x07, 0x04, 0x80}));
+    ASSERT_EQ(twoOctets.size(), 1u);
+    EXPECT_TRUE(twoOctets[0].needsPadding);
+}
+
+TEST(ParseAODF, RecordWithoutAPadCharacterSaysSo)
+{
+    const auto pins = parseAODF(pinRecordWithFlags({0x02, 0x0C}));
+    ASSERT_EQ(pins.size(), 1u);
+    EXPECT_TRUE(pins[0].needsPadding);
+    EXPECT_FALSE(pins[0].hasPadChar);
+}
+
+// The directory captured from a card of the first applet suite sets the flag on no PIN.
+TEST(ParseAODF, CapturedDirectoryDeclaresNoPadding)
+{
+    const auto pins = parseAODF(LibreSCRS::test::fixtures::kAppletSuiteGen1Aodf20260718);
+    ASSERT_FALSE(pins.empty());
+    for (const auto& pin : pins)
+        EXPECT_FALSE(pin.needsPadding) << pin.label;
+}

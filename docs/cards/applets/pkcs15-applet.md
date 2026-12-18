@@ -138,6 +138,7 @@ Each PIN entry contains:
 | `storedLength` | Padded length stored on card |
 | `maxRetries` | Maximum retry count before blocking |
 | `padChar` | Padding character |
+| `needsPadding` | `PinFlags` needs-padding bit: the card takes the value filled up to `storedLength` with `padChar` |
 | `path` | File path for PIN verification context |
 | `local` | Whether PIN is local to this DF |
 | `initialized` | Whether PIN has been set |
@@ -148,6 +149,44 @@ declared (local bit included), and a scope — `Global` when the PIN is not
 `local`; `Application` when it is local and `path` is absent or is the
 PKCS#15 application's own DF; `Df` with that path (without the leading
 `3F00`) when it is local to another DF. The label is for display only.
+
+#### Where the state of a PIN and a key comes from
+
+The directory record says what a PIN is, not what state it is in. What the
+plugin publishes as `PinStatusEntry` depends on the card:
+
+- **A card whose state the plugin reads from the card** (a card of the second
+  applet-suite generation, recognised by its token label and confirmed by
+  reading one of its PIN objects). The PIN's own data object gives the state
+  (`Transport` included), the counters (`retriesLeft`, `retriesMax`,
+  `usesLeft`, `usesMax`, `unblocksLeft`) and the lengths; the object's access
+  conditions give `canChange`, `activatable`, `unblockable`, `unblockedBy`,
+  `unblockStyle` and `recovery`. A key's own object gives
+  `KeyData::activationPending` (the key is deactivated) and, with its access
+  conditions, `KeyData::activatable`. A PIN's and a key's own object is read
+  again on each call; `maxLength` is never above `storedLength`. The objects
+  that define an access condition are looked for once in a card session,
+  within a time budget: an answer the budget cut short, or one the card
+  refused, stays unproven for the rest of that card session, until the card
+  is inserted again.
+  Only the answer "referenced data not found" counts as the absence of an
+  object: an object the card refuses to show, or an answer that does not read
+  as an object, leaves what depends on it unknown (`PinState::Unknown`,
+  `false`, no counter). The PIN operations on such a card present the PIN in
+  a command of its own, then change, reset or activate in the same DF with
+  nothing selected in between; `activateSigningKey` answers `Ok` when the key
+  reads back as active. A PIN whose own object the call could not read whole
+  is not presented: `changePIN` and `activateTransportPin` answer
+  `PluginError` without `retriesLeft`. In these operations a value is filled
+  up to `storedLength` only where `needsPadding` is set; signing presents the
+  PIN as on every other card. A session under secure messaging is not read
+  this way.
+- **Every other card.** The state follows from the record's flags
+  (`initialized`, `unblockDisabled`, the change-disabled bit), the `authId`
+  chain and what is known of the card's family; `retriesLeft` is asked from
+  the card only where that query is known not to spend a try.
+  `KeyData::activationPending` stays `false`, which does not say the key is
+  active.
 
 ## Applet Discovery
 

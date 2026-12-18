@@ -53,6 +53,61 @@ Notable user-visible changes per release. Format follows
   - `Auth::ErrorKeys::publicKeyMalformed` and `publicKeyUnsupported` are the
     messages of the two `CanonicalPublicKey` failures.
 
+- **The PKCS#15 plugin reads the state of PINs and keys from the card.** The
+  plugin now recognises a card of the second applet-suite generation, and for
+  that card what it publishes about a PIN or a key is what the card's own
+  objects and access conditions say, read again on every call:
+  - `PinStatusEntry::state` (transport mode included), `retriesLeft`,
+    `retriesMax`, `usesLeft`, `usesMax`, `unblocksLeft`, `minLength` and
+    `maxLength` come from the PIN's own object; `maxLength` is never above
+    the length the card stores for the PIN. `canChange`, `activatable`,
+    `unblockable`, `unblockedBy`, `unblockStyle` and `recovery` follow the
+    card's access conditions: `activatable` is a PIN read in transport mode
+    that the card lets the holder replace, and an unblock is offered only
+    where the card shows a PIN of the holder that grants it.
+  - `KeyData::activationPending` is set for the first time: `true` for a key
+    the card reports as deactivated. `KeyData::activatable` is `true` when
+    the card declares that the key's PIN may activate it. `false` in either
+    field does not say the key is active. A key whose PIN object the card
+    reports as not active has `KeyProtection::Unknown`.
+  - `changePIN`, `activateTransportPin`, `unblockPIN` and
+    `activateSigningKey` send the commands this card takes: the PIN or the
+    unblocking code is presented first, and the change, the reset or the
+    activation follows as one sequence in the DF of the object it works on.
+    Each call reads the state first and answers `Unsupported` for what that
+    state does not offer, before any value is presented, so a refused request
+    spends no try. Once the card has accepted the value, a refusal of the
+    command that follows carries no `retriesLeft`: it is no verdict on the
+    PIN. `activateSigningKey` answers `Ok` only when the key, read again
+    after the command, is active, and `KeyActivationFailed` otherwise.
+  - Nothing is guessed. What the card did not answer stays unknown
+    (`PinState::Unknown`, `false`, an empty counter). A PIN's and a key's own
+    object is read again on every call. The objects that define an access
+    condition are looked for once in a card session, within a time budget:
+    an answer the budget cut short, or one the card refused, stays unproven
+    for the rest of that card session, until the card is inserted again.
+    Only the answer "referenced data not found" counts as the absence of an
+    object; an object the card refuses to show, or an answer that does not
+    read as an object, leaves the state unresolved.
+  - `changePIN` and `activateTransportPin` present nothing for a PIN whose
+    own object the call could not read whole: the answer is `PluginError`
+    without `retriesLeft`, and the offer in the PIN list stays, because a
+    card that did not answer has not said the PIN cannot change.
+  - In `changePIN`, `activateTransportPin`, `unblockPIN` and
+    `activateSigningKey` a PIN value is padded only where the card's
+    directory record asks for it: it is filled up to the stored length with
+    the pad character where the PIN's record sets the needs-padding flag, and
+    goes out as given where the flag is clear. A record that sets the flag
+    without a pad character or a stored length is refused before anything is
+    sent. Signing presents the PIN as it does on every other card.
+  - The object reads of one listing select the application once and a DF
+    only when it is not the current one.
+
+  The reads were measured on a card. The change, unblock and activation
+  sequences follow the applet suite's documentation and have run against a
+  scripted card only. A session under secure messaging is not read this way.
+  Every other card behaves as before: same commands, same published records.
+
 - **`ParsedCertificate::isQualifiedESignature()`.** True when the certificate
   is a qualified certificate for electronic signatures in the sense of ETSI EN
   319 412-5: its QCStatements extension carries QcCompliance and a QcType that
@@ -408,6 +463,15 @@ Notable user-visible changes per release. Format follows
   their own result. A link failure before any group is read is now
   `CommunicationError`, not an empty `Ok` result; a host must handle it.
 
+- **After a card reset under a held transaction, the command is not sent
+  again.** A caller that holds the card transaction sends a sequence that
+  builds on what the card had selected. A reset drops that: the root is
+  current and no application is selected, so a command sent again was
+  answered from there and taken for the answer that was asked for. The
+  connection still re-establishes its handle, and now returns the reset error
+  for that command; the caller's sequence fails and starts over. Outside a
+  held transaction a plain command is still sent once more, as before.
+
 - **The card plugins reach the card only through public `CardSession`
   calls.** A plugin no longer reaches into the session's PC/SC connection,
   its secure channel or a library-internal APDU funnel: its commands go
@@ -704,6 +768,19 @@ Notable user-visible changes per release. Format follows
   rather than an absolute path, flagging a fragile module lookup.
 
 ### Fixed
+
+- **An empty PIN or PUK value is refused before any PIN command.** Commands
+  that carry a PIN are told apart by their data: with one value left out, the
+  same header is another command, and a card may accept it. `changePIN`,
+  `unblockPIN`, `activateTransportPin` and `activateSigningKey` of a plugin
+  that implements them now answer an empty value with `InvalidPin`, without
+  `retriesLeft`, and send no PIN command. The value is checked before the PIN
+  or the key is looked up, so a call that also names nothing on the card gets
+  the same answer. An empty new PIN in `unblockPIN` stays the form of the
+  call that sets no new PIN. The exception is a card or a reader that takes
+  the PIN on the device itself, through the OpenSC plugin: an empty value
+  there asks for that entry, as before. A plugin without the entry point
+  still answers `Unsupported`.
 
 - **A certificate or public key in a card file larger than itself is read as
   the object, not as the file.** A card keeps a certificate in a file of a

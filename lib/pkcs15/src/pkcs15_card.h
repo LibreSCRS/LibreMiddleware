@@ -12,7 +12,9 @@
 
 #include <smartcard/secure_buffer.h>
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -98,34 +100,14 @@ public:
     }
     PinResult verifyPIN(const PinInfo& pin, std::string_view pinValue);
     PinResult changePIN(const PinInfo& pin, std::string_view oldPin, std::string_view newPin);
-    /// @brief RESET RETRY COUNTER (unblock).
-    ///
-    /// Mirrors changeReferenceData's select/transmit/SW-map shape, swapping
-    /// in the RESET RETRY COUNTER builder.
-    ///
-    /// @param pin    The PUK-protected PIN being unblocked.
-    /// @param puk    Current PUK value. NOT run through encodePIN: it
-    ///               belongs to a DIFFERENT credential (the PUK) whose
-    ///               storedLength/padChar are not carried by @p pin, so
-    ///               padding it under the target PIN's own AODF attributes
-    ///               would risk corrupting the secret — the raw bytes
-    ///               travel as-is.
-    /// @param newPin New PIN value; may be empty for reset-only unblock
-    ///               styles. Like @p puk, NOT run through encodePIN.
-    /// @param p1     RESET RETRY COUNTER P1. Caller-supplied: the
-    ///               pkcs15-plugin resolves it from the family quirk
-    ///               table's per-unblock-style row — never hardcoded here.
-    /// @return The resulting PinResult (retriesLeft attributed to the PUK).
-    PinResult resetRetryCounter(const PinInfo& pin, std::string_view puk, std::string_view newPin, uint8_t p1);
     /// @brief CHANGE REFERENCE DATA (transport-PIN activation).
     ///
     /// Shared select/transmit/SW-map body for the ordinary change and the
-    /// activation forms — changePIN delegates here with P1=0x00. Unlike
-    /// resetRetryCounter, @p oldValue and @p newValue belong to THIS SAME
-    /// credential (the transport-born SIGN PIN activating to its holder
-    /// value, not a cross-credential PUK/newPin pair), so both run through
-    /// encodePIN under @p pin's own storedLength/padChar — exactly like
-    /// changePIN's oldPin/newPin.
+    /// activation forms — changePIN delegates here with P1=0x00.
+    /// @p oldValue and @p newValue belong to THIS SAME credential (the
+    /// transport-born SIGN PIN activating to its holder value), so both run
+    /// through encodePIN under @p pin's own storedLength/padChar — exactly
+    /// like changePIN's oldPin/newPin.
     ///
     /// @param pin      The transport-born PIN being activated.
     /// @param oldValue Transport PIN value. May be empty for the P1=0x01
@@ -142,12 +124,73 @@ public:
     ///                 here.
     /// @return The resulting PinResult.
     PinResult changeReferenceData(const PinInfo& pin, std::string_view oldValue, std::string_view newValue, uint8_t p1);
+    /// @brief Changes a PIN by presenting it first: VERIFY, then CHANGE REFERENCE DATA carrying the new value
+    ///        alone, as one sequence.
+    ///
+    /// The application is selected, then @p objectDf from the root (in the form of `objectDf` in
+    /// @ref readPinObject), and from there to the end nothing is selected: on a card where a SELECT takes away
+    /// what a PIN grants, the change would otherwise be refused. A caller that needs the right the PIN grants
+    /// for anything after this call presents the PIN again.
+    ///
+    /// Both values are encoded the way the PIN's directory record declares: filled up to its stored length with
+    /// its pad character where the record's needs-padding flag is set, as given where it is clear. They go out
+    /// only under the reference @p pin carries: a card that does not know it is not asked under another one.
+    ///
+    /// @param pin      The PIN to change, in normal or in transport mode.
+    /// @param objectDf The DF the PIN's object lives in.
+    /// @param current  The value the card holds. Never empty.
+    /// @param next     The value to change it to. Never empty.
+    /// @return What the card said of @p current when it did not accept it (the tries left, or blocked), and
+    ///         nothing was changed then. Once it accepted it: success exactly when it took the change. Any
+    ///         refusal of the change is a failure that carries no tries, whatever its status word reads like,
+    ///         and so is a DF that does not select, where nothing is presented.
+    /// @throws std::invalid_argument before anything is sent: for an empty value; for a record that sets
+    ///         needs-padding and carries no pad character or no stored length (none is assumed); for a value
+    ///         longer than the stored length of such a record.
+    /// @throws std::runtime_error when the reader or the channel fails.
+    /// @note [HW-VERIFY]: the sequence has not been sent to a real card. Missing: a run of the consent-gated
+    ///       hardware steps `change-user-pin-and-back` (normal mode) and `activate-signature-pin-and-key`
+    ///       (transport mode) of `CardStateConsentHw`.
+    PinResult changeAfterVerify(const PinInfo& pin, std::span<const std::uint8_t> objectDf, std::string_view current,
+                                std::string_view next);
+    /// @brief Unblocks a PIN by presenting the PIN that unblocks it first: VERIFY of @p unblockingPin, then
+    ///        RESET RETRY COUNTER on @p target carrying the new value alone or nothing, as one sequence.
+    ///
+    /// The application is selected, then @p targetDf from the root (in the form of `objectDf` in
+    /// @ref readPinObject) -- the DF @p target lives in, not the one of @p unblockingPin: what the presentation
+    /// grants counts for the condition of the reset only in the DF it was made in. From there to the end nothing
+    /// is selected. A caller that needs anything the presentation grants after this call presents again.
+    ///
+    /// Each value is encoded the way the directory record of the PIN it belongs to declares
+    /// (see @ref changeAfterVerify): @p unblockingValue under @p unblockingPin, @p newValue under @p target.
+    /// Each goes out only under the reference its record carries.
+    ///
+    /// @param target          The PIN whose tries are reset.
+    /// @param targetDf        The DF the object of @p target lives in.
+    /// @param unblockingPin   The PIN that is presented.
+    /// @param unblockingValue Its value. Never empty.
+    /// @param newValue        The value @p target is set to; empty: the command carries no data and the value
+    ///                        stays.
+    /// @param p1              RESET RETRY COUNTER P1. Caller-supplied: the family row's byte for the data the
+    ///                        command carries.
+    /// @return What the card said of @p unblockingValue when it did not accept it (the tries left of
+    ///         @p unblockingPin, or blocked), and nothing was reset then. Once it accepted it: success exactly
+    ///         when it took the reset. Any refusal of the reset is a failure that carries no tries, whatever its
+    ///         status word reads like, and so is a DF that does not select, where nothing is presented.
+    /// @throws std::invalid_argument before anything is sent: for an empty @p unblockingValue, and for a value
+    ///         its record does not let encode (see @ref changeAfterVerify).
+    /// @throws std::runtime_error when the reader or the channel fails.
+    /// @note [HW-VERIFY]: the sequence has not been sent to a real card. Missing: a run of the consent-gated
+    ///       hardware steps `reset-signature-pin-counter` (no new value) and `unblock-user-pin` (with a new
+    ///       value) of `CardStateConsentHw`. A PIN of another DF presented in the target's DF is shown on its own
+    ///       only by the diagnostic step `verify-puk-from-signature-df`, which does not go through this method.
+    PinResult unblockAfterVerify(const PinInfo& target, std::span<const std::uint8_t> targetDf,
+                                 const PinInfo& unblockingPin, std::string_view unblockingValue,
+                                 std::string_view newValue, std::uint8_t p1);
     /// @brief ISO ACTIVATE (INS 0x44) for the deactivated SIGN key.
     ///
-    /// Mirrors resetRetryCounter/changeReferenceData's select/path/transmit
-    /// shape: selects the applet then navigates to @p signPin's own DF —
-    /// the SIGN key lives alongside its guarding PIN in the signature DF —
-    /// before transmitting.
+    /// Mirrors changeReferenceData's select/path/transmit shape: selects the applet then navigates to @p signPin's own
+    /// DF — the SIGN key lives alongside its guarding PIN in the signature DF — before transmitting.
     ///
     /// @param signPin The SIGN PIN guarding the key's DF (selects the path;
     ///                not itself VERIFYed here — the caller VERIFYs
@@ -157,7 +200,7 @@ public:
     ///                keyActivate row — never hardcoded here.
     /// @param p2      ACTIVATE P2. Same provenance as @p p1.
     /// @return The resulting PinResult. Unlike
-    ///         verifyPIN/changePIN/resetRetryCounter/changeReferenceData,
+    ///         verifyPIN/changePIN/changeReferenceData,
     ///         ACTIVATE carries no PIN-retry-shaped SW semantics of its own
     ///         (retriesLeft/blocked stay at their sentinel defaults in the
     ///         returned PinResult): @c 9000 is a fresh activation and
@@ -165,10 +208,139 @@ public:
     ///         reported as @c success so the caller can map either to an
     ///         already-succeeded outcome; anything else is a failure.
     PinResult activate(const PinInfo& signPin, uint8_t p1, uint8_t p2);
+    /// @brief Activates a deactivated key by its own object: the object is read, the key's PIN is presented, the
+    ///        object is activated under the identifier it was read with, and it is read again -- one sequence.
+    ///
+    /// The application is selected, then @p keyDf from the root (in the form of `objectDf` in
+    /// @ref readPinObject), and from there to the end nothing is selected: on a card where a SELECT takes away
+    /// what a PIN grants, the activation would otherwise be refused. A caller that needs the right the PIN
+    /// grants for anything after this call presents the PIN again.
+    ///
+    /// The key's object is read the way @ref readKeyObject reads it, and the sequence goes on only for a key
+    /// that reading shows deactivated: a card may activate an object in another state without asking for any
+    /// right, so a key that is active, still being initialised, or was not read gets no command and its PIN is
+    /// not presented. The identifier the command carries is the one the object gave, both bytes as read; none
+    /// is put together from @p keyReference.
+    ///
+    /// The value is encoded the way the PIN's directory record declares (see @ref changeAfterVerify), and goes
+    /// out only under the reference @p pin carries.
+    ///
+    /// @param keyReference The number the key's object is asked for under.
+    /// @param keyDf        The DF the key's object lives in.
+    /// @param pin          The PIN the key's directory record names.
+    /// @param pinValue     Its value. Never empty.
+    /// @return Nothing when the card neither accepted nor refused the PIN: the key was not read as deactivated
+    ///         or the DF did not select, and nothing was presented; or the card answered the presentation with
+    ///         what is no verdict on the PIN, and the key got no command. What the card said of @p pinValue
+    ///         when it refused it (the tries left, or blocked): the key got no command then either. Once the
+    ///         card accepted the PIN: success exactly when it took the command and the key's object, read
+    ///         again, shows the key active. Anything else -- a refusal of the command, whatever its status word
+    ///         reads like, or a key that does not read back as active -- is a failure that carries no tries.
+    ///         A caller tells that failure from a refused PIN by the tries and the blocked mark alone: this
+    ///         relies on the classification of a VERIFY answer never yielding a failure that has neither.
+    /// @throws std::invalid_argument before anything is sent: for an empty value, and for a value the PIN's
+    ///         record does not let encode (see @ref changeAfterVerify).
+    /// @throws std::runtime_error when the reader or the channel fails.
+    /// @note [HW-VERIFY]: the sequence has not been sent to a real card. Missing: a run of the consent-gated
+    ///       hardware step `activate-signature-pin-and-key` of `CardStateConsentHw`, which also shows that the
+    ///       key's object reads after the PIN was presented and reads back as active.
+    [[nodiscard]] std::optional<PinResult> activateKeyObject(std::uint8_t keyReference,
+                                                             std::span<const std::uint8_t> keyDf, const PinInfo& pin,
+                                                             std::string_view pinValue);
     int getPINTriesLeft(const PinInfo& pin);
     // Read the credential's full DOCP counters. Non-9000 / parse miss ⇒ all
     // absent (graceful). Read-only; never decrements a counter.
     CredentialCounters readCounters(const PinInfo& pin);
+
+    /// The clock the search for authentication-state objects is timed by.
+    using SearchClock = std::function<std::chrono::steady_clock::time_point()>;
+    /// The time all the searches sharing one SdoSearchMemory may take together: one whole DF asked through at
+    /// the pace a card answers a query for an object it does not hold, and a margin.
+    static constexpr std::chrono::milliseconds kAuthStateSearchBudget{4000};
+    [[nodiscard]] static std::chrono::steady_clock::time_point steadyNow()
+    {
+        return std::chrono::steady_clock::now();
+    }
+
+    /// The DF one run of object reads has made current, in the form of `objectDf` in @ref readPinObject; empty:
+    /// not known. The caller of @ref readPinObject, @ref readPinObjectControl, @ref readKeyObject and
+    /// @ref authStatesFor that reads several objects in a row owns one and passes it to each of them: the
+    /// application is then selected once, a DF is selected only when it is not the current one, and from the DF
+    /// that is current only the part of the path that is missing.
+    ///
+    /// It holds what the last SELECT of the run itself left current, and nothing else: it is emptied before
+    /// any SELECT is sent and filled only when all of them succeeded, and emptied when an exchange fails. A
+    /// command the card answers changes the current DF only when it is a SELECT, so an object query the card
+    /// refuses leaves it as it was. A reset of the card changes it without one: the root is current then and
+    /// no application is selected. That never goes unseen here, because the run holds the transaction, and
+    /// under a held transaction the transport does not send a command again after a reset: the exchange fails,
+    /// and this is emptied. The caller therefore keeps it for one run under one held transaction and no
+    /// longer, and empties it or lets it go before anything else is sent to the card.
+    using CurrentDf = std::optional<std::vector<std::uint8_t>>;
+
+    /// Reads the PIN's own data object from the DF it lives in: the control part, then the usage part.
+    /// nullopt: the control part was not read, or it is not a PIN object. usage stays empty if only that part failed.
+    ///
+    /// @p objectDf is the DF's absolute path without the leading 3F00 (empty: the master file), and becomes the
+    /// object's `df`. The application is selected, then that path from the root, then the object is asked for
+    /// under the PIN reference without its top bit. A reference carrying either of the two bits below the top one
+    /// names no object: nothing is sent. "Not read" is every answer that is not the PIN object asked for, whole:
+    /// a DF that does not select, a refusal, another object's identifier or type, a field that does not parse.
+    /// Nothing is kept between calls: each one reads the card. With @p current, what it says is current is
+    /// not selected again (@ref CurrentDf); the queries are the same.
+    /// @throws std::runtime_error when the reader or the channel fails.
+    [[nodiscard]] std::optional<::pkcs15::SdoObject>
+    readPinObject(const PinInfo& pin, std::span<const std::uint8_t> objectDf, CurrentDf* current = nullptr);
+    /// The control part alone, read the way @ref readPinObject reads it; `usage` is never set. One query at most.
+    /// @throws std::runtime_error when the reader or the channel fails.
+    [[nodiscard]] std::optional<::pkcs15::SdoObject>
+    readPinObjectControl(const PinInfo& pin, std::span<const std::uint8_t> objectDf, CurrentDf* current = nullptr);
+    /// nullopt: not read, or not a private-key object.
+    ///
+    /// Reads the control part of the key's own data object the way @ref readPinObject does, under the key
+    /// reference as it is, unmasked. A reference above 7F names no object: nothing is sent.
+    /// @throws std::runtime_error when the reader or the channel fails.
+    [[nodiscard]] std::optional<::pkcs15::SdoObject>
+    readKeyObject(std::uint8_t keyReference, std::span<const std::uint8_t> objectDf, CurrentDf* current = nullptr);
+    /// One question of @ref authStatesFor: a DF, in the form of `objectDf` in @ref readPinObject, and the
+    /// identifier whose defining object is looked for there.
+    using AuthStateQuestion = std::pair<std::vector<std::uint8_t>, std::uint8_t>;
+    /// The object numbers the caller knows a PIN or a key of the given DF holds.
+    using HeldNumbers = std::function<std::vector<std::uint8_t>(std::span<const std::uint8_t> df)>;
+
+    /// For every one of @p questions, in their order: the authentication-state object of the question's DF
+    /// that defines its identifier, by value. Looks in @p memory first and records there what every search
+    /// that ran came to; sends nothing once @p memory.spent reaches the budget. The searches are arranged so
+    /// that the cheap answers come first and no object number is asked twice.
+    ///
+    /// Questions @p memory answers are answered from it. For the rest, first every question's own number is
+    /// asked in its DF. Then each DF that still has an open question is asked through 01 to 1F in rising order,
+    /// once, without the numbers @p heldIn gives for it and those asked already: every answer shows the object
+    /// at that number, so one pass settles all the open questions of the DF, and ends as soon as none is open.
+    /// The DF with the most open questions goes first; among equals, the one named first in @p questions.
+    /// One question alone therefore costs 32 queries at most. The time the searches take, read from @p now,
+    /// is added to @p memory.spent, an exchange that fails included.
+    ///
+    /// A number is empty only where the card says that no such object exists, and is "not this one" where it
+    /// shows an object of another kind or identifier. Any other refusal -- an object that is there and closed
+    /// to reading, a command the card does not take -- and an answer that does not read as an object may hide
+    /// an object looked for, and end the search of that DF.
+    ///
+    /// @return per question: `Found` with the object; `Absent` only when the DF was asked through to the end
+    ///         and none of those numbers holds it; `Unresolved` for everything else, which says nothing about
+    ///         the card. `Unresolved` is recorded, so not searched again, for a question whose own number was
+    ///         asked and whose DF the budget left unfinished, and for every question still open in a DF where
+    ///         a number was refused otherwise than as empty or answered with what is no object. It is not
+    ///         recorded for a question nothing was asked for: the budget was spent already, the DF did not
+    ///         select, or the identifier is outside 01..7F and names no object. An object found by the query
+    ///         that used the budget up is still `Found`.
+    ///
+    /// With @p current, a DF it says is current is not selected again (@ref CurrentDf): the queries, their
+    /// order and the outcomes are the same.
+    /// @throws std::runtime_error when the reader or the channel fails; nothing is recorded then.
+    [[nodiscard]] std::vector<::pkcs15::SdoSearchOutcome>
+    authStatesFor(std::span<const AuthStateQuestion> questions, const HeldNumbers& heldIn,
+                  ::pkcs15::SdoSearchMemory& memory, const SearchClock& now = steadyNow, CurrentDf* current = nullptr);
     // @p accepts judges every signature the card returns, as the card wrote
     // it: one it refuses is not returned and the next attempt is tried. It is
     // required -- an empty one throws std::invalid_argument before anything
@@ -210,6 +382,11 @@ private:
     std::vector<uint8_t> tryMsePsoOid(std::span<const uint8_t> algoOid, const KeyRefInfo& keyRef,
                                       const std::vector<uint8_t>& psoData, uint16_t expectedSigLen, uint16_t& lastSW);
     static LibreSCRS::SmartCard::Internal::SecureBuffer encodePIN(std::string_view pin, const PinInfo& pinInfo);
+    // A PIN value as the PIN's directory record declares it goes to the card, for the sequences of a card whose
+    // state is read from its own objects: filled up to storedLength with padChar when the record sets
+    // needs-padding, as given otherwise. Throws std::invalid_argument when the record sets the flag and carries
+    // no padChar or no storedLength, or the value is longer than storedLength: nothing is guessed or cut.
+    static LibreSCRS::SmartCard::Internal::SecureBuffer encodeDeclaredPIN(std::string_view pin, const PinInfo& pinInfo);
     // Fold one inline VERIFY answer into lastPinRefusal: a refusal (wrong or blocked PIN) sets it, success clears
     // it, an answer that is no verdict on the PIN leaves it.
     void recordPinRefusal(const LibreSCRS::SmartCard::Internal::APDUResponse& resp);
@@ -221,8 +398,34 @@ private:
     // verdict on the PIN, or nothing when neither reference produced one.
     std::optional<PinResult> verifyLadder(const PinInfo& pin,
                                           const LibreSCRS::SmartCard::Internal::SecureBuffer* pinData);
+    // The application, then the DF the PIN's directory record names: where VERIFY and CHANGE REFERENCE DATA
+    // have always been sent from.
+    void selectPinDf(const PinInfo& pin);
+    // One VERIFY under @p reference, in the current DF; the status form when @p pinData is null. A refusal of
+    // a presented PIN is recorded (see pinRefusal()).
+    LibreSCRS::SmartCard::Internal::APDUResponse
+    sendVerify(uint8_t reference, const LibreSCRS::SmartCard::Internal::SecureBuffer* pinData);
+    // One CHANGE REFERENCE DATA under @p reference, in the current DF, with the data as given.
+    LibreSCRS::SmartCard::Internal::APDUResponse
+    sendChangeReferenceData(uint8_t reference, const LibreSCRS::SmartCard::Internal::SecureBuffer& oldData,
+                            const LibreSCRS::SmartCard::Internal::SecureBuffer& newData, uint8_t p1);
     static std::vector<uint8_t> extractRawHash(const std::vector<uint8_t>& digestInfo);
     bool selectByPath(std::span<const uint8_t> path, uint8_t selectP2 = 0x00);
+    // Selects the application, then the DF at @p objectDf (absolute, without the leading 3F00) from the root.
+    bool selectObjectDf(std::span<const std::uint8_t> objectDf);
+    // Makes @p objectDf current for a run of object reads that keeps @p current (see CurrentDf): nothing is sent
+    // when it is current already; the application and the path from the root when nothing is known; otherwise
+    // the path from the DF that is current when that DF is above it, and from the root when it is not. Without
+    // @p current it is selectObjectDf(objectDf).
+    bool enterObjectDf(std::span<const std::uint8_t> objectDf, CurrentDf* current);
+    // The control part of the object numbered @p orf in the current DF; nothing when it was not read whole.
+    // @p refused, when given, is set to whether the answer leaves open what the number holds: true when the card
+    // refused the query otherwise than by saying that no object has this number, or answered with what does not
+    // read as its object; false when it showed an object, or said that there is none.
+    std::optional<::pkcs15::SdoObject> readSdoControl(std::uint8_t orf, bool* refused = nullptr);
+    // The control part of the key object numbered @p keyReference in the current DF, read with nothing selected;
+    // nothing when it was not read whole or is not a private-key object.
+    std::optional<::pkcs15::SdoObject> readKeyObjectHere(std::uint8_t keyReference);
     std::vector<uint8_t> readSelectedFile();
     bool probeViaEfDir(); // EF.DIR fallback: read MF/2F00, find PKCS#15 path
 

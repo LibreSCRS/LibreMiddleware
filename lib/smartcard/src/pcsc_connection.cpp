@@ -320,6 +320,15 @@ std::expected<APDUResponse, TransportError> PCSCConnection::transmitRaw(const ui
         if (cmdLen >= 2 && (isSensitiveIns(cmdBytes[1]) || (cmdBytes[0] & 0x0C) != 0)) {
             return std::unexpected(std::move(reply.error()));
         }
+        // Nor is any command of a caller that holds the transaction: it sends a
+        // sequence that builds on what the card had selected and verified,
+        // and the reset took that away. Resent, the command would be answered
+        // from the root with no application selected, and the caller would
+        // take the answer for the one it asked for. The handle is usable
+        // again; the caller is told the card was reset and starts over.
+        if (callerHoldsTransaction) {
+            return std::unexpected(std::move(reply.error()));
+        }
         reply = exchangeWire(command);
     }
     if (!reply) {

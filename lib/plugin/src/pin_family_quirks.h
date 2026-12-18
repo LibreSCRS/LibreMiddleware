@@ -88,22 +88,31 @@ struct FamilyQuirks
     ///        signal to classify the CAN; the AODF disabled-flag shape gates
     ///        it so a fixed service PIN on a non-PACE card is never a CAN.
     bool usesPace = false;
+    /// @brief The state of this family's PINs and keys is read from the card's
+    ///        own objects. Read only by the plugin that reads them, as the
+    ///        switch to that path; the derivation does not read it. The
+    ///        reads are measured on a real card (`CardStateHw`).
+    bool stateFromCard = false;
+    /// @brief The family's RESET RETRY COUNTER follows a separate VERIFY of
+    ///        the unblocking PIN, with the P1 bytes below. Gates the unblock
+    ///        offer of a PIN whose state was read from the card.
+    ///        [HW-VERIFY]: the form is the applet suite's documented command
+    ///        and has not been sent to a real card. Missing: a run of the
+    ///        consent-gated hardware steps `reset-signature-pin-counter` and
+    ///        `unblock-user-pin` of `CardStateConsentHw`.
+    bool rrcAfterVerify = false;
     /// @brief Per-kind knowledge, indexed by static_cast<std::size_t>(PinKind).
     std::array<FamilyKindQuirks, kPinKindCount> kinds{};
     /// @brief Family-level guidance shown while the signing key awaits
     ///        issuer-side activation (issuer-tool-only families).
     std::optional<LocalizedText> keyActivationGuidance;
 
-    /// @brief Number of @ref LibreSCRS::Plugin::UnblockStyle members covered
-    ///        by @ref rrcP1. Sized to the real enum (Unknown, ResetOnly,
-    ///        SetsNewPin, UnblockAndChange) — see the static_assert below the
-    ///        struct that ties this to the enum's actual last member.
-    static constexpr int kUnblockStyleCount = 4;
-
-    /// @brief RESET RETRY COUNTER P1, indexed by
-    ///        `static_cast<std::size_t>(UnblockStyle)`. [HW-VERIFY]: ISO
-    ///        defaults, not yet confirmed against real cards.
-    std::uint8_t rrcP1[kUnblockStyleCount] = {};
+    /// @brief RESET RETRY COUNTER P1 when the command carries a new value,
+    ///        and when it carries nothing. The unblocking PIN is never in the
+    ///        command: it is presented before it (@ref rrcAfterVerify). Zero
+    ///        on a row without that form.
+    std::uint8_t rrcP1WithNewValue = 0;
+    std::uint8_t rrcP1WithoutNewValue = 0;
     /// @brief CHANGE REFERENCE DATA P1 used for transport-PIN activation.
     ///        [HW-VERIFY]: ISO default, not yet confirmed against real cards.
     std::uint8_t transportChangeP1 = 0;
@@ -136,10 +145,8 @@ struct FamilyQuirks
     /// @}
 };
 
-static_assert(static_cast<std::size_t>(UnblockStyle::UnblockAndChange) ==
-                  static_cast<std::size_t>(FamilyQuirks::kUnblockStyleCount) - 1,
-              "FamilyQuirks::kUnblockStyleCount must cover "
-              "UnblockStyle::Unknown..UnblockAndChange (update rrcP1's size if UnblockStyle gains a member)");
+/// @brief Guidance for a blocked PIN that only the issuer can recover.
+[[nodiscard]] LocalizedText issuerUnblockGuidance();
 
 /// @brief Looks up the static quirk row for @p id.
 /// @return Pointer to a static const row, or nullptr for

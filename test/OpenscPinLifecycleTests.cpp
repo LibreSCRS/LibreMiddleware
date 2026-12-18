@@ -273,6 +273,45 @@ TEST(OpenscPinLifecycle, PivFamilyGetsSetsNewPinStyle)
     EXPECT_EQ(entries[1].kind, PinKind::Puk);
 }
 
+// The second applet suite's row says how its cards are unblocked, for the
+// plugin that reads their own objects. Through this plugin the card is not
+// read, and the command would be the library's: a PIN whose directory record
+// names the unblocking PIN gets no unblock offer here.
+TEST(OpenscPinLifecycle, SecondSuiteRowOffersNoUnblockThroughTheLibrary)
+{
+    sc_pkcs15_auth_info pinInfo{};
+    pinInfo.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED;
+    pinInfo.attrs.pin.reference = 0x86;
+    pinInfo.tries_left = 3;
+    pinInfo.logged_in = SC_PIN_STATE_LOGGED_OUT;
+
+    sc_pkcs15_auth_info pukInfo{};
+    pukInfo.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED | SC_PKCS15_PIN_FLAG_UNBLOCKING_PIN;
+    pukInfo.attrs.pin.reference = 0x93;
+    pukInfo.tries_left = 5; // presentable
+    pukInfo.auth_id.value[0] = 0x03;
+    pukInfo.auth_id.len = 1;
+
+    sc_pkcs15_object pin = makeAuthObject("User PIN", pinInfo);
+    pin.auth_id.value[0] = 0x03; // protected by the unblocking PIN's object
+    pin.auth_id.len = 1;
+    sc_pkcs15_object puk = makeAuthObject("Global PUK", pukInfo);
+    sc_pkcs15_object* objs[] = {&pin, &puk};
+
+    for (const int triesLeft : {3, 0}) { // usable, then blocked
+        pinInfo.tries_left = triesLeft;
+        const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(kCard, objs, 2, "srbeid2", {});
+        ASSERT_EQ(entries.size(), 2u);
+        EXPECT_EQ(entries[0].kind, PinKind::UserPin);
+        EXPECT_EQ(entries[1].kind, PinKind::Puk);
+        for (const auto& entry : entries) {
+            EXPECT_FALSE(entry.unblockable) << entry.label;
+            EXPECT_FALSE(entry.unblockedBy.has_value()) << entry.label;
+            EXPECT_EQ(entry.unblockStyle, UnblockStyle::Unknown) << entry.label;
+        }
+    }
+}
+
 // A local PIN is named with its scope: the application's own when its record
 // carries no path, the DF's when it names another one.
 TEST(OpenscPinLifecycle, EntriesCarryThePinIdentity)

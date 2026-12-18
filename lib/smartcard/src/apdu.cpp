@@ -223,6 +223,18 @@ APDUCommand getDataDocp(uint8_t orf)
                        .hasLe = true};
 }
 
+APDUCommand getDataDoup(std::uint8_t orf)
+{
+    // 00 CB 3F FF | 4D 09 70 07 BF 80 <orf> 03 7F 41 80 | 00
+    return APDUCommand{.cla = 0x00,
+                       .ins = 0xCB, // GET DATA (ODD)
+                       .p1 = 0x3F,
+                       .p2 = 0xFF,
+                       .data = {0x4D, 0x09, 0x70, 0x07, 0xBF, 0x80, orf, 0x03, 0x7F, 0x41, 0x80},
+                       .le = 0,
+                       .hasLe = true};
+}
+
 APDUCommand changeReferenceData(uint8_t pinRef, std::span<const uint8_t> oldPin, std::span<const uint8_t> newPin,
                                 uint8_t p1)
 {
@@ -263,6 +275,17 @@ APDUCommand activate(uint8_t p1, uint8_t p2, std::span<const uint8_t> objectRef)
                        .p1 = p1,
                        .p2 = p2,
                        .data = {objectRef.begin(), objectRef.end()},
+                       .le = 0,
+                       .hasLe = false};
+}
+
+APDUCommand activateObject(std::array<std::uint8_t, 2> sdoId)
+{
+    return APDUCommand{.cla = 0x80, // under 00 the same instruction activates a file
+                       .ins = 0x44,
+                       .p1 = 0x00,
+                       .p2 = 0x07, // the object is a key
+                       .data = {sdoId.begin(), sdoId.end()},
                        .le = 0,
                        .hasLe = false};
 }

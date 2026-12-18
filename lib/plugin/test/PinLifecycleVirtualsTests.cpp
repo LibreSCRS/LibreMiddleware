@@ -131,3 +131,25 @@ TEST(PinLifecycleVirtuals, BaseDepositPinTakesNothingAndErasesNothing)
     EXPECT_FALSE(plugin.depositPin(*session, pin, LibreSCRS::Secure::String{"1"}));
     EXPECT_TRUE(plugin.depositPin(*session, pin, LibreSCRS::Secure::String{}));
 }
+
+// A plugin without these entry points answers an empty value as it answers
+// any other: it does not have the entry point. The refusal of an empty value
+// belongs to the plugins that would otherwise send something.
+TEST(PinLifecycleVirtuals, BaseEntryPointsAnswerAnEmptySecretAsUnsupported)
+{
+    BareCardPlugin plugin;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    ASSERT_NE(session, nullptr);
+
+    const PinId pin{0x81, PinScope::Global, {}};
+    const PinId puk{0x82, PinScope::Global, {}};
+    const LibreSCRS::Secure::String none{};
+    const LibreSCRS::Secure::String value{"123456"};
+
+    EXPECT_EQ(plugin.changePIN(*session, pin, none, value).outcome, PINResultOutcome::Unsupported);
+    EXPECT_EQ(plugin.changePIN(*session, pin, value, none).outcome, PINResultOutcome::Unsupported);
+    EXPECT_EQ(plugin.activateTransportPin(*session, pin, none, value).outcome, PINResultOutcome::Unsupported);
+    EXPECT_EQ(plugin.activateTransportPin(*session, pin, value, none).outcome, PINResultOutcome::Unsupported);
+    EXPECT_EQ(plugin.activateSigningKey(*session, KeyId{}, none).outcome, PINResultOutcome::Unsupported);
+    EXPECT_EQ(plugin.unblockPIN(*session, pin, puk, none, value).outcome, PINResultOutcome::Unsupported);
+}

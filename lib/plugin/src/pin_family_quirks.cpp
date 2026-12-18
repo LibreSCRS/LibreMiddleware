@@ -14,20 +14,11 @@ constexpr std::size_t kindIndex(PinKind k) noexcept
     return static_cast<std::size_t>(k);
 }
 
-constexpr std::size_t unblockIndex(UnblockStyle s) noexcept
-{
-    return static_cast<std::size_t>(s);
-}
-
 /// ISO card-verb execution defaults shared by both applet-suite generations.
 /// [HW-VERIFY]: placeholders pending a hardware campaign; AUTH key
 /// life-cycle at creation is [HW-VERIFY] — do not assert active.
 void applyIsoExecutionDefaults(FamilyQuirks& q) noexcept
 {
-    q.rrcP1[unblockIndex(UnblockStyle::Unknown)] = 0x00;
-    q.rrcP1[unblockIndex(UnblockStyle::ResetOnly)] = 0x01;
-    q.rrcP1[unblockIndex(UnblockStyle::SetsNewPin)] = 0x00;
-    q.rrcP1[unblockIndex(UnblockStyle::UnblockAndChange)] = 0x00;
     q.transportChangeP1 = 0x00;
     q.keyActivate = {.ins = 0x44, .p1 = 0x00, .p2 = 0x00};
     q.secStateClear = FamilyQuirks::SecStateClear::ReselectApplet;
@@ -43,6 +34,8 @@ const FamilyKindQuirks& kindQuirksOrDefault(const std::array<FamilyKindQuirks, k
     return i < kinds.size() ? kinds[i] : kConservative;
 }
 
+} // namespace
+
 // Guidance texts travel as message key + English fallback; clients own the
 // translations (never showing the fallback when a translation exists). The
 // Serbian (ćirilica) source strings for the client catalogs are kept next
@@ -56,6 +49,8 @@ LocalizedText issuerUnblockGuidance()
         .defaultText = "Unblocking is done by the issuer.",
     };
 }
+
+namespace {
 
 // sr (ћирилица): "Активацију кључа за потписивање обавља издавалац."
 LocalizedText issuerKeyActivationGuidance()
@@ -105,21 +100,21 @@ FamilyQuirks makeAppletSuiteGen1()
     return q;
 }
 
-// New Serbian eID applet suite (SRB-eID V2.00): same transport model as
-// generation 1; every command-form fact — including counter-probe
-// safety — is unverified until the dedicated driver track lands, so the
-// probe gate stays shut (probeSafe=false) and nothing beyond the
-// spec-published counters is advertised.
+// Applet-suite generation 2: same transport model as generation 1. The row
+// is live: the PKCS#15 plugin gives it to a card that confirms it by
+// answering for one of its PIN objects, and through the other plugin the
+// card's driver gives it. Where the card's own objects are read, the state
+// of its PINs and keys comes from them (stateFromCard) and no state query is
+// sent. That query, sent through the generic command path, is not measured
+// for this generation, so its gate stays shut (probeSafe=false).
 FamilyQuirks makeAppletSuiteGen2()
 {
     FamilyQuirks q;
     q.id = FamilyId::AppletSuiteGen2;
     q.supportsTransportPin = true;
     q.probeSafe = false;
-    // Same PACE applet-suite lineage — correct family metadata. Dormant until
-    // an AppletSuiteGen2 token-label resolver marker exists (no card resolves
-    // to AppletSuiteGen2 today); consistent with this row's other
-    // currently-unreached facts.
+    q.stateFromCard = true;
+    // Same PACE applet-suite lineage: its cards carry a card access number.
     q.usesPace = true;
     auto& user = q.kinds[kindIndex(PinKind::UserPin)];
     user.canChange = true;
@@ -134,6 +129,12 @@ FamilyQuirks makeAppletSuiteGen2()
     // facts. AUTH key life-cycle at creation is [HW-VERIFY] — do not assert
     // active.
     applyIsoExecutionDefaults(q);
+    // Unblocking is the applet suite's documented command, not an ISO
+    // default: the unblocking PIN is presented by a VERIFY of its own, then
+    // RESET RETRY COUNTER carries the new value (P1 02) or nothing (P1 03).
+    q.rrcAfterVerify = true;
+    q.rrcP1WithNewValue = 0x02;
+    q.rrcP1WithoutNewValue = 0x03;
     return q;
 }
 

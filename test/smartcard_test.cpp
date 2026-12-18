@@ -76,6 +76,30 @@ TEST(APDUTest, VerifyPINStatusCommand)
     EXPECT_EQ(bytes[4], 0x00);
 }
 
+// The usage-parameter query for one object, next to the control-parameter one.
+TEST(APDUTest, GetDataDoupCommand)
+{
+    const auto bytes = LibreSCRS::SmartCard::Internal::getDataDoup(0x12).toBytes();
+    const std::vector<uint8_t> expected = {0x00, 0xCB, 0x3F, 0xFF, 0x0B, 0x4D, 0x09, 0x70, 0x07,
+                                           0xBF, 0x80, 0x12, 0x03, 0x7F, 0x41, 0x80, 0x00};
+    EXPECT_EQ(bytes, expected);
+}
+
+// Neither builder cuts the reference down: a key's is above 31 and goes out
+// whole. Whoever wants fewer bits masks before asking.
+TEST(APDUTest, ObjectQueriesCarryTheReferenceWhole)
+{
+    const auto control = LibreSCRS::SmartCard::Internal::getDataDocp(0x46).toBytes();
+    const std::vector<uint8_t> expectedControl = {0x00, 0xCB, 0x3F, 0xFF, 0x0A, 0x4D, 0x08, 0x70,
+                                                  0x06, 0xBF, 0x80, 0x46, 0x02, 0x62, 0x80, 0x00};
+    EXPECT_EQ(control, expectedControl);
+    const auto usage = LibreSCRS::SmartCard::Internal::getDataDoup(0x46).toBytes();
+    ASSERT_GT(usage.size(), 11u);
+    EXPECT_EQ(usage[9], 0xBF);
+    EXPECT_EQ(usage[10], 0x80);
+    EXPECT_EQ(usage[11], 0x46);
+}
+
 TEST(APDUTest, ChangeReferenceDataCommand)
 {
     std::array<uint8_t, 4> oldPin = {0x31, 0x32, 0x33, 0x34};
@@ -152,6 +176,20 @@ TEST(APDUTest, ResetRetryCounterCommandResetOnly)
     EXPECT_EQ(bytes.size(), 9u); // 4 header + 1 Lc + 4 data, no Le
 }
 
+TEST(APDUTest, ResetRetryCounterCommandWithoutData)
+{
+    // Neither value given: the command is its header alone, with no Lc.
+    auto cmd = LibreSCRS::SmartCard::Internal::resetRetryCounter(0x03, 0x92, {});
+    EXPECT_TRUE(cmd.data.empty());
+    EXPECT_FALSE(cmd.hasLe);
+    auto bytes = cmd.toBytes();
+    ASSERT_EQ(bytes.size(), 4u);
+    EXPECT_EQ(bytes[0], 0x00);
+    EXPECT_EQ(bytes[1], 0x2C);
+    EXPECT_EQ(bytes[2], 0x03); // P1
+    EXPECT_EQ(bytes[3], 0x92); // P2 = pinRef
+}
+
 TEST(APDUTest, ActivateCommandWithObjectRef)
 {
     std::array<uint8_t, 2> objRef = {0xAA, 0xBB};
@@ -177,6 +215,25 @@ TEST(APDUTest, ActivateCommandNoObjectRef)
     EXPECT_EQ(bytes[1], 0x44);
     EXPECT_EQ(bytes[2], 0x04);
     EXPECT_EQ(bytes[3], 0x06);
+}
+
+TEST(APDUTest, ActivateObjectCommand)
+{
+    // The command for a key object: its own class byte, the key's identifier as the data, no Le.
+    const auto cmd = LibreSCRS::SmartCard::Internal::activateObject({0x00, 0x46});
+    EXPECT_FALSE(cmd.hasLe);
+    const auto bytes = cmd.toBytes();
+    EXPECT_EQ(bytes, (std::vector<uint8_t>{0x80, 0x44, 0x00, 0x07, 0x02, 0x00, 0x46}));
+}
+
+TEST(APDUTest, ActivateObjectCarriesTheIdentifierVerbatim)
+{
+    const auto cmd = LibreSCRS::SmartCard::Internal::activateObject({0xAA, 0xBB});
+    EXPECT_EQ(cmd.data, (std::vector<uint8_t>{0xAA, 0xBB}));
+    EXPECT_EQ(cmd.cla, 0x80);
+    EXPECT_EQ(cmd.ins, 0x44);
+    EXPECT_EQ(cmd.p1, 0x00);
+    EXPECT_EQ(cmd.p2, 0x07);
 }
 
 // --- TLV tests ---

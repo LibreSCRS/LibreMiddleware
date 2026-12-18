@@ -7,6 +7,9 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
+#include <iterator>
+
 using LibreSCRS::Plugin::PinKind;
 using LibreSCRS::Plugin::PinRecovery;
 using LibreSCRS::Plugin::UnblockStyle;
@@ -48,13 +51,45 @@ TEST(PinFamilyQuirks, NoFamilyAdvertisesUnverifiedRrc)
 
 TEST(PinFamilyQuirks, SecondSuiteStaysProbeUnsafeUntilVerified)
 {
-    // Every command-form fact for the second applet-suite generation —
-    // including counter-probe safety — is unverified until the dedicated
-    // driver track lands. An unverified probe could consume retry/usage
-    // budget, so the gate must stay shut.
+    // The state query sent through the generic command path is not measured
+    // for the second applet-suite generation. An unmeasured probe could
+    // consume retry or usage budget, so the gate stays shut. Where the card's
+    // own counters are read instead, no probe is sent at all.
     const auto* q = findFamilyQuirks(FamilyId::AppletSuiteGen2);
     ASSERT_NE(q, nullptr);
     EXPECT_FALSE(q->probeSafe);
+}
+
+TEST(PinFamilyQuirks, ProbeSafetyOfEveryRowIsUnchanged)
+{
+    // The counter probe gate of every family row. A row changes here only together with a measurement of its probe.
+    struct Row
+    {
+        FamilyId id;
+        bool probeSafe;
+        const char* name;
+    };
+    const Row rows[] = {
+        {FamilyId::CurrentLkCardEdge, true, "CurrentLkCardEdge"},
+        {FamilyId::AppletSuiteGen1, true, "AppletSuiteGen1"},
+        {FamilyId::AppletSuiteGen2, false, "AppletSuiteGen2"},
+        {FamilyId::Piv, true, "Piv"},
+        {FamilyId::AetPosta, false, "AetPosta"},
+    };
+    for (const Row& row : rows) {
+        const auto* q = findFamilyQuirks(row.id);
+        ASSERT_NE(q, nullptr) << row.name;
+        EXPECT_EQ(q->probeSafe, row.probeSafe) << row.name;
+    }
+    EXPECT_EQ(findFamilyQuirks(FamilyId::Unknown), nullptr);
+
+    // Every row the table holds is listed above: a row added later fails here until it is.
+    std::size_t rowsInTheTable = 0;
+    for (int id = 0; id <= 0xFF; ++id) {
+        if (findFamilyQuirks(static_cast<FamilyId>(id)) != nullptr)
+            ++rowsInTheTable;
+    }
+    EXPECT_EQ(rowsInTheTable, std::size(rows));
 }
 
 TEST(PinFamilyQuirks, IssuerToolFamilyCarriesKeyActivationGuidance)
@@ -90,19 +125,24 @@ TEST(PinFamilyQuirks, PaceFamiliesFlagUsesPace)
 
 TEST(PinFamilyQuirks, AppletSuiteGenerationsCarryIsoExecutionDefaults)
 {
-    // Both applet-suite generations share the same ISO command-form
-    // defaults for the card verbs the credential-lifecycle derivation will
-    // eventually issue (RESET RETRY COUNTER / CHANGE REFERENCE DATA /
-    // ACTIVATE). These are [HW-VERIFY] placeholders, not confirmed
-    // per-family behaviour; a later hardware campaign may flip them.
+    // Row-level command forms. Transport change and key activation keep the
+    // shared ISO defaults on both generations: [HW-VERIFY] placeholders, not
+    // confirmed per-family behaviour. The unblock form differs: the second
+    // generation resets after a separate PUK verification, with the P1
+    // values of its command set; the first generation advertises none.
     for (auto id : {FamilyId::AppletSuiteGen1, FamilyId::AppletSuiteGen2}) {
         const auto* q = findFamilyQuirks(id);
         ASSERT_NE(q, nullptr);
 
-        EXPECT_EQ(q->rrcP1[static_cast<std::size_t>(UnblockStyle::Unknown)], 0x00);
-        EXPECT_EQ(q->rrcP1[static_cast<std::size_t>(UnblockStyle::ResetOnly)], 0x01);
-        EXPECT_EQ(q->rrcP1[static_cast<std::size_t>(UnblockStyle::SetsNewPin)], 0x00);
-        EXPECT_EQ(q->rrcP1[static_cast<std::size_t>(UnblockStyle::UnblockAndChange)], 0x00);
+        if (id == FamilyId::AppletSuiteGen2) {
+            EXPECT_TRUE(q->rrcAfterVerify);
+            EXPECT_EQ(q->rrcP1WithNewValue, 0x02);
+            EXPECT_EQ(q->rrcP1WithoutNewValue, 0x03);
+        } else {
+            EXPECT_FALSE(q->rrcAfterVerify);
+            EXPECT_EQ(q->rrcP1WithNewValue, 0x00);
+            EXPECT_EQ(q->rrcP1WithoutNewValue, 0x00);
+        }
 
         EXPECT_EQ(q->transportChangeP1, 0x00);
 

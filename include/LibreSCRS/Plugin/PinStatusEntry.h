@@ -37,6 +37,9 @@ enum class PinKind : std::uint8_t {
 
 /// @brief Objective lifecycle state of a credential.
 /// Precedence when several apply: Blocked > NeedsChange > Transport > Operational.
+/// @ref PinState::Unknown includes a card that gave no answer on this read:
+/// a plugin that reads the state from the card publishes it then, and may
+/// publish another state on a later read.
 /// @since 5.0 — append-only.
 enum class PinState : std::uint8_t {
     Unknown,     ///< Not determinable safely.
@@ -104,6 +107,12 @@ struct PinStatusEntry
     /// not implement — a @ref CardPlugin::changePIN call would then reach
     /// the card layer and fail at protocol time rather than being
     /// short-circuited by the host UI.
+    ///
+    /// A plugin that reads the condition of the change from the card
+    /// publishes `false` when the card shows that the holder cannot change
+    /// this PIN. @ref CardPlugin::changePIN on such a PIN answers
+    /// @ref PINResultOutcome::Unsupported before any command but reading
+    /// reaches the card.
     bool canChange = false;
 
     /// @brief True when the plugin supports PUK-based unblock for this PIN.
@@ -115,7 +124,9 @@ struct PinStatusEntry
     PinKind kind = PinKind::Unknown;
     /// @brief Objective lifecycle state.
     PinState state = PinState::Unknown;
-    /// @brief Maximum retry count (family knowledge); @c nullopt when unknown.
+    /// @brief Maximum retry count: the card's own where the card exposes
+    ///        it, otherwise what is known of the card's family; @c nullopt
+    ///        when unknown.
     std::optional<int> retriesMax;
     /// @brief Remaining usage budget of this credential itself (PUK usage
     ///        counter); @c nullopt when not exposed or not safely readable.
@@ -127,12 +138,13 @@ struct PinStatusEntry
     std::optional<int> unblocksLeft;
     /// @brief Unblock behaviour; Unknown unless @ref unblockable.
     UnblockStyle unblockStyle = UnblockStyle::Unknown;
-    /// @brief Transport→operational activation is supported by this
-    ///        credential's family and the credential is in
-    ///        @ref PinState::Transport. Family-level capability, NOT a
-    ///        live availability claim: the stack may still answer the
-    ///        activation call with an Unsupported outcome in this
-    ///        increment.
+    /// @brief The holder can take this PIN out of transport mode with
+    ///        @ref CardPlugin::activateTransportPin. A plugin that reads
+    ///        the state from the card sets it for a PIN it read in
+    ///        @ref PinState::Transport whose card declares that the holder
+    ///        can replace the value. A plugin that does not read it sets it
+    ///        for a PIN in @ref PinState::Transport of a family known to
+    ///        issue transport values. `false` for every other PIN.
     bool activatable = false;
     /// @brief Who can recover this credential when blocked.
     PinRecovery recovery = PinRecovery::Unknown;

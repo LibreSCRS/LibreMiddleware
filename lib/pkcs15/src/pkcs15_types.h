@@ -8,9 +8,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pkcs15 {
@@ -138,6 +141,10 @@ struct PinInfo
     bool unblockingPin = false;
     bool soPin = false;          // pinFlags soPin bit
     bool changeDisabled = false; // pinFlags change-disabled bit
+    // pinFlags needs-padding bit: the card takes this PIN's value filled up to storedLength with padChar.
+    // False also when the flags are too short to carry the bit.
+    bool needsPadding = false;
+    bool hasPadChar = false; // the record carries a padChar; without one, padChar holds no card data
     // Protecting object's id from CommonObjectAttributes (the auth object
     // this PIN is protected/unblocked by — mirrors PrivateKeyInfo.authId).
     // Empty when the entry carries no authId.
@@ -207,6 +214,70 @@ struct CredentialCounters
     std::optional<int> usesLeft;
     std::optional<int> usesMax;
     std::optional<int> unblocksLeft;
+};
+
+/// One security data object as the card returned it. Fields the object does not carry stay empty.
+struct SdoObject
+{
+    std::vector<std::uint8_t> df;       ///< Absolute DF path it was read in, without the leading 3F00.
+    std::uint16_t type = 0;             ///< First two bytes of the object's type field.
+    std::optional<std::uint8_t> authId; ///< What authenticating grants (PIN), or defines (auth state).
+    std::array<std::uint8_t, 2> sdoId{};
+    std::vector<std::uint8_t> acl;
+    std::optional<std::uint8_t> lifeCycle;
+    CredentialCounters counters;                   ///< Absent tags stay empty.
+    std::uint8_t operation = 0;                    ///< Authentication-state objects only.
+    std::vector<std::array<std::uint8_t, 4>> crts; ///< Authentication-state objects only.
+    struct PinUsage
+    {
+        std::optional<std::uint8_t> transportAuthId; ///< Granted instead of authId while in transport mode.
+        std::optional<int> minLength, maxLength;
+    };
+    std::optional<PinUsage> usage; ///< PIN only; empty: the usage part was not read.
+};
+
+/// The first two bytes of the type field (@ref SdoObject::type) of a PIN object and of an
+/// authentication-state object.
+inline constexpr std::uint16_t kSdoTypePin = 0x1041;
+inline constexpr std::uint16_t kSdoTypeAuthState = 0x1043;
+
+/// The life-cycle states (@ref SdoObject::lifeCycle) that are told apart: still being initialised;
+/// deactivated, which for a key means waiting to be activated; active; terminated.
+inline constexpr std::uint8_t kSdoLifeCycleInitialising = 0x03;
+inline constexpr std::uint8_t kSdoLifeCycleDeactivated = 0x04;
+inline constexpr std::uint8_t kSdoLifeCycleActive = 0x05;
+inline constexpr std::uint8_t kSdoLifeCycleTerminated = 0x0F;
+
+/// Whether @p object was read in a life-cycle state in which the card holds it and it cannot be used:
+/// still being initialised, deactivated, terminated. An object that shows no life cycle is not.
+[[nodiscard]] constexpr bool readAsInactive(const SdoObject& object) noexcept
+{
+    return object.lifeCycle == kSdoLifeCycleInitialising || object.lifeCycle == kSdoLifeCycleDeactivated ||
+           object.lifeCycle == kSdoLifeCycleTerminated;
+}
+
+/// What looking for the authentication-state object that defines one identifier in one DF came to.
+struct SdoSearchOutcome
+{
+    enum class Kind : std::uint8_t {
+        Found,     ///< `object` is the one.
+        Absent,    ///< Every number a search asks for was asked, and none holds it.
+        Unresolved ///< Not known: the search was cut short, or did not run. Never a sign that there is none.
+    };
+    Kind kind = Kind::Unresolved;
+    std::optional<SdoObject> object; ///< Set exactly when `kind` is `Found`.
+};
+/// What one session has learned about where authentication-state objects live. Copied in and out of the
+/// session's state by value; holds no card state, only personalisation data and the time already spent.
+///
+/// An entry is what a search that ran came to, and is not asked for again: `Found` and `Absent` because the
+/// card's personalisation does not change, `Unresolved` because the search that the time budget cut is not
+/// repeated. A search that did not run leaves no entry. When two copies are joined an entry already there is
+/// kept, so an `Unresolved` one is never replaced by a guess.
+struct SdoSearchMemory
+{
+    std::map<std::pair<std::vector<std::uint8_t>, std::uint8_t>, SdoSearchOutcome> authStates;
+    std::chrono::milliseconds spent{0};
 };
 
 /// True when the card's refusal of a PIN leaves it blocked: 6983, or a wrong

@@ -16,9 +16,6 @@
 // (INS 0x20 with data); the only permitted INS 0x20 form is the empty
 // status probe, and only on probeSafe families.
 
-#include "fixtures/appletsuitegen1_aodf_20260718.h"
-#include "fixtures/appletsuitegen1_docp_20260721.h"
-
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/CardPluginService.h>
@@ -26,14 +23,12 @@
 #include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
-#include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
-#include <LibreSCRS/SmartCard/detail/ChannelInjection.h>
-#include <session_access.h>
 #include <LibreSCRS_internal/SecureChannel/PlainChannel.h>
 
 #include "fake_pcsc_connection.h"
 #include "pkcs15_card.h"
 
+#include "Pkcs15PluginRig.h"
 #include "ScriptedPkcs15Card.h"
 #include "ec_test_key.h"
 
@@ -66,68 +61,28 @@ using LibreSCRS::SecureChannel::PlainChannel;
 using LibreSCRS::SecureChannel::TestSupport::FakePCSCConnection;
 using LibreSCRS::SmartCard::AppletAid;
 using LibreSCRS::SmartCard::CardSession;
-using LibreSCRS::SmartCard::detail::ChannelInjector;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
-using LibreSCRS::SmartCard::Testing::makeDetachedCardSession;
 using LibreSCRS::TestSupport::certificateRecord;
 using LibreSCRS::TestSupport::ecPrivateKeyRecordFor;
 using LibreSCRS::TestSupport::joined;
+using LibreSCRS::TestSupport::kIssuerToolManufacturerId;
+using LibreSCRS::TestSupport::kSyntheticHolderLabel;
+using LibreSCRS::TestSupport::LifecycleCard;
+using LibreSCRS::TestSupport::loadPkcs15Plugin;
+using LibreSCRS::TestSupport::makeAppletSuiteGen1Rig;
+using LibreSCRS::TestSupport::makeAppletSuiteGen1RigWithDocp;
+using LibreSCRS::TestSupport::makeAppletSuiteGen1TransportSignRig;
 using LibreSCRS::TestSupport::makeEcTestKey;
+using LibreSCRS::TestSupport::makeIssuerToolFamilyRig;
+using LibreSCRS::TestSupport::makeRig;
+using LibreSCRS::TestSupport::makeUnknownRig;
 using LibreSCRS::TestSupport::odfPointingAtAodf;
-using LibreSCRS::TestSupport::pkcs15Aid;
 using LibreSCRS::TestSupport::plainPinAodf;
 using LibreSCRS::TestSupport::ScriptedPkcs15Card;
 using LibreSCRS::TestSupport::tokenInfoWithLabel;
-
-// ---------------------------------------------------------------------------
-// Scripted PKCS#15 card (the transmit-funnel test double).
-// ---------------------------------------------------------------------------
-
-/// The shared scripted card with the 0DF5 DF on its path, the retry-counter
-/// probe answered, and CHANGE REFERENCE DATA and the DOCP GET DATA scripted.
-struct LifecycleCard : ScriptedPkcs15Card
-{
-    LifecycleCard()
-    {
-        selectableDfs = {0x3F00, 0x0DF5};
-        answersRetryProbe = true;
-    }
-
-    /// GET DATA (ODD) DOCP answers: ORF (pinReference & 0x1F) → the raw
-    /// DOCP TLV payload, returned with SW 9000. ORFs absent here answer
-    /// 6A88 (readCounters sees a non-success SW and returns all-absent).
-    std::map<std::uint8_t, std::vector<std::uint8_t>> docpByOrf;
-    /// CHANGE REFERENCE DATA (INS 0x24) acceptance: the ONE P1 this double
-    /// accepts (returns SW 9000 for); absent (the default) or any other P1
-    /// answers 6A86 — the same "independently models acceptance, rejects
-    /// wrong P1" anti-tautology technique as Pkcs15ResetRetryCounter's
-    /// scripted doubles, applied at the plugin-funnel level.
-    std::optional<std::uint8_t> acceptedChangeRefP1;
-
-protected:
-    std::optional<APDUResponse> answer(const APDUCommand& cmd) override
-    {
-        if (cmd.ins == 0x24) { // CHANGE REFERENCE DATA
-            if (!acceptedChangeRefP1.has_value() || cmd.p1 != *acceptedChangeRefP1)
-                return APDUResponse{{}, 0x6A, 0x86};
-            return APDUResponse{{}, 0x90, 0x00};
-        }
-
-        if (cmd.ins == 0xCB && cmd.p1 == 0x3F && cmd.p2 == 0xFF) { // GET DATA (ODD) — DOCP
-            // Wire shape (apdu.cpp getDataDocp): data = 4D 08 70 06 BF 80 <orf> 02 62 80.
-            if (cmd.data.size() < 7)
-                return APDUResponse{{}, 0x6A, 0x88};
-            const auto orf = cmd.data[6];
-            const auto it = docpByOrf.find(orf);
-            if (it == docpByOrf.end())
-                return APDUResponse{{}, 0x6A, 0x88};
-            return APDUResponse{it->second, 0x90, 0x00};
-        }
-
-        return std::nullopt;
-    }
-};
+using LibreSCRS::TestSupport::tokenInfoWithManufacturerAndLabel;
+using LibreSCRS::TestSupport::transportSignPinAodf;
 
 bool isEmptyVerifyProbe(const APDUCommand& cmd)
 {
@@ -215,41 +170,6 @@ KeyId noSuchKey()
 // Fixture files.
 // ---------------------------------------------------------------------------
 
-// EF.TokenInfo carrying BOTH optional identification fields, in PKCS#15
-// order: SEQUENCE { INTEGER 0, OCTET STRING serial,
-// UTF8String manufacturerID, [0] IMPLICIT label }. Needed because the
-// plugin's family markers are matched per FIELD — a fixture that can only
-// set the label cannot tell the two dimensions apart.
-// Callers keep both strings short: the single-byte DER length form below
-// caps the SEQUENCE at 127 content bytes.
-std::vector<std::uint8_t> tokenInfoWithManufacturerAndLabel(const std::string& manufacturer, const std::string& label)
-{
-    std::vector<std::uint8_t> inner = {0x02, 0x01, 0x00, 0x04, 0x02, 0x30, 0x31};
-    inner.push_back(0x0C); // UTF8String manufacturerID
-    inner.push_back(static_cast<std::uint8_t>(manufacturer.size()));
-    inner.insert(inner.end(), manufacturer.begin(), manufacturer.end());
-    inner.push_back(0x80); // [0] IMPLICIT label
-    inner.push_back(static_cast<std::uint8_t>(label.size()));
-    inner.insert(inner.end(), label.begin(), label.end());
-    EXPECT_LE(inner.size(), 127u) << "fixture exceeds the single-byte DER length form";
-    std::vector<std::uint8_t> out = {0x30, static_cast<std::uint8_t>(inner.size())};
-    out.insert(out.end(), inner.begin(), inner.end());
-    return out;
-}
-
-// The hardware-captured EF.TokenInfo manufacturerID that resolves the
-// issuer-tool key-activation family (contact capture 2026-05-10). Kept as
-// one constant so the "matched" and "must not match" fixtures below cannot
-// drift apart.
-constexpr std::string_view kIssuerToolManufacturerId = "A.E.T. Europe B.V.";
-
-// Stand-in for that card's EF.TokenInfo label. On the real card the label
-// is the cardholder's name followed by a national identifier; it is
-// replaced here by an obviously synthetic string, and the point of the
-// tests below is that NO code path ever looks at this field for family
-// resolution.
-constexpr std::string_view kSyntheticHolderLabel = "Synthetic Holder 000000000";
-
 // Synthetic AODF: one fixed service PIN ("SVC", ref 0x03) marked BOTH
 // change-disabled and unblock-disabled — the flag shape a CAN also has,
 // but on a plain card with no PACE evidence.
@@ -289,135 +209,6 @@ std::vector<std::uint8_t> emptyLabelSecondPinAodf()
     return out;
 }
 
-// Synthetic AODF: ONE SIGN PIN ("Sign PIN", ref 0x92) local + in the
-// signature DF (path 3F00/0DF5, matching kAppletSuiteGen1SignatureDf), with
-// pinFlags 0x40 (local bit set, initialized bit CLEAR) — a transport-state
-// credential, unlike the hardware-captured AppletSuiteGen1 fixture's
-// Signature PIN (pinFlags 0x48: local + initialized, i.e. already
-// personalized). Paired with the "SSCDv1 PACE MD" token label this
-// resolves FamilyId::AppletSuiteGen1 (supportsTransportPin=true), so
-// derivePinStatus classifies kind=SignPin, state=Transport,
-// activatable=true — the plugin-level activateTransportPin "success" path.
-std::vector<std::uint8_t> transportSignPinAodf()
-{
-    return {0x30, 0x30,                                      // SEQUENCE (48)
-            0x30, 0x0A, 0x0C, 0x08, 0x53, 0x69, 0x67, 0x6E,  //   CommonObjectAttributes
-            0x20, 0x50, 0x49, 0x4E,                          //     UTF8String "Sign PIN"
-            0x30, 0x03, 0x04, 0x01, 0x92,                    //   CommonAuthObjectAttributes: id 92
-            0xA1, 0x1D, 0x30, 0x1B,                          //   [1] { PinAttributes
-            0x03, 0x02, 0x00, 0x40,                          //     pinFlags 0x40 (local, NOT initialized)
-            0x0A, 0x01, 0x01,                                //     pinType ascii
-            0x02, 0x01, 0x04,                                //     minLength 4
-            0x02, 0x01, 0x04,                                //     storedLength 4
-            0x02, 0x01, 0x08,                                //     maxLength 8
-            0x80, 0x01, 0x92,                                //     pinReference 0x92
-            0x30, 0x06, 0x04, 0x04, 0x3F, 0x00, 0x0D, 0xF5}; //     path 3F00/0DF5 }
-}
-
-// ---------------------------------------------------------------------------
-// Harness.
-// ---------------------------------------------------------------------------
-
-struct FakeCardRig
-{
-    std::shared_ptr<CardSession> session;
-    std::shared_ptr<LifecycleCard> card;
-};
-
-FakeCardRig makeRig(const char* readerName, std::map<std::uint16_t, std::vector<std::uint8_t>> files,
-                    std::map<std::uint8_t, int> probeTries)
-{
-    FakeCardRig rig;
-    rig.session = makeDetachedCardSession(readerName);
-    rig.card = std::make_shared<LifecycleCard>();
-    rig.card->files = std::move(files);
-    rig.card->probeTries = std::move(probeTries);
-
-    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
-    conn.setTransmitFilter([card = rig.card](const APDUCommand& cmd) { return (*card)(cmd); });
-
-    // Pre-install a PlainChannel bound to the PKCS#15 AID so the plugin's
-    // activateChannelFor takes the injected-channel fast path (the
-    // detached session cannot run a real SELECT-based activation).
-    ChannelInjector::installForTesting(*rig.session, std::make_unique<PlainChannel>(conn, pkcs15Aid()));
-    return rig;
-}
-
-// AppletSuiteGen1 scripted card: hardware-scanned AODF (kAppletSuiteGen1Aodf20260718) behind
-// the hardware-captured EF.TokenInfo label "SSCDv1 PACE MD" (contact scan
-// 2026-07-20, production readProfile path) — resolveFamilyId classifies it
-// FamilyId::AppletSuiteGen1, opening the probe gate (probeSafe family
-// row), so the probe script (User PIN 3, Signature PIN 3, PUK 5) supplies
-// the counters. The CAN reference is deliberately absent from the script (a
-// non-VERIFY-able object — the real card answers 6A88).
-FakeCardRig makeAppletSuiteGen1Rig(const char* readerName)
-{
-    const auto& aodf = LibreSCRS::test::fixtures::kAppletSuiteGen1Aodf20260718;
-    return makeRig(readerName,
-                   {{0x5031, odfPointingAtAodf()},
-                    {0x5032, tokenInfoWithLabel("SSCDv1 PACE MD")},
-                    {0x4408, {aodf.begin(), aodf.end()}}},
-                   {{0x86, 3}, {0x92, 3}, {0x93, 5}});
-}
-
-// Same AppletSuiteGen1 rig, PLUS a scripted DOCP answer for the PUK (ORF 0x13, ref
-// 0x93 & 0x1F) and the User PIN (ORF 0x06, ref 0x86 & 0x1F): readCounters
-// now resolves retriesLeft (and, for the PUK, uses/unblocks) from the DOCP
-// itself, so the empty-VERIFY fallback probe never reaches those two
-// references. The Signature PIN (ORF 0x12) and CAN (ORF 0x02) have no
-// DOCP entry and keep going through the empty-VERIFY probe, same as the
-// plain AppletSuiteGen1 rig. Kept separate from makeAppletSuiteGen1Rig so the other
-// AppletSuiteGen1 tests (which assert the empty-VERIFY probe reaches 0x86/0x93)
-// are unaffected.
-FakeCardRig makeAppletSuiteGen1RigWithDocp(const char* readerName)
-{
-    auto rig = makeAppletSuiteGen1Rig(readerName);
-    const auto& pukDocp = LibreSCRS::test::fixtures::kAppletSuiteGen1PukDocp;
-    const auto& userPinDocp = LibreSCRS::test::fixtures::kAppletSuiteGen1UserPinDocp;
-    rig.card->docpByOrf = {{0x13, {pukDocp.begin(), pukDocp.end()}}, {0x06, {userPinDocp.begin(), userPinDocp.end()}}};
-    return rig;
-}
-
-// Unseen generic PKCS#15 card: one plain PIN, no family row. The probe
-// script would answer tries=3 — the gate must prevent it from ever being
-// asked.
-FakeCardRig makeUnknownRig(const char* readerName)
-{
-    return makeRig(readerName,
-                   {{0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel("PKI Token")}, {0x4408, plainPinAodf()}},
-                   {{0x01, 3}});
-}
-
-// AppletSuiteGen1 card with a single transport-state Signature PIN
-// (transportSignPinAodf): same hardware-captured token label as
-// makeAppletSuiteGen1Rig (resolves FamilyId::AppletSuiteGen1,
-// supportsTransportPin=true), but the AODF itself is synthetic — a
-// not-yet-initialized SIGN PIN, unlike the real hardware capture's
-// already-personalized one. Used only by activateTransportPin's success
-// tests; no probe script needed (activation never reads counters).
-FakeCardRig makeAppletSuiteGen1TransportSignRig(const char* readerName)
-{
-    return makeRig(readerName,
-                   {{0x5031, odfPointingAtAodf()},
-                    {0x5032, tokenInfoWithLabel("SSCDv1 PACE MD")},
-                    {0x4408, transportSignPinAodf()}},
-                   {});
-}
-
-// Issuer-tool key-activation family rig: one plain PIN behind an
-// EF.TokenInfo whose manufacturerID is the hardware capture and whose
-// label is a synthetic holder string. The probe script WOULD answer
-// tries=3 — that row's probeSafe is false, so nothing may ask.
-FakeCardRig makeIssuerToolFamilyRig(const char* readerName)
-{
-    return makeRig(readerName,
-                   {{0x5031, odfPointingAtAodf()},
-                    {0x5032, tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
-                                                               std::string(kSyntheticHolderLabel))},
-                    {0x4408, plainPinAodf()}},
-                   {{0x01, 3}});
-}
-
 // @p files with one EC key added (object id 01, reference 0x47) and the
 // certificate @p certDer over it: the ODF names a private key directory and a
 // certificate directory beside the AODF. The key is protected by the PIN whose
@@ -439,15 +230,6 @@ std::map<std::uint16_t, std::vector<std::uint8_t>> withOneKey(std::map<std::uint
 std::map<std::uint16_t, std::vector<std::uint8_t>> plainPinCard(std::vector<std::uint8_t> tokenInfo)
 {
     return {{0x5031, odfPointingAtAodf()}, {0x5032, std::move(tokenInfo)}, {0x4408, plainPinAodf()}};
-}
-
-std::shared_ptr<CardPlugin> loadPkcs15Plugin(CardPluginService& registry)
-{
-    for (const auto& p : registry.plugins()) {
-        if (p->pluginId() == "pkcs15")
-            return p;
-    }
-    return nullptr;
 }
 
 } // namespace
@@ -570,7 +352,7 @@ TEST(Pkcs15PinLifecycle, DisabledServicePinOnNonPaceCardStaysUserPin)
 
     // "PKI Token" resolves to FamilyId::Unknown (no quirk row -> usesPace
     // unavailable); the plain session means paceGated is false too.
-    auto rig = makeRig(
+    auto rig = makeRig<LifecycleCard>(
         "Pkcs15 Lifecycle NonPace Reader 0",
         {{0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel("PKI Token")}, {0x4408, serviceDisabledPinAodf()}},
         {{0x03, 3}});
@@ -674,11 +456,12 @@ TEST(Pkcs15PinLifecycle, IssuerToolFamilyResolvesFromCapturedManufacturerId)
     ASSERT_NE(plugin, nullptr);
     const auto key = makeEcTestKey("P-256");
 
-    auto rig = makeRig("Pkcs15 Lifecycle ManufacturerMarker Reader 0",
-                       withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
-                                                                                 std::string(kSyntheticHolderLabel))),
-                                  key.certDer),
-                       {{0x01, 3}});
+    auto rig = makeRig<LifecycleCard>(
+        "Pkcs15 Lifecycle ManufacturerMarker Reader 0",
+        withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
+                                                                  std::string(kSyntheticHolderLabel))),
+                   key.certDer),
+        {{0x01, 3}});
     const auto entries = plugin->getPINList(*rig.session);
     ASSERT_EQ(entries.size(), 1u);
 
@@ -702,7 +485,7 @@ TEST(Pkcs15PinLifecycle, IssuerToolFamilyResolvesFromCapturedManufacturerId)
     // Control: the SAME card behind a generic manufacturerID stays
     // quirkless, so the guidance is attributable to the marker and not to
     // the card shape.
-    auto control = makeRig(
+    auto control = makeRig<LifecycleCard>(
         "Pkcs15 Lifecycle ManufacturerMarker Reader 1",
         withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel("Generic Vendor", "Generic Token")), key.certDer),
         {{0x01, 3}});
@@ -721,11 +504,12 @@ TEST(Pkcs15PinLifecycle, IssuerToolFamilyKeyThatNamesNoPinCarriesNoGuidance)
     ASSERT_NE(plugin, nullptr);
     const auto key = makeEcTestKey("P-256");
 
-    auto rig = makeRig("Pkcs15 Lifecycle ManufacturerMarker Reader 2",
-                       withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
-                                                                                 std::string(kSyntheticHolderLabel))),
-                                  key.certDer, {}),
-                       {{0x01, 3}});
+    auto rig = makeRig<LifecycleCard>(
+        "Pkcs15 Lifecycle ManufacturerMarker Reader 2",
+        withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(std::string(kIssuerToolManufacturerId),
+                                                                  std::string(kSyntheticHolderLabel))),
+                   key.certDer, {}),
+        {{0x01, 3}});
     const auto keys = plugin->readKeys(*rig.session);
     ASSERT_EQ(keys.size(), 1u);
     EXPECT_EQ(keys[0].protection, LibreSCRS::Plugin::KeyProtection::Unknown);
@@ -757,11 +541,11 @@ TEST(Pkcs15PinLifecycle, HolderLabelIsNeverUsedAsAFamilyMarker)
         // manufacturerID marker text sitting in the LABEL: no resolution,
         // so the card's key carries none of that family's guidance.
         const auto key = makeEcTestKey("P-256");
-        auto rig = makeRig("Pkcs15 Lifecycle MarkerField Reader 0",
-                           withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(
-                                          "Generic Vendor", std::string(kIssuerToolManufacturerId))),
-                                      key.certDer),
-                           {{0x01, 3}});
+        auto rig = makeRig<LifecycleCard>("Pkcs15 Lifecycle MarkerField Reader 0",
+                                          withOneKey(plainPinCard(tokenInfoWithManufacturerAndLabel(
+                                                         "Generic Vendor", std::string(kIssuerToolManufacturerId))),
+                                                     key.certDer),
+                                          {{0x01, 3}});
         const auto keys = plugin->readKeys(*rig.session);
         ASSERT_EQ(keys.size(), 1u);
         EXPECT_FALSE(keys[0].activationGuidance.has_value());
@@ -774,11 +558,12 @@ TEST(Pkcs15PinLifecycle, HolderLabelIsNeverUsedAsAFamilyMarker)
     {
         // Label-dimension marker text sitting in the manufacturerID: no
         // resolution, and — since that family is probe-safe — no probe.
-        auto rig = makeRig("Pkcs15 Lifecycle MarkerField Reader 1",
-                           {{0x5031, odfPointingAtAodf()},
-                            {0x5032, tokenInfoWithManufacturerAndLabel("SSCDv1 PACE MD", "Generic Token")},
-                            {0x4408, plainPinAodf()}},
-                           {{0x01, 3}});
+        auto rig =
+            makeRig<LifecycleCard>("Pkcs15 Lifecycle MarkerField Reader 1",
+                                   {{0x5031, odfPointingAtAodf()},
+                                    {0x5032, tokenInfoWithManufacturerAndLabel("SSCDv1 PACE MD", "Generic Token")},
+                                    {0x4408, plainPinAodf()}},
+                                   {{0x01, 3}});
         const auto entries = plugin->getPINList(*rig.session);
         ASSERT_EQ(entries.size(), 1u);
         EXPECT_FALSE(entries[0].probeSafe);
@@ -826,7 +611,7 @@ TEST(Pkcs15PinLifecycle, DisabledFlagsAloneDoNotMakeACan)
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
-    auto rig = makeRig(
+    auto rig = makeRig<LifecycleCard>(
         "Pkcs15 Lifecycle ServicePin Reader 0",
         {{0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel("PKI Token")}, {0x4408, serviceDisabledPinAodf()}},
         {});
@@ -853,7 +638,7 @@ TEST(Pkcs15PinLifecycle, EmptyAodfLabelIsListedAsTheCardCarriesIt)
     auto plugin = loadPkcs15Plugin(registry);
     ASSERT_NE(plugin, nullptr);
 
-    auto rig = makeRig(
+    auto rig = makeRig<LifecycleCard>(
         "Pkcs15 Lifecycle EmptyLabel Reader 0",
         {{0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel("PKI Token")}, {0x4408, emptyLabelSecondPinAodf()}},
         {});
@@ -899,22 +684,18 @@ TEST(Pkcs15PinLifecycle, PukSurfacesUsageAndUnblockCounters)
 }
 
 // ---------------------------------------------------------------------------
-// pkcs15::PKCS15Card::resetRetryCounter (ISO RESET RETRY
-// COUNTER), tested
-// directly against a minimal scripted connection (same technique as
-// LibreSCRS_AetAttestationTests: FakePCSCConnection + a real PlainChannel,
-// production selectApplet()/transmit path unmodified) — independent of
-// family/quirk resolution, which the plugin-level tests further below cover.
+// The card verbs of pkcs15::PKCS15Card, tested directly against a minimal
+// scripted connection (same technique as LibreSCRS_AetAttestationTests:
+// FakePCSCConnection + a real PlainChannel, production
+// selectApplet()/transmit path unmodified) -- independent of family/quirk
+// resolution, which the plugin-level tests further below cover. The helpers
+// here serve the blocks that follow.
 //
-// Anti-tautology: the double enforces its OWN, independently chosen "correct"
-// P1 for each style (0x01 = ResetOnly, 0x00 = SetsNewPin — the ISO 7816-4
-// §7.5.10 conventions the family quirk table's applyIsoExecutionDefaults
-// encodes) and rejects anything else with 6A86, exactly like a real card
-// refusing an unrecognised P1/P2 combination — so a passing test proves the
-// caller-supplied P1 actually reached the wire, not merely that the
-// production code and the test read the same constant. The PIN reference
-// asserted on the wire is the data-driven value from the PinInfo the test
-// builds, never a family default.
+// The unblock verb is not among them: a PIN is unblocked by presenting the
+// unblocking PIN and then resetting the tries, as one sequence, and the
+// Pkcs15UnblockAfterVerify suite (Pkcs15CardCommandTests.cpp) covers it over
+// a card that models the access rules -- the P1 that reaches the card, a
+// wrong and an exhausted unblocking PIN, a reference the card does not know.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -956,166 +737,12 @@ TEST(Pkcs15TriesLeft, BlockedStatusAnswerIsZeroTriesLeft)
     EXPECT_EQ(card.getPINTriesLeft(makeUnblockTargetPinInfo(0x01)), 0);
 }
 
-TEST(Pkcs15ResetRetryCounter, ResetOnlyStyleSendsPukOnlyAtTheGivenP1)
-{
-    constexpr std::uint8_t kResetOnlyP1 = 0x01;
-    constexpr std::uint8_t kDataDrivenPinRef = 0x86; // NOT a family default — this object's own reference.
-
-    FakePCSCConnection conn;
-    conn.setResponder([&](const APDUCommand& cmd) -> APDUResponse {
-        if (cmd.ins == 0xA4 && cmd.p1 == 0x04) // SELECT AID
-            return {{}, 0x90, 0x00};
-        if (cmd.ins == 0x2C) { // RESET RETRY COUNTER
-            if (cmd.p1 != kResetOnlyP1)
-                return {{}, 0x6A, 0x86};
-            return {{}, 0x90, 0x00};
-        }
-        return {{}, 0x6D, 0x00};
-    });
-
-    PlainChannel channel(conn, AppletAid{});
-    pkcs15::PKCS15Card card(channel);
-    auto pinInfo = makeUnblockTargetPinInfo(kDataDrivenPinRef);
-
-    auto result = card.resetRetryCounter(pinInfo, "12345678", /*newPin=*/"", kResetOnlyP1);
-    EXPECT_TRUE(result.success);
-    EXPECT_EQ(result.retriesLeft, -1);
-    EXPECT_FALSE(result.blocked);
-
-    const auto& log = conn.history();
-    const auto it = std::find_if(log.begin(), log.end(), [](const APDUCommand& c) { return c.ins == 0x2C; });
-    ASSERT_NE(it, log.end());
-    EXPECT_EQ(it->p1, kResetOnlyP1);
-    EXPECT_EQ(it->p2, kDataDrivenPinRef); // data-driven pinRef, not a constant
-    EXPECT_EQ(it->data, asBytes("12345678"));
-}
-
-TEST(Pkcs15ResetRetryCounter, SetsNewPinStyleSendsPukThenNewPin)
-{
-    constexpr std::uint8_t kSetsNewPinP1 = 0x00;
-    constexpr std::uint8_t kDataDrivenPinRef = 0x92;
-
-    FakePCSCConnection conn;
-    conn.setResponder([&](const APDUCommand& cmd) -> APDUResponse {
-        if (cmd.ins == 0xA4 && cmd.p1 == 0x04)
-            return {{}, 0x90, 0x00};
-        if (cmd.ins == 0x2C) {
-            if (cmd.p1 != kSetsNewPinP1)
-                return {{}, 0x6A, 0x86};
-            return {{}, 0x90, 0x00};
-        }
-        return {{}, 0x6D, 0x00};
-    });
-
-    PlainChannel channel(conn, AppletAid{});
-    pkcs15::PKCS15Card card(channel);
-    auto pinInfo = makeUnblockTargetPinInfo(kDataDrivenPinRef);
-
-    auto result = card.resetRetryCounter(pinInfo, "12345678", "4321", kSetsNewPinP1);
-    EXPECT_TRUE(result.success);
-
-    const auto& log = conn.history();
-    const auto it = std::find_if(log.begin(), log.end(), [](const APDUCommand& c) { return c.ins == 0x2C; });
-    ASSERT_NE(it, log.end());
-    EXPECT_EQ(it->p2, kDataDrivenPinRef);
-    EXPECT_EQ(it->data, asBytes("123456784321")); // puk || newPin, concatenated raw
-}
-
-TEST(Pkcs15ResetRetryCounter, WrongP1IsRejectedAndMapsToGenericFailureNotInvalidPin)
-{
-    // The double only ever accepts P1==0x01 (ResetOnly); calling with 0x00
-    // on purpose proves a form-rejection (6A86) is NOT misread as a wrong-PUK
-    // retry count.
-    FakePCSCConnection conn;
-    conn.setResponder([](const APDUCommand& cmd) -> APDUResponse {
-        if (cmd.ins == 0xA4 && cmd.p1 == 0x04)
-            return {{}, 0x90, 0x00};
-        if (cmd.ins == 0x2C)
-            return cmd.p1 == 0x01 ? APDUResponse{{}, 0x90, 0x00} : APDUResponse{{}, 0x6A, 0x86};
-        return {{}, 0x6D, 0x00};
-    });
-
-    PlainChannel channel(conn, AppletAid{});
-    pkcs15::PKCS15Card card(channel);
-    auto pinInfo = makeUnblockTargetPinInfo(0x86);
-
-    auto result = card.resetRetryCounter(pinInfo, "12345678", "", /*wrong on purpose=*/0x00);
-    EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.retriesLeft, -1); // NOT a retry count — 6A86 is a form/parameter error
-    EXPECT_FALSE(result.blocked);
-}
-
-TEST(Pkcs15ResetRetryCounter, WrongPukSwMapsToInvalidPinShapedResultAttributedToPuk)
-{
-    FakePCSCConnection conn;
-    conn.setResponder([](const APDUCommand& cmd) -> APDUResponse {
-        if (cmd.ins == 0xA4 && cmd.p1 == 0x04)
-            return {{}, 0x90, 0x00};
-        if (cmd.ins == 0x2C)
-            return {{}, 0x63, 0xC5}; // wrong PUK, 5 PUK retries left
-        return {{}, 0x6D, 0x00};
-    });
-
-    PlainChannel channel(conn, AppletAid{});
-    pkcs15::PKCS15Card card(channel);
-    auto pinInfo = makeUnblockTargetPinInfo(0x86);
-
-    auto result = card.resetRetryCounter(pinInfo, "wrongpuk", "", 0x01);
-    EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.retriesLeft, 5);
-    EXPECT_FALSE(result.blocked);
-}
-
-TEST(Pkcs15ResetRetryCounter, PukExhaustedSwMapsToBlocked)
-{
-    FakePCSCConnection conn;
-    conn.setResponder([](const APDUCommand& cmd) -> APDUResponse {
-        if (cmd.ins == 0xA4 && cmd.p1 == 0x04)
-            return {{}, 0x90, 0x00};
-        if (cmd.ins == 0x2C)
-            return {{}, 0x69, 0x83};
-        return {{}, 0x6D, 0x00};
-    });
-
-    PlainChannel channel(conn, AppletAid{});
-    pkcs15::PKCS15Card card(channel);
-    auto pinInfo = makeUnblockTargetPinInfo(0x86);
-
-    auto result = card.resetRetryCounter(pinInfo, "anything", "", 0x01);
-    EXPECT_FALSE(result.success);
-    EXPECT_TRUE(result.blocked);
-}
-
-TEST(Pkcs15ResetRetryCounter, ReferenceNotFoundSwMapsToGenericFailureNotInvalidPin)
-{
-    // 6A88 (and by the same code path 6985/6984/6A81/6D00) must never be
-    // misread as a wrong-PUK retry signal.
-    FakePCSCConnection conn;
-    conn.setResponder([](const APDUCommand& cmd) -> APDUResponse {
-        if (cmd.ins == 0xA4 && cmd.p1 == 0x04)
-            return {{}, 0x90, 0x00};
-        if (cmd.ins == 0x2C)
-            return {{}, 0x6A, 0x88};
-        return {{}, 0x6D, 0x00};
-    });
-
-    PlainChannel channel(conn, AppletAid{});
-    pkcs15::PKCS15Card card(channel);
-    auto pinInfo = makeUnblockTargetPinInfo(0x86);
-
-    auto result = card.resetRetryCounter(pinInfo, "anything", "", 0x01);
-    EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.retriesLeft, -1);
-    EXPECT_FALSE(result.blocked);
-}
-
 // ---------------------------------------------------------------------------
 // pkcs15::PKCS15Card::changeReferenceData (ISO CHANGE
 // REFERENCE DATA, the verb behind pkcs15-plugin's activateTransportPin
-// override), tested directly against a minimal scripted connection — same
-// technique as the Pkcs15ResetRetryCounter block above, independent of
-// family/quirk resolution, which the plugin-level tests further below
-// cover.
+// override), tested directly against a minimal scripted connection (the
+// technique described above), independent of family/quirk resolution, which
+// the plugin-level tests further below cover.
 //
 // Anti-tautology: the double enforces its OWN, independently chosen
 // "correct" P1 per test (0x00 = one-shot, 0x01 = prior-auth — the ISO
@@ -1299,8 +926,9 @@ TEST(Pkcs15ChangeReferenceDataActivation, ReferenceNotFoundSwMapsToGenericFailur
 // wrong-transport-value SW — so the plugin's catch block has something
 // real to catch, and (2) a subsequent applet re-select (the exact
 // mechanism performSecStateClear's ReselectApplet variant uses) recovers
-// once the transport is back. A companion plugin-funnel leak-guard test
-// belongs alongside these once a real HW-verified P1=0x01 family exists.
+// once the transport is back. The guard itself is tested through the plugin
+// where a card is changed in that form:
+// Pkcs15ChangeAfterVerify.DropBetweenVerifyAndChangeClearsTheSecurityState.
 TEST(Pkcs15ChangeReferenceDataActivation, PriorAuthFormIntraVerbDropAfterVerifyPropagatesAndReselectRecovers)
 {
     bool dropSelect = false;
@@ -1337,8 +965,8 @@ TEST(Pkcs15ChangeReferenceDataActivation, PriorAuthFormIntraVerbDropAfterVerifyP
 // pkcs15::PKCS15Card::activate (ISO ACTIVATE, the verb
 // behind pkcs15-plugin's activateSigningKey override), tested directly
 // against a minimal scripted connection — same technique as the
-// Pkcs15ResetRetryCounter / Pkcs15ChangeReferenceDataActivation blocks
-// above, independent of family/quirk resolution.
+// Pkcs15ChangeReferenceDataActivation block above, independent of
+// family/quirk resolution.
 //
 // Anti-tautology: the double enforces its OWN, independently chosen
 // "correct" P1/P2 (the ISO 7816-9 ACTIVATE convention the family quirk
@@ -1726,19 +1354,20 @@ TEST(Pkcs15PinLifecycle, ActivateSigningKeyUnknownKeyIdIsRefusedOnAppletSuiteGen
 }
 
 // ---------------------------------------------------------------------------
-// unblockPIN through the plugin: the refusals only.
+// unblockPIN through the plugin, on cards whose state is not read from their
+// own objects: the refusals only.
 //
-// Coverage note (the same shape as the key-activation note above): an
-// unblock is offered only for a family whose row carries a verified RESET
-// RETRY COUNTER variant for the PIN's kind, and no family this plugin
-// resolves has one -- so no call through the registry funnel gets past the
-// "can this PIN be unblocked" gate, for any card, and there is no rig that
-// would show a successful unblock here. What the override composes behind
-// that gate is covered where it can be reached: whether the request fits
-// the PIN (the unblocking PIN it names, a new value present or absent) by
-// UnblockRequestRefusal.* over the pure function, the command's P1 and data
-// shape by ResolveUnblockApdu.*, and the card verb with its status-word
-// mapping by Pkcs15ResetRetryCounter.* above.
+// Coverage note (the same shape as the key-activation note above): on such
+// a card an unblock would be offered only for a family whose row carries a
+// verified RESET RETRY COUNTER variant for the PIN's kind, and no family
+// this plugin resolves has one -- so no call through the registry funnel
+// gets past the "can this PIN be unblocked" gate, and the plugin has no
+// command for these cards behind it. Whether a request fits the PIN (the
+// unblocking PIN it names, a new value present or absent) is covered by
+// UnblockRequestRefusal.* over the pure function. The unblock that IS
+// sent -- on a card whose own objects say who unblocks what -- is covered by
+// ResolveUnblockApdu.* (the command's P1 and data) and by the
+// Pkcs15UnblockAfterVerify suite (the sequence, through the plugin).
 //
 // Every refusal here comes after the profile is read and before anything
 // else: no RESET RETRY COUNTER and no VERIFY, so no try of the PIN or of

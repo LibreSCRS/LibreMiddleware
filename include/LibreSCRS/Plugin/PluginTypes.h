@@ -169,6 +169,9 @@ struct LIBRESCRS_PUBLIC_API Atr
 };
 
 /// @brief Structured outcome classification for PIN operations.
+///
+/// @ref PINResultOutcome::KeyActivationFailed includes a command the card
+/// accepted after which the key was not read back as active.
 enum class PINResultOutcome : std::uint8_t {
     Unspecified,         ///< Default; caller has not classified the outcome.
     Ok,                  ///< PIN operation succeeded.
@@ -196,7 +199,12 @@ struct PINResult
     ///        signals that the plugin's default base implementation was
     ///        hit — i.e. the plugin has not overridden the PIN flow.
     ///        Callers can then distinguish "plugin chose not to implement"
-    ///        from a genuine operation failure.
+    ///        from a genuine operation failure. That holds for an empty
+    ///        value too: a plugin without the entry point answers
+    ///        @c Unsupported whatever it is given. A plugin that has the
+    ///        entry point answers an empty PIN value with @c InvalidPin, so
+    ///        @c InvalidPin without @ref retriesLeft can also mean that the
+    ///        value was empty and the card was not asked.
     PINResultOutcome outcome = PINResultOutcome::Unspecified;
 
     /// @brief Success predicate derived from @ref outcome.

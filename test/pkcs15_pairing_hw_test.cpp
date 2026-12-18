@@ -30,6 +30,7 @@
 
 #include <gtest/gtest.h>
 
+#include "HwReaderRig.h"
 #include "ec_test_key.h"
 
 #include <LibreSCRS/Auth/AuthRequirement.h>
@@ -75,6 +76,14 @@ using LibreSCRS::SmartCard::CardSession;
 
 namespace {
 
+using LibreSCRS::TestSupport::HwReaderRig::envOpt;
+using LibreSCRS::TestSupport::HwReaderRig::Findings;
+using LibreSCRS::TestSupport::HwReaderRig::hex;
+using LibreSCRS::TestSupport::HwReaderRig::mentions;
+using LibreSCRS::TestSupport::HwReaderRig::pinById;
+using LibreSCRS::TestSupport::HwReaderRig::report;
+using LibreSCRS::TestSupport::HwReaderRig::text;
+
 constexpr std::string_view kModeVariable = "LIBRESCRS_HW_PAIRING";
 constexpr std::string_view kModeMismatch = "auth-proven-sign-mismatch";
 constexpr std::string_view kModeRegression = "every-end-entity-offered";
@@ -82,26 +91,6 @@ constexpr std::string_view kModeRegression = "every-end-entity-offered";
 // The plugins whose pairing is under test, in no particular order; the order
 // that matters is the registry's, read per card.
 constexpr std::array<std::string_view, 2> kPluginIds = {"pkcs15", "opensc"};
-
-std::optional<std::string> envOpt(std::string_view name)
-{
-    const char* v = std::getenv(std::string{name}.c_str());
-    if (v == nullptr || v[0] == '\0')
-        return std::nullopt;
-    return std::string{v};
-}
-
-std::string hex(std::span<const std::uint8_t> bytes)
-{
-    static constexpr char kDigits[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(bytes.size() * 2);
-    for (const std::uint8_t b : bytes) {
-        out.push_back(kDigits[b >> 4]);
-        out.push_back(kDigits[b & 0x0F]);
-    }
-    return out;
-}
 
 std::string_view text(Pairing p)
 {
@@ -118,56 +107,10 @@ std::string_view text(Pairing p)
     return "?";
 }
 
-std::string_view text(KeyProtection p)
-{
-    switch (p) {
-    case KeyProtection::Unknown:
-        return "Unknown";
-    case KeyProtection::None:
-        return "None";
-    case KeyProtection::Pin:
-        return "Pin";
-    }
-    return "?";
-}
-
-std::string_view text(PinScope s)
-{
-    switch (s) {
-    case PinScope::Global:
-        return "Global";
-    case PinScope::Application:
-        return "Application";
-    case PinScope::Df:
-        return "Df";
-    }
-    return "?";
-}
-
-std::string text(const PinId& pin)
-{
-    std::string out =
-        "ref=" + hex(std::array<std::uint8_t, 1>{pin.reference}) + " scope=" + std::string{text(pin.scope)};
-    if (!pin.dfPath.empty())
-        out += " path=" + hex(pin.dfPath);
-    return out;
-}
-
-std::string text(const std::optional<PinId>& pin)
-{
-    return pin ? text(*pin) : std::string{"-"};
-}
-
 const KeyData* keyById(const std::vector<KeyData>& keys, const KeyId& id)
 {
     const auto it = std::ranges::find(keys, id, &KeyData::id);
     return it == keys.end() ? nullptr : &*it;
-}
-
-const PinStatusEntry* pinById(const std::vector<PinStatusEntry>& pins, const PinId& id)
-{
-    const auto it = std::ranges::find(pins, id, &PinStatusEntry::id);
-    return it == pins.end() ? nullptr : &*it;
 }
 
 // One plugin's claim on one card.
@@ -234,15 +177,6 @@ void print(const Claim& claim, const Reading& r)
         std::cout << "[pairing]   pin " << text(p.id) << " protects=" << p.protects.size()
                   << " retriesLeft=" << (p.retriesLeft ? std::to_string(*p.retriesLeft) : std::string{"-"}) << "\n";
     }
-}
-
-// What a judge found wrong; empty when the reading holds.
-using Findings = std::vector<std::string>;
-
-void report(const Findings& findings)
-{
-    for (const auto& finding : findings)
-        ADD_FAILURE() << finding;
 }
 
 // The security claim of this file, measured: whatever the plugin sent to learn
@@ -534,11 +468,6 @@ Reading readingOf(std::initializer_list<Pair> pairs)
         r.certificates.push_back(p.certificate);
     }
     return r;
-}
-
-bool mentions(const Findings& findings, std::string_view needle)
-{
-    return std::ranges::any_of(findings, [&](const std::string& f) { return f.find(needle) != std::string::npos; });
 }
 
 // The mismatch card as the generic plugin is to describe it.

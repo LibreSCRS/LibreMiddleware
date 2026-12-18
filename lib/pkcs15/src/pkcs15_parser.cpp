@@ -685,6 +685,7 @@ std::vector<DataObjectInfo> parseDODF(std::span<const uint8_t> data)
 //   bit 2 = change-disabled
 //   bit 3 = unblock-disabled
 //   bit 4 = initialized
+//   bit 5 = needs-padding
 //   bit 6 = unblockingPin
 //   bit 7 = soPin
 // =============================================================================
@@ -775,6 +776,9 @@ std::vector<PinInfo> parseAODF(std::span<const uint8_t> data)
                 pin.changeDisabled = (flagsByte & 0x20) != 0;
                 pin.unblockDisabled = (flagsByte & 0x10) != 0;
                 pin.initialized = (flagsByte & 0x08) != 0;
+                // Bit 5 is there only when the string holds six bits or more: the first octet says how many
+                // of the last octet's bits are unused.
+                pin.needsPadding = (flagsByte & 0x04) != 0 && (field.value.size() > 2 || field.value[0] <= 2);
                 pin.unblockingPin = (flagsByte & 0x02) != 0;
                 pin.soPin = (flagsByte & 0x01) != 0;
             } else if (field.tag == 0x0A && !field.constructed) {
@@ -803,6 +807,7 @@ std::vector<PinInfo> parseAODF(std::span<const uint8_t> data)
                 pin.pinReference = field.value.empty() ? 0 : field.value[0];
             } else if (field.tag == 0x04 && !field.constructed && field.value.size() == 1) {
                 pin.padChar = field.value[0];
+                pin.hasPadChar = true;
             } else if (field.tag == 0x18 && !field.constructed) {
                 pin.lastPinChange = field.asString();
             } else if (field.tag == 0x30 && field.constructed) {

@@ -353,6 +353,45 @@ keys should also override `doActivateTransportPin()` and
 `doReadKeys()`, `doUnblockPIN()` and `doDepositPin()`, in that order at the
 end of the table.
 
+Publish what the card shows, or what is verified about its family, and
+nothing else:
+
+- **`false` and `Unknown` mean "not shown".** `canChange`, `activatable` and
+  `unblockable` default to `false`, `state` to `PinState::Unknown`, every
+  counter to `std::nullopt`. A card that gave no answer on this read gets
+  those values too; never fill one in from what the card usually says.
+- **`canChange`** is `true` for a PIN the holder can change through
+  `doChangePIN()`. If you read the condition of the change from the card, set
+  `false` where the card shows the holder cannot, and answer `Unsupported`
+  from `doChangePIN()` for that PIN.
+- **`activatable`** is `true` for a PIN in `PinState::Transport` that the
+  holder can replace through `doActivateTransportPin()`: read from the card
+  where you read the state, otherwise known of the family.
+- **`retriesMax`** is the card's value where the card exposes it, otherwise
+  the family's.
+- **`KeyData::activationPending`** is `true` only for a key whose state you
+  read from the card as waiting for activation; `false` does not say the key
+  is active. **`KeyData::activatable`** is `true` only when the card lets the
+  key's PIN activate it and you have the command.
+
+The entry points that send a PIN follow the published record:
+
+- **Refuse before you present.** What the record does not offer is
+  `Unsupported`, and a value outside the PIN's length rule is `InvalidPin`,
+  both before any command that could spend a try.
+- **An empty value is `InvalidPin`**, without `retriesLeft`, and no PIN
+  command is sent: with a value left out, a PIN command becomes another
+  command that the card may accept. The exception is a card or a reader that
+  takes the PIN on the device itself. An empty `newPin` in `doUnblockPIN()`
+  is the form of the call that sets no new PIN, not an empty value.
+- **A status after an accepted PIN is not a verdict on the PIN.** Once the
+  card has accepted the value, a refusal of the command that follows is
+  `PluginError`, or `KeyActivationFailed` from `doActivateSigningKey()`,
+  without `retriesLeft`.
+- **`doActivateSigningKey()` answers `Ok` for a key that is active.** Where
+  you read the key's state, read it again after the command; a command the
+  card accepted without the key becoming active is `KeyActivationFailed`.
+
 **Credentials:** If the card requires authentication before reading (e.g.,
 PACE for eMRTD), override `setCredentials()` to accept key-value pairs
 from the caller. The value parameter is `const Secure::String&`. A PIN is

@@ -62,24 +62,29 @@ using LibreSCRS::Plugin::PinScope;
 
 namespace {
 
-/// Everything the fake driver observed. Records the addressed object and
-/// the credential LENGTHS only (never the bytes).
+/// Everything the fake driver observed. Records the addressed object, the
+/// credential LENGTHS and whether each credential pointer was null (never
+/// the bytes).
 struct DriverLog
 {
     std::vector<sc_pkcs15_object_t*> changeTargets;
     std::vector<std::size_t> oldLens;
     std::vector<std::size_t> newLens;
+    std::vector<bool> oldWasNull;
+    std::vector<bool> newWasNull;
     int refreshCalls = 0;
 };
 
 DriverLog driverLog;
 
-int fakeChangePin(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* pinObj, const unsigned char* /*oldPin*/,
-                  std::size_t oldLen, const unsigned char* /*newPin*/, std::size_t newLen)
+int fakeChangePin(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* pinObj, const unsigned char* oldPin,
+                  std::size_t oldLen, const unsigned char* newPin, std::size_t newLen)
 {
     driverLog.changeTargets.push_back(pinObj);
     driverLog.oldLens.push_back(oldLen);
     driverLog.newLens.push_back(newLen);
+    driverLog.oldWasNull.push_back(oldPin == nullptr);
+    driverLog.newWasNull.push_back(newPin == nullptr);
     return 0; // SC_SUCCESS
 }
 
@@ -309,3 +314,146 @@ TEST_P(OpenscChangePinSelectorVerb, PublishedPinIdResolves)
 
 INSTANTIATE_TEST_SUITE_P(, OpenscChangePinSelectorVerb, ::testing::Values(PinVerb{"changePIN", &callChangePinOn}),
                          [](const ::testing::TestParamInfo<PinVerb>& info) { return std::string{info.param.name}; });
+
+// ---------------------------------------------------------------------------
+// An empty value. Where neither the card nor the reader takes the PIN itself,
+// an empty value is refused before the driver is asked for anything. Where
+// one of them does, an empty value is how the host asks for that, and the
+// call goes to the driver as it always has: a null pointer of length zero.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const LibreSCRS::Secure::String kNoValue{};
+const LibreSCRS::Secure::String kOldValue{"1234"};
+const LibreSCRS::Secure::String kNewValue{"56789"};
+const PinId kFirstPin{0x01, PinScope::Global, {}};
+
+PINResult changeWith(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* objs, int count,
+                     const LibreSCRS::Secure::String& oldPin, const LibreSCRS::Secure::String& newPin)
+{
+    return LibreSCRS::OpenSc::changePinWithSelector(p15card, objs, count, kFirstPin, oldPin, newPin, &fakeChangePin,
+                                                    &fakeRefreshPinInfo);
+}
+
+void expectRefusedAsInvalidPin(const PINResult& result)
+{
+    EXPECT_EQ(result.outcome, PINResultOutcome::InvalidPin);
+    EXPECT_EQ(result.retriesLeft, std::nullopt);
+    EXPECT_FALSE(result.blocked);
+    expectNoDriverCall();
+}
+
+/// The two-PIN card on a card object and a reader, neither of which takes a
+/// PIN itself until a test says so.
+struct TwoPinCardInAReader : TwoPinCard
+{
+    sc_reader_t reader{};
+    sc_card_t card{};
+
+    TwoPinCardInAReader()
+    {
+        card.reader = &reader;
+        p15card.card = &card;
+    }
+};
+
+} // namespace
+
+TEST(OpenscEmptySecret, EmptyOldPinWithoutOnCardEntryIsRefused)
+{
+    TwoPinCardInAReader card;
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(&card.p15card, card.objs, 2, kNoValue, kNewValue));
+}
+
+TEST(OpenscEmptySecret, EmptyNewPinWithoutOnCardEntryIsRefused)
+{
+    TwoPinCardInAReader card;
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(&card.p15card, card.objs, 2, kOldValue, kNoValue));
+}
+
+// A card nobody can ask has no way of taking a PIN itself: no card object
+// behind the PKCS#15 one, and no PKCS#15 one at all.
+TEST(OpenscEmptySecret, EmptyPinWithoutACardObjectIsRefused)
+{
+    TwoPinCard card;
+    ASSERT_EQ(card.p15card.card, nullptr);
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(&card.p15card, card.objs, 2, kNoValue, kNewValue));
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(&card.p15card, card.objs, 2, kOldValue, kNoValue));
+
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(nullptr, card.objs, 2, kNoValue, kNewValue));
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(nullptr, card.objs, 2, kOldValue, kNoValue));
+}
+
+TEST(OpenscEmptySecret, EmptyPinWithACardButNoReaderIsRefused)
+{
+    TwoPinCardInAReader card;
+    card.card.reader = nullptr;
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(&card.p15card, card.objs, 2, kNoValue, kNewValue));
+    driverLog = {};
+    expectRefusedAsInvalidPin(changeWith(&card.p15card, card.objs, 2, kOldValue, kNoValue));
+}
+
+namespace {
+
+// Either side empty reaches the driver once, addressed to the named object:
+// the empty side a null pointer of length zero, the other its own bytes.
+void expectEmptyValuesReachTheDriver(TwoPinCardInAReader& card)
+{
+    driverLog = {};
+    EXPECT_EQ(changeWith(&card.p15card, card.objs, 2, kNoValue, kNewValue).outcome, PINResultOutcome::Ok);
+    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+    EXPECT_EQ(driverLog.changeTargets[0], &card.first);
+    EXPECT_EQ(driverLog.oldLens[0], 0u);
+    EXPECT_TRUE(driverLog.oldWasNull[0]);
+    EXPECT_EQ(driverLog.newLens[0], 5u);
+    EXPECT_FALSE(driverLog.newWasNull[0]);
+    EXPECT_EQ(driverLog.refreshCalls, 1);
+
+    driverLog = {};
+    EXPECT_EQ(changeWith(&card.p15card, card.objs, 2, kOldValue, kNoValue).outcome, PINResultOutcome::Ok);
+    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+    EXPECT_EQ(driverLog.changeTargets[0], &card.first);
+    EXPECT_EQ(driverLog.oldLens[0], 4u);
+    EXPECT_FALSE(driverLog.oldWasNull[0]);
+    EXPECT_EQ(driverLog.newLens[0], 0u);
+    EXPECT_TRUE(driverLog.newWasNull[0]);
+    EXPECT_EQ(driverLog.refreshCalls, 1);
+}
+
+} // namespace
+
+TEST(OpenscEmptySecret, EmptyPinWithProtectedAuthenticationPathGoesThrough)
+{
+    TwoPinCardInAReader card;
+    card.card.caps |= SC_CARD_CAP_PROTECTED_AUTHENTICATION_PATH;
+    expectEmptyValuesReachTheDriver(card);
+}
+
+TEST(OpenscEmptySecret, EmptyPinWithPinPadReaderGoesThrough)
+{
+    TwoPinCardInAReader card;
+    card.reader.capabilities |= SC_READER_CAP_PIN_PAD;
+    expectEmptyValuesReachTheDriver(card);
+}
+
+// A value that is not empty is never held back, whatever the card and the
+// reader can do: both pointers reach the driver with their bytes.
+TEST(OpenscEmptySecret, ValuesThatAreNotEmptyReachTheDriverWithTheirBytes)
+{
+    TwoPinCardInAReader card;
+    driverLog = {};
+    EXPECT_EQ(changeWith(&card.p15card, card.objs, 2, kOldValue, kNewValue).outcome, PINResultOutcome::Ok);
+    ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+    EXPECT_EQ(driverLog.oldLens[0], 4u);
+    EXPECT_EQ(driverLog.newLens[0], 5u);
+    EXPECT_FALSE(driverLog.oldWasNull[0]);
+    EXPECT_FALSE(driverLog.newWasNull[0]);
+}

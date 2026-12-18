@@ -166,8 +166,9 @@ enum class Pairing : std::uint8_t {
 /// @brief How a key is protected, as far as the card lets the plugin tell.
 /// @since 5.0 — append-only.
 enum class KeyProtection : std::uint8_t {
-    /// The card names a PIN the plugin cannot resolve, or says nothing
-    /// reliable. The key is described but never used.
+    /// The card names a PIN the plugin cannot resolve, says nothing
+    /// reliable, or names a PIN object the card reports as not active. The
+    /// key is described but never used.
     Unknown,
     /// The card names no PIN object for this key; the plugin runs the
     /// operation without a VERIFY. This states the absence of a PIN object,

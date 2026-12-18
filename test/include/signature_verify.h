@@ -4,7 +4,8 @@
 #pragma once
 
 // Checks a signature over a known digest against a public key -- the one in
-// the card's certificate for the hardware tests that sign, or the test's own.
+// the card's certificate for the hardware tests that sign, the one a card's
+// key directory gives, or the test's own.
 
 #include <gtest/gtest.h>
 
@@ -36,6 +37,12 @@ inline EvpPkeyPtr publicKeyOf(const std::vector<std::uint8_t>& certDer)
     return {X509_get_pubkey(x.get()), &EVP_PKEY_free};
 }
 
+inline EvpPkeyPtr publicKeyOfSpki(std::span<const std::uint8_t> spkiDer)
+{
+    const unsigned char* p = spkiDer.data();
+    return {d2i_PUBKEY(nullptr, &p, static_cast<long>(spkiDer.size())), &EVP_PKEY_free};
+}
+
 // EVP_PKEY_verify of @p sig over @p digest; @p setup prepares the context.
 template <typename Setup>
 ::testing::AssertionResult verifyWith(EVP_PKEY* key, const unsigned char* sig, std::size_t sigLen,
@@ -54,20 +61,15 @@ template <typename Setup>
 
 } // namespace detail
 
-/// Verify a raw r||s ECDSA signature against the certificate's EC public key.
+/// Verify a raw r||s ECDSA signature against the EC public key @p key.
 /// A card returns the canonical fixed-width r||s; OpenSSL's verify wants a DER
 /// ECDSA-Sig-Value, so one is rebuilt from the two halves.
-inline ::testing::AssertionResult ecdsaVerifyRaw(const std::vector<std::uint8_t>& certDer,
-                                                 const std::vector<std::uint8_t>& rawSig,
-                                                 const std::vector<std::uint8_t>& digest)
+inline ::testing::AssertionResult ecdsaVerifyRaw(EVP_PKEY* key, std::span<const std::uint8_t> rawSig,
+                                                 std::span<const std::uint8_t> digest)
 {
     if (rawSig.size() % 2 != 0)
         return ::testing::AssertionFailure() << "raw signature length " << rawSig.size() << " is not even";
     const std::size_t half = rawSig.size() / 2;
-
-    auto pkey = detail::publicKeyOf(certDer);
-    if (!pkey)
-        return ::testing::AssertionFailure() << "no public key in the certificate";
 
     using SigPtr = std::unique_ptr<ECDSA_SIG, decltype(&ECDSA_SIG_free)>;
     SigPtr sig{ECDSA_SIG_new(), &ECDSA_SIG_free};
@@ -84,8 +86,30 @@ inline ::testing::AssertionResult ecdsaVerifyRaw(const std::vector<std::uint8_t>
     const auto freeDer = [](unsigned char* p) { OPENSSL_free(p); };
     std::unique_ptr<unsigned char, decltype(freeDer)> derOwner{der, freeDer};
 
-    return detail::verifyWith(pkey.get(), derOwner.get(), static_cast<std::size_t>(derLen), digest,
+    return detail::verifyWith(key, derOwner.get(), static_cast<std::size_t>(derLen), digest,
                               [](EVP_PKEY_CTX*) { return true; });
+}
+
+/// The same against the certificate's EC public key.
+inline ::testing::AssertionResult ecdsaVerifyRaw(const std::vector<std::uint8_t>& certDer,
+                                                 const std::vector<std::uint8_t>& rawSig,
+                                                 const std::vector<std::uint8_t>& digest)
+{
+    auto pkey = detail::publicKeyOf(certDer);
+    if (!pkey)
+        return ::testing::AssertionFailure() << "no public key in the certificate";
+    return ecdsaVerifyRaw(pkey.get(), rawSig, digest);
+}
+
+/// The same against a public key given as a SubjectPublicKeyInfo, DER.
+inline ::testing::AssertionResult ecdsaVerifyRawWithSpki(std::span<const std::uint8_t> spkiDer,
+                                                         std::span<const std::uint8_t> rawSig,
+                                                         std::span<const std::uint8_t> digest)
+{
+    auto pkey = detail::publicKeyOfSpki(spkiDer);
+    if (!pkey)
+        return ::testing::AssertionFailure() << "the public key does not decode";
+    return ecdsaVerifyRaw(pkey.get(), rawSig, digest);
 }
 
 /// Verify an RSA PKCS#1 v1.5 signature over a SHA-256 @p digest against the

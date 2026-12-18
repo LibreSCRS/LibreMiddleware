@@ -198,6 +198,48 @@ TEST_F(CtkConnection, LostSessionReconnectsButDoesNotResendASecureMessagingComma
     EXPECT_EQ(c.received[1], wrapped);
 }
 
+// A caller that holds the transaction is in the middle of a sequence that builds on what the card had selected:
+// the reset took that away, so the command is not sent again. The connection recovers, the caller is told, and
+// what it sends next reaches the card. Once the transaction is released a plain command is resent as before.
+TEST_F(CtkConnection, LostSessionUnderAHeldTransactionReconnectsAndDoesNotResend)
+{
+    Fake::slot(kReaderA).responder = [](std::span<const std::uint8_t>) -> std::expected<Bytes, Ctk::CtkStatus> {
+        return Bytes{0x69, 0x88};
+    };
+    const Bytes getData{0x00, 0xCB, 0x3F, 0xFF, 0x00};
+    auto conn = connect(kReaderA);
+    {
+        auto held = CardTransaction::begin(*conn);
+        ASSERT_TRUE(held);
+        ASSERT_TRUE(conn->isTransactionHeld());
+        (void)conn->transmitRaw(std::span<const std::uint8_t>(kReadBinary));
+        Fake::loseSession(kReaderA);
+
+        EXPECT_EQ(kindOf(conn->transmitRaw(std::span<const std::uint8_t>(getData))), Kind::CardReset);
+
+        auto c = Fake::calls(kReaderA);
+        EXPECT_EQ(c.order, (std::vector<std::string>{"open", "end", "open"})) << "the connection still recovers";
+        ASSERT_EQ(c.received.size(), 2U) << "the first APDU, then the lost one exactly once";
+        EXPECT_EQ(c.received[1], getData);
+
+        // The handle is usable: the caller's next command is answered.
+        const auto next = conn->transmitRaw(std::span<const std::uint8_t>(kReadBinary));
+        ASSERT_TRUE(next);
+        EXPECT_EQ(next->statusWord(), 0x6988);
+        EXPECT_EQ(Fake::calls(kReaderA).received.size(), 3U);
+    }
+
+    // No transaction held: the same loss is recovered from by sending the command once more.
+    ASSERT_FALSE(conn->isTransactionHeld());
+    Fake::loseSession(kReaderA);
+    const auto resent = conn->transmitRaw(std::span<const std::uint8_t>(getData));
+    ASSERT_TRUE(resent);
+    const auto c = Fake::calls(kReaderA);
+    ASSERT_EQ(c.received.size(), 5U) << "sent, lost, and sent again";
+    EXPECT_EQ(c.received[3], getData);
+    EXPECT_EQ(c.received[4], getData);
+}
+
 TEST_F(CtkConnection, LostSessionHeldElsewhereFailsWithinTheBound)
 {
     auto conn = connect(kReaderA);

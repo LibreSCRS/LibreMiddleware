@@ -18,15 +18,20 @@
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 #include <openssl/rand.h>
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include "probe_trace.h"
 
@@ -530,6 +535,326 @@ CredentialCounters PKCS15Card::readCounters(const PinInfo& pin)
 
 namespace {
 
+// A private key or a key pair, of either algorithm family.
+constexpr bool isSdoKeyType(std::uint16_t type) noexcept
+{
+    return type == 0x1051 || type == 0x1053 || type == 0x1059 || type == 0x105B;
+}
+
+// An object number goes into the query's tag as one byte: only 01..7F fit.
+constexpr bool isObjectNumber(std::uint8_t orf) noexcept
+{
+    return orf >= 0x01 && orf <= 0x7F;
+}
+
+// "Referenced data not found": the one answer that says a number holds no object.
+constexpr std::uint16_t kSwNoSuchObject = 0x6A88;
+
+// The search for an authentication-state object looks at its own number and then at this range.
+constexpr std::uint8_t kAuthStateRangeFirst = 0x01;
+constexpr std::uint8_t kAuthStateRangeLast = 0x1F;
+
+} // namespace
+
+bool PKCS15Card::selectObjectDf(std::span<const std::uint8_t> objectDf)
+{
+    if (!selectApplet())
+        return false;
+    std::vector<std::uint8_t> path = {0x3F, 0x00};
+    path.insert(path.end(), objectDf.begin(), objectDf.end());
+    return selectByPath(path);
+}
+
+namespace {
+
+// Empties the current DF a run of object reads keeps when the exchange it stands around fails: what the card
+// has current after that is not known.
+struct ForgetDfOnFailure
+{
+    PKCS15Card::CurrentDf* current;
+    int failuresBefore = std::uncaught_exceptions();
+
+    ~ForgetDfOnFailure()
+    {
+        if (current != nullptr && std::uncaught_exceptions() > failuresBefore)
+            current->reset();
+    }
+};
+
+} // namespace
+
+bool PKCS15Card::enterObjectDf(std::span<const std::uint8_t> objectDf, CurrentDf* current)
+{
+    if (current == nullptr)
+        return selectObjectDf(objectDf);
+    if (current->has_value() && std::ranges::equal(**current, objectDf))
+        return true;
+
+    // Not known from here until every SELECT below has succeeded, also when one of them fails or throws.
+    const auto known = std::exchange(*current, std::nullopt);
+    bool entered = false;
+    if (!known) {
+        entered = selectObjectDf(objectDf);
+    } else {
+        // The application was selected by this run. Below the DF that is current only the rest of the path is
+        // selected; a first identifier of 3FFF there would be taken for "the application" and left out.
+        const bool below = known->size() + 2 <= objectDf.size() &&
+                           std::ranges::equal(*known, objectDf.first(known->size())) &&
+                           !(objectDf[known->size()] == 0x3F && objectDf[known->size() + 1] == 0xFF);
+        if (below) {
+            entered = selectByPath(objectDf.subspan(known->size()));
+        } else {
+            std::vector<std::uint8_t> path = {0x3F, 0x00};
+            path.insert(path.end(), objectDf.begin(), objectDf.end());
+            entered = selectByPath(path);
+        }
+    }
+    if (entered)
+        current->emplace(objectDf.begin(), objectDf.end());
+    return entered;
+}
+
+std::optional<SdoObject> PKCS15Card::readSdoControl(std::uint8_t orf, bool* refused)
+{
+    const auto resp = LibreSCRS::SmartCard::Internal::orThrow(
+        channel.transmit(LibreSCRS::SmartCard::Internal::getDataDocp(orf), LibreSCRS::CancelToken{}));
+    if (refused != nullptr)
+        *refused = !resp.isSuccess() && resp.statusWord() != kSwNoSuchObject;
+    if (!resp.isSuccess())
+        return std::nullopt;
+    auto object = LibreSCRS::pkcs15::parseSdoControl(resp.data, orf);
+    // An answer that does not read as the object of this number says as little as a refusal.
+    if (refused != nullptr && !object)
+        *refused = true;
+    return object;
+}
+
+std::optional<SdoObject> PKCS15Card::readPinObjectControl(const PinInfo& pin, std::span<const std::uint8_t> objectDf,
+                                                          CurrentDf* current)
+{
+    const ForgetDfOnFailure forget{current};
+    // The top bit marks reference data specific to a DF and is not part of the number; the two bits below it
+    // are not part of a PIN reference at all.
+    if ((pin.pinReference & 0x60) != 0)
+        return std::nullopt;
+    const auto orf = static_cast<std::uint8_t>(pin.pinReference & 0x7F);
+    if (!isObjectNumber(orf) || !enterObjectDf(objectDf, current))
+        return std::nullopt;
+
+    auto object = readSdoControl(orf);
+    if (!object || object->type != kSdoTypePin)
+        return std::nullopt;
+    object->df.assign(objectDf.begin(), objectDf.end());
+    return object;
+}
+
+std::optional<SdoObject> PKCS15Card::readPinObject(const PinInfo& pin, std::span<const std::uint8_t> objectDf,
+                                                   CurrentDf* current)
+{
+    const ForgetDfOnFailure forget{current};
+    auto object = readPinObjectControl(pin, objectDf, current);
+    if (!object)
+        return std::nullopt;
+    const auto orf = static_cast<std::uint8_t>(pin.pinReference & 0x7F);
+
+    const auto resp = LibreSCRS::SmartCard::Internal::orThrow(
+        channel.transmit(LibreSCRS::SmartCard::Internal::getDataDoup(orf), LibreSCRS::CancelToken{}));
+    if (resp.isSuccess())
+        object->usage = LibreSCRS::pkcs15::parseSdoPinUsage(resp.data, orf);
+    return object;
+}
+
+std::optional<SdoObject> PKCS15Card::readKeyObjectHere(std::uint8_t keyReference)
+{
+    auto object = readSdoControl(keyReference);
+    if (!object || !isSdoKeyType(object->type))
+        return std::nullopt;
+    return object;
+}
+
+std::optional<SdoObject> PKCS15Card::readKeyObject(std::uint8_t keyReference, std::span<const std::uint8_t> objectDf,
+                                                   CurrentDf* current)
+{
+    const ForgetDfOnFailure forget{current};
+    // The reference is the object's number as it is: no bit of it is masked away.
+    if (!isObjectNumber(keyReference) || !enterObjectDf(objectDf, current))
+        return std::nullopt;
+
+    auto object = readKeyObjectHere(keyReference);
+    if (!object)
+        return std::nullopt;
+    object->df.assign(objectDf.begin(), objectDf.end());
+    return object;
+}
+
+std::vector<SdoSearchOutcome> PKCS15Card::authStatesFor(std::span<const AuthStateQuestion> questions,
+                                                        const HeldNumbers& heldIn, SdoSearchMemory& memory,
+                                                        const SearchClock& now, CurrentDf* current)
+{
+    using Kind = SdoSearchOutcome::Kind;
+    const ForgetDfOnFailure forget{current};
+    std::vector<SdoSearchOutcome> answers(questions.size());
+
+    // The searches of one DF: the identifiers still open, and the numbers asked.
+    struct DfSearch
+    {
+        std::vector<std::uint8_t> df;
+        std::vector<std::uint8_t> open;           // not found yet, in the order they were first named
+        std::vector<std::uint8_t> ownNumberAsked; // those of `open` whose own number was asked
+        std::vector<std::uint8_t> asked;          // every number asked in this DF
+        std::map<std::uint8_t, SdoObject> found;  // by the identifier defined
+        bool askedThrough = false;                // the whole range was asked
+        bool refused = false;                     // a number was refused otherwise than as empty
+        bool entered = false;                     // the DF selected
+    };
+    std::vector<DfSearch> searches; // in the order the DFs were first named
+
+    for (std::size_t i = 0; i < questions.size(); ++i) {
+        const auto& [df, authId] = questions[i];
+        if (const auto known = memory.authStates.find(questions[i]); known != memory.authStates.end()) {
+            answers[i] = known->second;
+            continue;
+        }
+        if (!isObjectNumber(authId))
+            continue;
+        auto search = std::ranges::find(searches, df, &DfSearch::df);
+        if (search == searches.end()) {
+            search = searches.emplace(searches.end());
+            search->df = df;
+        }
+        if (std::ranges::find(search->open, authId) == search->open.end())
+            search->open.push_back(authId);
+    }
+    if (searches.empty() || memory.spent >= kAuthStateSearchBudget)
+        return answers;
+
+    const auto spentBefore = memory.spent;
+    const auto started = now();
+    // Charges the time taken so far when it goes out of scope, also when the exchange it stood around threw.
+    struct ChargeOnExit
+    {
+        SdoSearchMemory& memory;
+        const SearchClock& now;
+        std::chrono::milliseconds spentBefore;
+        std::chrono::steady_clock::time_point started;
+        ~ChargeOnExit()
+        {
+            try {
+                const auto taken = std::chrono::duration_cast<std::chrono::milliseconds>(now() - started);
+                memory.spent = spentBefore + std::max(taken, std::chrono::milliseconds{0});
+            } catch (...) { // a clock that fails must not replace the failure being reported
+            }
+        }
+    };
+    const auto charging = [&] { return ChargeOnExit{memory, now, spentBefore, started}; };
+    const auto timeIsUp = [&] { return memory.spent >= kAuthStateSearchBudget; };
+
+    const auto enter = [&](DfSearch& search) {
+        const auto charge = charging();
+        search.entered = enterObjectDf(search.df, current);
+        return search.entered;
+    };
+    // Asks for one number of the DF that is current, and closes the question its object answers.
+    const auto ask = [&](DfSearch& search, std::uint8_t number) {
+        std::optional<SdoObject> object;
+        bool refused = false;
+        {
+            const auto charge = charging();
+            object = readSdoControl(number, &refused);
+        }
+        search.asked.push_back(number);
+        // A refusal that is not "no such object" may hide any of the objects looked for in this DF.
+        search.refused = search.refused || refused;
+        if (!object || object->type != kSdoTypeAuthState || !object->authId)
+            return;
+        const std::uint8_t defined = *object->authId;
+        const auto answered = std::ranges::find(search.open, defined);
+        if (answered == search.open.end())
+            return;
+        object->df = search.df;
+        search.found.emplace(defined, std::move(*object));
+        search.open.erase(answered);
+        std::erase(search.ownNumberAsked, defined);
+    };
+
+    // Each question's own number first: where it holds the object, one query settles the question.
+    for (auto& search : searches) {
+        if (timeIsUp())
+            break;
+        if (!enter(search))
+            continue;
+        const auto wanted = search.open; // `ask` takes from the original
+        for (const auto authId : wanted) {
+            if (timeIsUp() || search.refused)
+                break;
+            if (std::ranges::find(search.open, authId) == search.open.end())
+                continue; // an earlier answer of this DF settled it
+            if (std::ranges::find(search.asked, authId) == search.asked.end())
+                ask(search, authId);
+            if (std::ranges::find(search.open, authId) != search.open.end())
+                search.ownNumberAsked.push_back(authId);
+        }
+    }
+
+    // Then one pass through each DF that still has an open question, the DF with most of them first.
+    std::vector<DfSearch*> passes;
+    for (auto& search : searches) {
+        if (search.entered && !search.refused && !search.open.empty())
+            passes.push_back(&search);
+    }
+    std::ranges::stable_sort(passes,
+                             [](const DfSearch* a, const DfSearch* b) { return a->open.size() > b->open.size(); });
+    for (DfSearch* search : passes) {
+        if (timeIsUp())
+            break;
+        if (!enter(*search))
+            continue;
+        const auto held = heldIn ? heldIn(search->df) : std::vector<std::uint8_t>{};
+        bool cut = false;
+        for (std::uint8_t number = kAuthStateRangeFirst; number <= kAuthStateRangeLast && !search->open.empty();
+             ++number) {
+            if (std::ranges::find(held, number) != held.end() ||
+                std::ranges::find(search->asked, number) != search->asked.end())
+                continue;
+            // "None" only once every number was asked; the budget ending the pass before that leaves it open.
+            if (timeIsUp()) {
+                cut = true;
+                break;
+            }
+            ask(*search, number);
+            if (search->refused) {
+                cut = true;
+                break;
+            }
+        }
+        search->askedThrough = !cut;
+    }
+
+    // What every search came to. A question nothing was asked for is left out of the memory.
+    for (const auto& search : searches) {
+        for (const auto& [authId, object] : search.found)
+            memory.authStates.emplace(AuthStateQuestion{search.df, authId},
+                                      SdoSearchOutcome{.kind = Kind::Found, .object = object});
+        if (!search.entered)
+            continue;
+        for (const auto authId : search.open) {
+            if (search.askedThrough && !search.refused)
+                memory.authStates.emplace(AuthStateQuestion{search.df, authId},
+                                          SdoSearchOutcome{.kind = Kind::Absent, .object = std::nullopt});
+            else if (search.refused || std::ranges::find(search.ownNumberAsked, authId) != search.ownNumberAsked.end())
+                memory.authStates.emplace(AuthStateQuestion{search.df, authId},
+                                          SdoSearchOutcome{.kind = Kind::Unresolved, .object = std::nullopt});
+        }
+    }
+    for (std::size_t i = 0; i < questions.size(); ++i) {
+        if (const auto known = memory.authStates.find(questions[i]); known != memory.authStates.end())
+            answers[i] = known->second;
+    }
+    return answers;
+}
+
+namespace {
+
 // Shared SW classification for the ISO PIN verbs (VERIFY / CHANGE REFERENCE
 // DATA / RESET RETRY COUNTER): 9000 → success; 63Cx → wrong value with x
 // retries left; 6983 → blocked. Any other SW yields std::nullopt so each
@@ -549,13 +874,18 @@ std::optional<PinResult> classifyPinSw(const LibreSCRS::SmartCard::Internal::APD
 
 } // namespace
 
-PinResult PKCS15Card::verifyPIN(const PinInfo& pin, std::string_view pinValue)
+void PKCS15Card::selectPinDf(const PinInfo& pin)
 {
     if (!selectApplet())
         throw std::runtime_error("PKCS15: failed to select applet");
 
     if (!pin.path.empty())
         selectByPath(pin.path);
+}
+
+PinResult PKCS15Card::verifyPIN(const PinInfo& pin, std::string_view pinValue)
+{
+    selectPinDf(pin);
 
     auto pinData = encodePIN(pinValue, pin);
 
@@ -578,38 +908,19 @@ PinResult PKCS15Card::changePIN(const PinInfo& pin, std::string_view oldPin, std
     return changeReferenceData(pin, oldPin, newPin, 0x00);
 }
 
-PinResult PKCS15Card::resetRetryCounter(const PinInfo& pin, std::string_view puk, std::string_view newPin, uint8_t p1)
+LibreSCRS::SmartCard::Internal::APDUResponse
+PKCS15Card::sendChangeReferenceData(uint8_t reference, const LibreSCRS::SmartCard::Internal::SecureBuffer& oldData,
+                                    const LibreSCRS::SmartCard::Internal::SecureBuffer& newData, uint8_t p1)
 {
-    if (!selectApplet())
-        throw std::runtime_error("PKCS15: failed to select applet");
-
-    if (!pin.path.empty())
-        selectByPath(pin.path);
-
-    // Raw bytes, not encodePIN — see the header comment: the PUK / new-PIN
-    // storedLength & padChar are not this credential's (`pin`'s) to assume.
-    LibreSCRS::SmartCard::Internal::SecureBuffer pukData(puk);
-    LibreSCRS::SmartCard::Internal::SecureBuffer newPinData(newPin);
-
-    auto resp = LibreSCRS::SmartCard::Internal::orThrow(
-        channel.transmit(LibreSCRS::SmartCard::Internal::resetRetryCounter(p1, pin.pinReference, pukData, newPinData),
+    return LibreSCRS::SmartCard::Internal::orThrow(
+        channel.transmit(LibreSCRS::SmartCard::Internal::changeReferenceData(reference, oldData, newData, p1),
                          LibreSCRS::CancelToken{}));
-    if (auto mapped = classifyPinSw(resp))
-        return *mapped;
-
-    // Every other SW (6985/6984/6A81/6A88/6D00/anything else) is a
-    // plugin-level condition — see classifyPinSw.
-    return {false, -1, false};
 }
 
 PinResult PKCS15Card::changeReferenceData(const PinInfo& pin, std::string_view oldValue, std::string_view newValue,
                                           uint8_t p1)
 {
-    if (!selectApplet())
-        throw std::runtime_error("PKCS15: failed to select applet");
-
-    if (!pin.path.empty())
-        selectByPath(pin.path);
+    selectPinDf(pin);
 
     // Same credential on both sides (transport activation, not a
     // cross-credential PUK/newPin pair): encodePIN applies to whichever
@@ -622,23 +933,74 @@ PinResult PKCS15Card::changeReferenceData(const PinInfo& pin, std::string_view o
     if (!oldValue.empty())
         oldData = encodePIN(oldValue, pin);
 
-    auto resp = LibreSCRS::SmartCard::Internal::orThrow(
-        channel.transmit(LibreSCRS::SmartCard::Internal::changeReferenceData(pin.pinReference, oldData, newData, p1),
-                         LibreSCRS::CancelToken{}));
+    auto resp = sendChangeReferenceData(pin.pinReference, oldData, newData, p1);
     if (auto mapped = classifyPinSw(resp))
         return *mapped;
 
     // Fallback: strip local bit — ONLY on reference-not-found errors
     const uint8_t altRef = pin.pinReference & 0x7F;
     if (pin.localBitFallback && (resp.statusWord() == 0x6A86 || resp.statusWord() == 0x6A88)) {
-        resp = LibreSCRS::SmartCard::Internal::orThrow(
-            channel.transmit(LibreSCRS::SmartCard::Internal::changeReferenceData(altRef, oldData, newData, p1),
-                             LibreSCRS::CancelToken{}));
+        resp = sendChangeReferenceData(altRef, oldData, newData, p1);
         if (auto mapped = classifyPinSw(resp))
             return *mapped;
     }
 
     return {false, -1, false};
+}
+
+PinResult PKCS15Card::changeAfterVerify(const PinInfo& pin, std::span<const std::uint8_t> objectDf,
+                                        std::string_view current, std::string_view next)
+{
+    // A VERIFY without a value asks for the state and presents nothing; a change to no value is none.
+    if (current.empty() || next.empty())
+        throw std::invalid_argument("PKCS15: a PIN is changed from a value to a value");
+    // Both values the way the PIN's record declares them, before anything is sent: a record that cannot be
+    // followed ends the call here.
+    const auto currentData = encodeDeclaredPIN(current, pin);
+    const auto nextData = encodeDeclaredPIN(next, pin);
+    if (!selectObjectDf(objectDf))
+        return {false, -1, false};
+
+    // From here to the end nothing is selected: a SELECT may take away what the PIN grants. The reference is
+    // the one the PIN's object was read under, so a card that does not know it is not asked under another.
+    const auto verdict = classifyPinSw(sendVerify(pin.pinReference, &currentData));
+    if (!verdict || !verdict->success)
+        return verdict.value_or(PinResult{false, -1, false});
+
+    // The card accepted the PIN, so nothing it answers now is a verdict on it: no tries are read from it.
+    const auto resp = sendChangeReferenceData(pin.pinReference, {}, nextData, 0x01);
+    return {resp.isSuccess(), -1, false};
+}
+
+PinResult PKCS15Card::unblockAfterVerify(const PinInfo& target, std::span<const std::uint8_t> targetDf,
+                                         const PinInfo& unblockingPin, std::string_view unblockingValue,
+                                         std::string_view newValue, std::uint8_t p1)
+{
+    // A VERIFY without a value asks for the state and presents nothing.
+    if (unblockingValue.empty())
+        throw std::invalid_argument("PKCS15: a PIN is unblocked by presenting a value");
+    // Each value the way its own PIN's record declares it, before anything is sent: a record that cannot be
+    // followed ends the call here. No new value is no data, not a padded block.
+    const auto unblockingData = encodeDeclaredPIN(unblockingValue, unblockingPin);
+    LibreSCRS::SmartCard::Internal::SecureBuffer newData;
+    if (!newValue.empty())
+        newData = encodeDeclaredPIN(newValue, target);
+    if (!selectObjectDf(targetDf))
+        return {false, -1, false};
+
+    // From here to the end nothing is selected: a SELECT may take away what the presentation grants. Each
+    // reference is the one its PIN's object was read under, so a card that does not know it is not asked under
+    // another.
+    const auto verdict = classifyPinSw(sendVerify(unblockingPin.pinReference, &unblockingData));
+    if (!verdict || !verdict->success)
+        return verdict.value_or(PinResult{false, -1, false});
+
+    // The card accepted the unblocking PIN, so nothing it answers now is a verdict on it: no tries are read
+    // from it. The unblocking PIN is not in the command.
+    const auto resp = LibreSCRS::SmartCard::Internal::orThrow(
+        channel.transmit(LibreSCRS::SmartCard::Internal::resetRetryCounter(p1, target.pinReference, {}, newData),
+                         LibreSCRS::CancelToken{}));
+    return {resp.isSuccess(), -1, false};
 }
 
 PinResult PKCS15Card::activate(const PinInfo& signPin, uint8_t p1, uint8_t p2)
@@ -663,6 +1025,44 @@ PinResult PKCS15Card::activate(const PinInfo& signPin, uint8_t p1, uint8_t p2)
     return {false, -1, false};
 }
 
+std::optional<PinResult> PKCS15Card::activateKeyObject(std::uint8_t keyReference, std::span<const std::uint8_t> keyDf,
+                                                       const PinInfo& pin, std::string_view pinValue)
+{
+    // A VERIFY without a value asks for the state and presents nothing.
+    if (pinValue.empty())
+        throw std::invalid_argument("PKCS15: a key is activated by presenting a value");
+    // The value the way the PIN's record declares it, before anything is sent: a record that cannot be followed
+    // ends the call here.
+    const auto pinData = encodeDeclaredPIN(pinValue, pin);
+    if (!isObjectNumber(keyReference) || !selectObjectDf(keyDf))
+        return std::nullopt;
+
+    // From here to the end nothing is selected: a SELECT may take away what the PIN grants.
+    //
+    // Only a key read as deactivated, right here, is activated: the card may take the command for an object in
+    // another state without asking for any right.
+    const auto before = readKeyObjectHere(keyReference);
+    if (!before || before->lifeCycle != kSdoLifeCycleDeactivated)
+        return std::nullopt;
+
+    // The reference is the one the PIN's record carries, so a card that does not know it is not asked under
+    // another.
+    const auto verdict = classifyPinSw(sendVerify(pin.pinReference, &pinData));
+    if (!verdict || !verdict->success)
+        return verdict;
+
+    // The card accepted the PIN, so nothing it answers now is a verdict on it: no tries are read from it. The
+    // identifier is the object's own, as it was read.
+    const auto resp = LibreSCRS::SmartCard::Internal::orThrow(
+        channel.transmit(LibreSCRS::SmartCard::Internal::activateObject(before->sdoId), LibreSCRS::CancelToken{}));
+    if (!resp.isSuccess())
+        return PinResult{false, -1, false};
+
+    // That the card took the command does not say the key is active: its object does.
+    const auto after = readKeyObjectHere(keyReference);
+    return PinResult{after && after->lifeCycle == kSdoLifeCycleActive, -1, false};
+}
+
 LibreSCRS::SmartCard::Internal::SecureBuffer PKCS15Card::encodePIN(std::string_view pin, const PinInfo& pinInfo)
 {
     // A PIN longer than the card stores is not this card's PIN: cutting it
@@ -672,6 +1072,20 @@ LibreSCRS::SmartCard::Internal::SecureBuffer PKCS15Card::encodePIN(std::string_v
     LibreSCRS::SmartCard::Internal::SecureBuffer pinData(pin);
     if (pinInfo.storedLength > 0 && static_cast<int>(pinData.size()) < pinInfo.storedLength)
         pinData.resize(pinInfo.storedLength, pinInfo.padChar);
+    return pinData;
+}
+
+LibreSCRS::SmartCard::Internal::SecureBuffer PKCS15Card::encodeDeclaredPIN(std::string_view pin, const PinInfo& pinInfo)
+{
+    LibreSCRS::SmartCard::Internal::SecureBuffer pinData(pin);
+    if (!pinInfo.needsPadding)
+        return pinData;
+    if (!pinInfo.hasPadChar || pinInfo.storedLength <= 0)
+        throw std::invalid_argument("PKCS15: the PIN needs padding and its record does not say with what, or to where");
+    const auto stored = static_cast<std::size_t>(pinInfo.storedLength);
+    if (pinData.size() > stored)
+        throw std::invalid_argument("PKCS15: the PIN is longer than the card stores");
+    pinData.resize(stored, pinInfo.padChar);
     return pinData;
 }
 
@@ -689,29 +1103,32 @@ void PKCS15Card::recordPinRefusal(const LibreSCRS::SmartCard::Internal::APDUResp
         lastPinRefusal = *mapped;
 }
 
+LibreSCRS::SmartCard::Internal::APDUResponse
+PKCS15Card::sendVerify(uint8_t reference, const LibreSCRS::SmartCard::Internal::SecureBuffer* pinData)
+{
+    auto resp = LibreSCRS::SmartCard::Internal::orThrow(
+        channel.transmit(pinData != nullptr ? LibreSCRS::SmartCard::Internal::verifyPIN(reference, *pinData)
+                                            : LibreSCRS::SmartCard::Internal::verifyPINStatus(reference),
+                         LibreSCRS::CancelToken{}));
+    LibreSCRS::Internal::tracePrintf(LibreSCRS::log::TraceChannel::Sign, "[PKCS15] verifyPIN ref=0x%02X %s SW=%04X",
+                                     reference, pinData != nullptr ? "verify" : "status", resp.statusWord());
+    if (pinData != nullptr)
+        recordPinRefusal(resp);
+    return resp;
+}
+
 std::optional<PinResult> PKCS15Card::verifyLadder(const PinInfo& pin,
                                                   const LibreSCRS::SmartCard::Internal::SecureBuffer* pinData)
 {
-    const auto send = [&](uint8_t reference) {
-        auto resp = LibreSCRS::SmartCard::Internal::orThrow(
-            channel.transmit(pinData != nullptr ? LibreSCRS::SmartCard::Internal::verifyPIN(reference, *pinData)
-                                                : LibreSCRS::SmartCard::Internal::verifyPINStatus(reference),
-                             LibreSCRS::CancelToken{}));
-        LibreSCRS::Internal::tracePrintf(LibreSCRS::log::TraceChannel::Sign, "[PKCS15] verifyPIN ref=0x%02X %s SW=%04X",
-                                         reference, pinData != nullptr ? "verify" : "status", resp.statusWord());
-        if (pinData != nullptr)
-            recordPinRefusal(resp);
-        return resp;
-    };
     // A verdict on the PIN (accepted, wrong 63Cx, blocked 6983) ends the
     // ladder: a wrong PIN tried on another reference would burn another
     // try, and a blocked one is not "no reference worked".
-    if (auto verdict = classifyPinSw(send(pin.pinReference)))
+    if (auto verdict = classifyPinSw(sendVerify(pin.pinReference, pinData)))
         return verdict;
     // The card did not recognise the reference (6A86/6A88/...): try it
     // without the local bit, when the profile allows that.
     if (pin.localBitFallback) {
-        if (auto verdict = classifyPinSw(send(static_cast<uint8_t>(pin.pinReference & 0x7F))))
+        if (auto verdict = classifyPinSw(sendVerify(static_cast<uint8_t>(pin.pinReference & 0x7F), pinData)))
             return verdict;
     }
     return std::nullopt;

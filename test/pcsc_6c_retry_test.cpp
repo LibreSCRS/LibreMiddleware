@@ -186,6 +186,41 @@ TEST_F(Pcsc6cRetryTest, PlainCommandIsResentOnceAfterReset)
     EXPECT_TRUE(response->isSuccess());
 }
 
+// A caller that holds the transaction sends a sequence that builds on what the
+// card had selected, and the reset took that away: the command is not sent
+// again. The handle is re-established and the caller is told; what it sends
+// next reaches the card. With the transaction released, a plain command is
+// resent as before.
+TEST_F(Pcsc6cRetryTest, PlainCommandUnderAHeldTransactionIsNotResentAfterReset)
+{
+    PCSCConnection conn(PCSCConnection::DetachedTag{}, "test-reader");
+    const std::vector<uint8_t> getData{0x00, 0xCB, 0x3F, 0xFF, 0x00};
+    ASSERT_TRUE(conn.beginTransaction());
+    ASSERT_TRUE(conn.isTransactionHeld());
+    g_transmitRvs.push_back(static_cast<LONG>(SCARD_W_RESET_CARD));
+
+    const auto lost = conn.transmitRaw(std::span<const uint8_t>(getData));
+
+    ASSERT_FALSE(lost) << "the answer of a card that was reset is not the answer asked for";
+    EXPECT_EQ(lost.error().kind, TransportError::Kind::CardReset);
+    EXPECT_EQ(g_sentApdus.size(), 1u) << "sent once, never resent";
+    EXPECT_EQ(g_reconnects, 1) << "the handle is re-established for the next command";
+
+    const auto next = conn.transmitRaw(std::span<const uint8_t>(getData));
+    ASSERT_TRUE(next);
+    EXPECT_EQ(g_sentApdus.size(), 2u);
+
+    conn.endTransaction();
+    ASSERT_FALSE(conn.isTransactionHeld());
+    g_transmitRvs.push_back(static_cast<LONG>(SCARD_W_RESET_CARD));
+
+    const auto recovered = conn.transmitRaw(std::span<const uint8_t>(getData));
+
+    ASSERT_TRUE(recovered);
+    EXPECT_EQ(g_sentApdus.size(), 4u) << "sent, lost, and sent again";
+    EXPECT_EQ(g_reconnects, 2);
+}
+
 // A card that keeps answering 61xx past 64 KiB is a protocol error: no
 // invented status word, no data, never the first 64 KiB under a success one.
 TEST_F(Pcsc6cRetryTest, GetResponseChainPastTheCapIsNoAnswer)

@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-FileCopyrightText: 2026 hirashix0
+#include "sdo_conditions.h"
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <optional>
+#include <set>
+#include <utility>
+#include <vector>
+
+using LibreSCRS::pkcs15::ConditionKind;
+using LibreSCRS::pkcs15::resolveCondition;
+using LibreSCRS::pkcs15::ResolvedCondition;
+using ::pkcs15::SdoObject;
+
+namespace {
+
+using Bytes = std::vector<std::uint8_t>;
+using Crt = std::array<std::uint8_t, 4>;
+
+const Bytes kMf = {};
+const Bytes kSignatureDf = {0x0D, 0xF5};
+const Bytes kOtherDf = {0x50, 0x15};
+
+// Positions in card().pins; a grant names a PIN by them.
+constexpr std::size_t kUserPin = 0;
+constexpr std::size_t kUnblockingCode = 1;
+constexpr std::size_t kSignaturePin = 2;
+
+/// A PIN whose usage part was read; @p transportAuthId empty: it names no transport identifier.
+SdoObject pin(Bytes df, std::uint8_t authId, std::optional<std::uint8_t> transportAuthId = std::nullopt)
+{
+    SdoObject o;
+    o.df = std::move(df);
+    o.type = 0x1041;
+    o.authId = authId;
+    o.usage = SdoObject::PinUsage{.transportAuthId = transportAuthId, .minLength = {}, .maxLength = {}};
+    return o;
+}
+
+Crt userReference(std::uint8_t authId)
+{
+    return {0xA4, 0x08, 0x00, authId};
+}
+
+/// An authentication-state object; the default rule carries no precondition.
+SdoObject authState(Bytes df, std::uint8_t defines, std::uint8_t operation, std::vector<Crt> crts,
+                    Bytes acl = {0xFF, 0x00, 0xFF, 0x00, 0xFF})
+{
+    SdoObject o;
+    o.df = std::move(df);
+    o.type = 0x1043;
+    o.authId = defines;
+    o.operation = operation;
+    o.crts = std::move(crts);
+    o.acl = std::move(acl);
+    return o;
+}
+
+SdoObject anyOf(std::uint8_t defines, std::initializer_list<std::uint8_t> references)
+{
+    std::vector<Crt> crts;
+    for (const auto r : references)
+        crts.push_back(userReference(r));
+    return authState(kSignatureDf, defines, 0x0C, std::move(crts));
+}
+
+struct Card
+{
+    std::vector<SdoObject> pins;
+    std::vector<SdoObject> authStates;
+};
+
+/// The measured layout: two PINs in the MF, the signature PIN (with a transport identifier) and the two
+/// definitions that name it in the signature DF.
+Card card()
+{
+    return {.pins = {pin(kMf, 0x06), pin(kMf, 0x03), pin(kSignatureDf, 0x22, 0x2C)},
+            .authStates = {anyOf(0x2C, {0x22}), anyOf(0x29, {0x22, 0x03, 0x2C})}};
+}
+
+using Grants = std::set<std::pair<std::size_t, bool>>;
+constexpr bool kNormal = false;
+constexpr bool kTransport = true;
+
+Grants grants(const ResolvedCondition& r)
+{
+    Grants out;
+    for (const auto& g : r.pins)
+        out.emplace(g.pin, g.transportMode);
+    // A grant listed twice would be lost in the set; the caller counts on one entry per (PIN, mode).
+    EXPECT_EQ(out.size(), r.pins.size());
+    return out;
+}
+
+void expectUnresolved(const ResolvedCondition& r)
+{
+    EXPECT_EQ(r.kind, ConditionKind::Unresolved);
+    EXPECT_TRUE(r.pins.empty());
+    EXPECT_FALSE(r.otherAuthentication);
+    EXPECT_FALSE(r.unreadReference);
+}
+
+ResolvedCondition resolve(std::uint8_t condition, const Bytes& df, const Card& c)
+{
+    return resolveCondition(condition, df, c.pins, c.authStates);
+}
+
+} // namespace
+
+TEST(SdoCondition, ZeroIsAlways)
+{
+    const auto r = resolve(0x00, kSignatureDf, card());
+    EXPECT_EQ(r.kind, ConditionKind::Always);
+    EXPECT_TRUE(r.pins.empty());
+    EXPECT_FALSE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, AllOnesIsNever)
+{
+    const auto r = resolve(0xFF, kSignatureDf, card());
+    EXPECT_EQ(r.kind, ConditionKind::Never);
+    EXPECT_TRUE(r.pins.empty());
+    EXPECT_FALSE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, DeferredAndReservedValuesAreUnresolved)
+{
+    for (const std::uint8_t c : {0x7E, 0x7D, 0x7F, 0x80, 0xFE}) {
+        SCOPED_TRACE(c);
+        // A PIN and a definition that would answer the value if it were read as an identifier.
+        const auto id = static_cast<std::uint8_t>(c & 0x7F);
+        Card k = card();
+        k.pins.push_back(pin(kSignatureDf, id, id));
+        k.authStates.push_back(anyOf(id, {0x22}));
+        expectUnresolved(resolve(c, kSignatureDf, k));
+    }
+}
+
+TEST(SdoCondition, PinsOwnIdentifierIsGrantedInNormalModeOnly)
+{
+    const auto r = resolve(0x22, kSignatureDf, card());
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}}));
+    EXPECT_FALSE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, TransportIdentifierIsGrantedInTransportModeAndThroughItsDefinitionInNormalMode)
+{
+    const auto r = resolve(0x2C, kSignatureDf, card());
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kTransport}, {kSignaturePin, kNormal}}));
+    EXPECT_FALSE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, DefinitionOverThreeIdentifiersNamesThePinInBothModesAndTheCodeInTheAncestor)
+{
+    const auto r = resolve(0x29, kSignatureDf, card());
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}, {kSignaturePin, kTransport}, {kUnblockingCode, kNormal}}));
+    EXPECT_FALSE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, IdentifierNobodyGrantsAndNothingDefinesIsUnresolved)
+{
+    expectUnresolved(resolve(0x13, kMf, card()));
+    expectUnresolved(resolve(0x13, kSignatureDf, card()));
+}
+
+TEST(SdoCondition, DefinitionOfAnotherOperationIsUnresolved)
+{
+    for (const std::uint8_t operation : {0xF3, 0x59, 0xA6}) {
+        SCOPED_TRACE(operation);
+        Card k = card();
+        k.authStates = {authState(kSignatureDf, 0x30, operation, {userReference(0x22)})};
+        expectUnresolved(resolve(0x30, kSignatureDf, k));
+    }
+}
+
+TEST(SdoCondition, DefinitionWithAPreconditionIsUnresolved)
+{
+    const std::vector<Bytes> rules = {
+        {0xFF, 0x22, 0xFF, 0x00, 0xFF}, // index 1: required first
+        {0xFF, 0x00, 0xFF, 0x22, 0xFF}, // index 3: required first
+        {0xFF, 0x00, 0x22, 0x00, 0xFF}, // index 2: must be absent
+        {0xFF, 0x00, 0xFF, 0x00, 0x22}, // index 4: must be absent
+        {0xFF, 0x00, 0x00, 0x00, 0xFF}, // index 2 is not "nothing" when it reads 00
+        {0xFF, 0x00, 0xFF},             // index 3 missing: not shown to be empty
+        {0xFF},
+        {},
+    };
+    for (const auto& rule : rules) {
+        SCOPED_TRACE(::testing::PrintToString(rule));
+        Card k = card();
+        k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {userReference(0x22)}, rule)};
+        expectUnresolved(resolve(0x30, kSignatureDf, k));
+    }
+}
+
+TEST(SdoCondition, DefinitionWithoutPreconditionsMayOmitTheLastOne)
+{
+    Card k = card();
+    k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {userReference(0x22)}, {0xFF, 0x00, 0xFF, 0x00})};
+    const auto r = resolve(0x30, kSignatureDf, k);
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}}));
+}
+
+TEST(SdoCondition, KeyReferenceIsAnotherAuthenticationAndNamesNoPin)
+{
+    Card k = card();
+    k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {Crt{0xB8, 0x08, 0x00, 0x22}})};
+    const auto r = resolve(0x30, kSignatureDf, k);
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_TRUE(r.pins.empty());
+    EXPECT_TRUE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, EveryKeyReferenceIsAnotherAuthentication)
+{
+    const std::vector<Crt> others = {
+        {0xB8, 0x08, 0x00, 0x22}, {0xB4, 0x08, 0x00, 0x22}, {0xA6, 0x08, 0x00, 0x22},
+        {0xA4, 0x80, 0x00, 0x22}, {0xA4, 0x70, 0x00, 0x22}, {0xA4, 0x40, 0x00, 0x22},
+    };
+    for (const auto& crt : others) {
+        SCOPED_TRACE(::testing::PrintToString(crt));
+        Card k = card();
+        k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {crt})};
+        const auto r = resolve(0x30, kSignatureDf, k);
+        EXPECT_EQ(r.kind, ConditionKind::Resolved);
+        EXPECT_TRUE(r.pins.empty());
+        EXPECT_TRUE(r.otherAuthentication);
+    }
+}
+
+TEST(SdoCondition, ReferenceOfAnUnknownShapeIsUnresolved)
+{
+    const std::vector<Crt> unknown = {
+        {0xA4, 0x08, 0x01, 0x22}, // a user reference with another algorithm byte
+        {0x99, 0x08, 0x00, 0x22}, // no reference tag
+        {0xA4, 0x0C, 0x00, 0x22}, // a qualifier that is neither a user's nor a key's
+        {0xA4, 0x00, 0x00, 0x22},
+    };
+    for (const auto& crt : unknown) {
+        SCOPED_TRACE(::testing::PrintToString(crt));
+        Card k = card();
+        k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {crt})};
+        expectUnresolved(resolve(0x30, kSignatureDf, k));
+
+        // Not even beside a PIN and a key reference that are understood.
+        k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {userReference(0x22), Crt{0xB8, 0x08, 0x00, 0x01}, crt})};
+        expectUnresolved(resolve(0x30, kSignatureDf, k));
+    }
+}
+
+TEST(SdoCondition, PinAndKeyReferenceTogetherGiveBoth)
+{
+    Card k = card();
+    k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {userReference(0x03), Crt{0xB8, 0x08, 0x00, 0x01}})};
+    const auto r = resolve(0x30, kSignatureDf, k);
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kUnblockingCode, kNormal}}));
+    EXPECT_TRUE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, BothUserAuthenticationQualifiersAreRead)
+{
+    Card k = card();
+    k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {Crt{0xA4, 0x04, 0x00, 0x22}})};
+    const auto r = resolve(0x30, kSignatureDf, k);
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}}));
+    EXPECT_FALSE(r.otherAuthentication);
+}
+
+TEST(SdoCondition, CurrentDfBitAdmitsOnlyAPinInTheObjectsDf)
+{
+    // The PIN lives where the object does: the bit changes nothing.
+    const auto own = resolve(0xA2, kSignatureDf, card());
+    EXPECT_EQ(own.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(own), (Grants{{kSignaturePin, kNormal}}));
+
+    // The unblocking code lives in the ancestor: without the bit it counts, with it it does not.
+    const auto inherited = resolve(0x03, kSignatureDf, card());
+    EXPECT_EQ(inherited.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(inherited), (Grants{{kUnblockingCode, kNormal}}));
+    expectUnresolved(resolve(0x83, kSignatureDf, card()));
+}
+
+TEST(SdoCondition, CurrentDfBitReachesThePinsADefinitionNames)
+{
+    const auto r = resolve(0xA9, kSignatureDf, card());
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}, {kSignaturePin, kTransport}}));
+}
+
+TEST(SdoCondition, PinOutsideTheObjectsDfAndItsAncestorsDoesNotCount)
+{
+    // A sibling DF.
+    Card sibling = card();
+    sibling.pins[kSignaturePin].df = kOtherDf;
+    expectUnresolved(resolve(0x22, kSignatureDf, sibling));
+
+    // A descendant: the object lives in the MF, the PIN below it.
+    expectUnresolved(resolve(0x22, kMf, card()));
+
+    // A DF whose path only starts with the same bytes is not an ancestor.
+    Card lookalike = card();
+    lookalike.pins[kSignaturePin].df = {0x0D};
+    expectUnresolved(resolve(0x22, kSignatureDf, lookalike));
+
+    // A deeper object still inherits from every DF above it.
+    const Bytes deep = {0x0D, 0xF5, 0x12, 0x34};
+    const auto r = resolve(0x22, deep, card());
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}}));
+}
+
+TEST(SdoCondition, DefinitionInAnotherDfIsNotTheObjects)
+{
+    // One foreign definition at a time: two would be refused for being two.
+    for (const auto& df : {kMf, kOtherDf, Bytes{0x0D, 0xF5, 0x12, 0x34}}) {
+        SCOPED_TRACE(::testing::PrintToString(df));
+        Card k = card();
+        k.authStates = {authState(df, 0x29, 0x0C, {userReference(0x22), userReference(0x03)})};
+        expectUnresolved(resolve(0x29, kSignatureDf, k));
+    }
+}
+
+TEST(SdoCondition, ReferenceToAnotherDefinitionIsNotFollowed)
+{
+    // 30 := any of (2C); 2C := any of (22). Nobody grants 2C directly here, so 30 names no one.
+    Card k = card();
+    k.pins[kSignaturePin].usage->transportAuthId.reset();
+    k.authStates = {anyOf(0x30, {0x2C}), anyOf(0x2C, {0x22})};
+    expectUnresolved(resolve(0x30, kSignatureDf, k));
+
+    // The definition one level down still resolves when asked for itself.
+    const auto direct = resolve(0x2C, kSignatureDf, k);
+    EXPECT_EQ(direct.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(direct), (Grants{{kSignaturePin, kNormal}}));
+}
+
+TEST(SdoCondition, PinWhoseUsageWasNotReadClaimsNoTransportMode)
+{
+    Card k = card();
+    k.pins[kSignaturePin].usage.reset();
+
+    const auto change = resolve(0x2C, kSignatureDf, k);
+    EXPECT_EQ(change.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(change), (Grants{{kSignaturePin, kNormal}}));
+
+    const auto unblock = resolve(0x29, kSignatureDf, k);
+    EXPECT_EQ(unblock.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(unblock), (Grants{{kSignaturePin, kNormal}, {kUnblockingCode, kNormal}}));
+
+    // With no definition either, the transport identifier is nobody's.
+    k.authStates.clear();
+    expectUnresolved(resolve(0x2C, kSignatureDf, k));
+}
+
+TEST(SdoCondition, DefinitionThatNamesNothingIsUnresolved)
+{
+    // "Any of nothing" is not a grant, and "none of nothing" is not "always".
+    for (const std::uint8_t operation : {0x0C, 0xF3}) {
+        SCOPED_TRACE(operation);
+        Card k = card();
+        k.authStates = {authState(kSignatureDf, 0x30, operation, {})};
+        expectUnresolved(resolve(0x30, kSignatureDf, k));
+    }
+}
+
+TEST(SdoCondition, KeyReferenceBesideAnUnreadUserReferenceIsUnresolved)
+{
+    // 55 may be a PIN that was not read; "only a non-PIN authentication" would then be false.
+    Card k = card();
+    k.authStates = {authState(kSignatureDf, 0x30, 0x0C, {Crt{0xB8, 0x08, 0x00, 0x01}, userReference(0x55)})};
+    expectUnresolved(resolve(0x30, kSignatureDf, k));
+}
+
+TEST(SdoCondition, KeyReferenceBesideAnUnreadUserReferenceIsUnresolvedEvenWithAPin)
+{
+    // The PIN is granted, but what else satisfies the condition is a key and somebody who was not read.
+    Card k = card();
+    k.authStates = {
+        authState(kSignatureDf, 0x30, 0x0C, {userReference(0x22), Crt{0xB8, 0x08, 0x00, 0x01}, userReference(0x55)})};
+    expectUnresolved(resolve(0x30, kSignatureDf, k));
+}
+
+TEST(SdoCondition, UnreadUserReferenceBesideAPinIsReported)
+{
+    // 43 and 2A belong to nobody that was read; the unblocking code is still granted, and the gap is said.
+    Card k = card();
+    k.authStates = {anyOf(0x28, {0x43, 0x03, 0x2A})};
+    const auto partial = resolve(0x28, kSignatureDf, k);
+    EXPECT_EQ(partial.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(partial), (Grants{{kUnblockingCode, kNormal}}));
+    EXPECT_FALSE(partial.otherAuthentication);
+    EXPECT_TRUE(partial.unreadReference);
+
+    // Every reference read: nothing is missing, through a definition or without one.
+    EXPECT_FALSE(resolve(0x29, kSignatureDf, card()).unreadReference);
+    EXPECT_FALSE(resolve(0x22, kSignatureDf, card()).unreadReference);
+}
+
+TEST(SdoCondition, UnreadableDefinitionOutweighsADirectGrant)
+{
+    // The PIN grants 2C in transport mode, but the object defining 2C is not one this reading understands.
+    Card k = card();
+    k.authStates = {authState(kSignatureDf, 0x2C, 0xF3, {userReference(0x22)})};
+    expectUnresolved(resolve(0x2C, kSignatureDf, k));
+}
+
+TEST(SdoCondition, TwoDefinitionsOfOneIdentifierAreUnresolved)
+{
+    Card k = card();
+    k.authStates = {anyOf(0x30, {0x22}), anyOf(0x30, {0x03})};
+    expectUnresolved(resolve(0x30, kSignatureDf, k));
+}
+
+TEST(SdoCondition, PinReachedTwiceIsListedOnce)
+{
+    // Directly and through a definition of the same identifier, and by two references of one definition.
+    Card k = card();
+    k.authStates = {anyOf(0x22, {0x22}), anyOf(0x30, {0x22, 0x22})};
+    for (const std::uint8_t c : {0x22, 0x30}) {
+        SCOPED_TRACE(c);
+        const auto r = resolve(c, kSignatureDf, k);
+        EXPECT_EQ(r.kind, ConditionKind::Resolved);
+        ASSERT_EQ(r.pins.size(), 1u);
+        EXPECT_EQ(r.pins[0].pin, kSignaturePin);
+        EXPECT_FALSE(r.pins[0].transportMode);
+    }
+}
+
+TEST(SdoCondition, ObjectsOfAnotherTypeAreNotReadAsPinsOrDefinitions)
+{
+    Card k = card();
+    k.pins[kSignaturePin].type = 0x105B;
+    expectUnresolved(resolve(0x22, kSignatureDf, k));
+
+    Card d = card();
+    d.pins[kSignaturePin].usage.reset();
+    d.authStates = {anyOf(0x2C, {0x22})};
+    d.authStates[0].type = 0x1041;
+    expectUnresolved(resolve(0x2C, kSignatureDf, d));
+}
+
+TEST(SdoCondition, NothingReadResolvesOnlyTheTwoConstants)
+{
+    EXPECT_EQ(resolveCondition(0x00, kMf, {}, {}).kind, ConditionKind::Always);
+    EXPECT_EQ(resolveCondition(0xFF, kMf, {}, {}).kind, ConditionKind::Never);
+    expectUnresolved(resolveCondition(0x22, kMf, {}, {}));
+}

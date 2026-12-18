@@ -23,11 +23,8 @@
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/AppletAid.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
-#include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
-#include <LibreSCRS/SmartCard/detail/ChannelInjection.h>
-#include <session_access.h>
-#include <LibreSCRS_internal/SecureChannel/PlainChannel.h>
 
+#include "Pkcs15PluginRig.h"
 #include "ScriptedPkcs15Card.h"
 
 #include <apdu.h>
@@ -57,18 +54,17 @@ using LibreSCRS::Plugin::PinId;
 using LibreSCRS::Plugin::PINResult;
 using LibreSCRS::Plugin::PINResultOutcome;
 using LibreSCRS::Plugin::PinScope;
-using LibreSCRS::SecureChannel::PlainChannel;
 using LibreSCRS::SmartCard::CardSession;
-using LibreSCRS::SmartCard::detail::ChannelInjector;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
-using LibreSCRS::SmartCard::Testing::makeDetachedCardSession;
+using LibreSCRS::TestSupport::FakeCardRig;
 using LibreSCRS::TestSupport::joined;
 using LibreSCRS::TestSupport::kPinFlagInitialized;
 using LibreSCRS::TestSupport::kPinFlagLocal;
+using LibreSCRS::TestSupport::loadPkcs15Plugin;
+using LibreSCRS::TestSupport::makeRig;
 using LibreSCRS::TestSupport::odfPointingAtAodf;
 using LibreSCRS::TestSupport::pinRecord;
-using LibreSCRS::TestSupport::pkcs15Aid;
 using LibreSCRS::TestSupport::plainPinAodf;
 using LibreSCRS::TestSupport::ScriptedPkcs15Card;
 using LibreSCRS::TestSupport::tokenInfoWithLabel;
@@ -141,29 +137,13 @@ constexpr std::uint16_t kOtherDf = 0x0DF5;
 // Harness.
 // ---------------------------------------------------------------------------
 
-struct FakeCardRig
+FakeCardRig<ChangePinCard> makeRigWithAodf(const std::string& readerName, std::vector<std::uint8_t> aodf,
+                                           const std::string& tokenLabel = "PKI Token")
 {
-    std::shared_ptr<CardSession> session;
-    std::shared_ptr<ChangePinCard> card;
-};
-
-FakeCardRig makeRigWithAodf(const std::string& readerName, std::vector<std::uint8_t> aodf,
-                            const std::string& tokenLabel = "PKI Token")
-{
-    FakeCardRig rig;
-    rig.session = makeDetachedCardSession(readerName);
-    rig.card = std::make_shared<ChangePinCard>();
-    rig.card->files = {
-        {0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel(tokenLabel)}, {0x4408, std::move(aodf)}};
+    auto rig = makeRig<ChangePinCard>(
+        readerName,
+        {{0x5031, odfPointingAtAodf()}, {0x5032, tokenInfoWithLabel(tokenLabel)}, {0x4408, std::move(aodf)}});
     rig.card->selectableDfs = {0x3F00, kApplicationDf, kOtherDf};
-
-    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
-    conn.setTransmitFilter([card = rig.card](const APDUCommand& cmd) { return (*card)(cmd); });
-
-    // Pre-install a PlainChannel bound to the PKCS#15 AID so the plugin's
-    // activateChannelFor takes the injected-channel fast path (the
-    // detached session cannot run a real SELECT-based activation).
-    ChannelInjector::installForTesting(*rig.session, std::make_unique<PlainChannel>(conn, pkcs15Aid()));
     return rig;
 }
 
@@ -189,15 +169,6 @@ std::vector<std::uint8_t> applicationPathPinAodf()
 {
     return pinRecord("Application PIN", {0x01}, kApplicationPinReference, kPinFlagLocal | kPinFlagInitialized,
                      {0x3F, 0x00, 0x50, 0x15});
-}
-
-std::shared_ptr<CardPlugin> loadPkcs15Plugin(CardPluginService& registry)
-{
-    for (const auto& p : registry.plugins()) {
-        if (p->pluginId() == "pkcs15")
-            return p;
-    }
-    return nullptr;
 }
 
 // The ids the plugin publishes for the card's PINs, in the list's order.

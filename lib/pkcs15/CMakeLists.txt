@@ -8,11 +8,13 @@ add_library(PKCS15 STATIC
     src/pkcs15_parser.cpp
     src/pkcs15_card.cpp
     src/docp_parser.cpp
+    src/sdo_conditions.cpp
     src/ecdsa_signature.cpp
     src/pkcs15_types.h
     src/pkcs15_parser.h
     src/pkcs15_card.h
     src/docp_parser.h
+    src/sdo_conditions.h
     src/ecdsa_signature.h
 )
 

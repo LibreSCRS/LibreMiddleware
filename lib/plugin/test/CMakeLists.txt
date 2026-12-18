@@ -188,6 +188,24 @@ target_include_directories(PinFamilyQuirksTests PRIVATE
 target_compile_definitions(PinFamilyQuirksTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
 gtest_discover_tests(PinFamilyQuirksTests)
 
+# RefuseEmptySecretTests — the one rule every plugin entry point that takes a
+# secret applies first: an empty value is refused as InvalidPin, with no
+# retry count. The helper is an internal header under lib/plugin/src, so the
+# test adds that src dir to its include path and compiles with
+# LIBRESCRS_INTERNAL_BUILD — mirrors the PinFamilyQuirksTests wiring.
+add_executable(RefuseEmptySecretTests RefuseEmptySecretTests.cpp)
+target_link_libraries(RefuseEmptySecretTests PRIVATE
+    LibreSCRS::Plugin
+    LibreSCRS::Secure
+    GTest::gtest_main
+)
+target_include_directories(RefuseEmptySecretTests PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/lib/plugin/src
+)
+target_compile_definitions(RefuseEmptySecretTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+gtest_discover_tests(RefuseEmptySecretTests)
+
 # PinLifecycleDerivationTests — anchors the credential-lifecycle derivation
 # engine (evidence + family quirks → PinStatusEntry): kind classification,
 # state precedence, and the conservative unblock rule (chain + verified
