@@ -35,7 +35,7 @@ and configuration dies earlier still with `No download info given for
 
 So the dogfood recipe supplies each pinned upstream tree as its own **local git
 source**, named `OpenSC-<fullhash>` and `curl-<fullhash>` so their clones land
-at `$srcdir/OpenSC-07d0d40b0e4051f6fe11f3a92cec56d320670d85` and
+at `$srcdir/OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901` and
 `$srcdir/curl-01346829096c61b372692f6dc43ffa778c6caccd` — exactly the
 directories the release `prepare()` already copies into
 `thirdparty/opensc-source` and `thirdparty/curl-source`. Because the source
@@ -46,7 +46,7 @@ expect, **neither `prepare()` nor any phase function needs editing** — only th
 This assumes upstream OpenSC (OpenSC/OpenSC) and curl (curl/curl) are cloned as
 **siblings** of this repo at `../OpenSC` and `../curl`, with the pinned commits
 reachable offline (verify with `git -C ../OpenSC cat-file -t
-07d0d40b0e4051f6fe11f3a92cec56d320670d85` and `git -C ../curl cat-file -t
+d83210f70b40d6fb6eade261d2807c2a5d0da901` and `git -C ../curl cat-file -t
 01346829096c61b372692f6dc43ffa778c6caccd`). If your clones live elsewhere,
 adjust the `git+file://` paths accordingly.
 
@@ -70,19 +70,19 @@ cd /var/tmp/lm-arch
 # named OpenSC-<hash> / curl-<hash> (matching prepare()'s copy dirs) so
 # prepare() is unchanged.
 sed -i \
-  -e "/^source=(/,/^)/c\\source=(\"LibreMiddleware::git+file://$REPO\"\n        \"OpenSC-07d0d40b0e4051f6fe11f3a92cec56d320670d85::git+file://$REPO/../OpenSC#commit=07d0d40b0e4051f6fe11f3a92cec56d320670d85\"\n        \"curl-01346829096c61b372692f6dc43ffa778c6caccd::git+file://$REPO/../curl#commit=01346829096c61b372692f6dc43ffa778c6caccd\")" \
+  -e "/^source=(/,/^)/c\\source=(\"LibreMiddleware::git+file://$REPO\"\n        \"OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901::git+file://$REPO/../OpenSC#commit=d83210f70b40d6fb6eade261d2807c2a5d0da901\"\n        \"curl-01346829096c61b372692f6dc43ffa778c6caccd::git+file://$REPO/../curl#commit=01346829096c61b372692f6dc43ffa778c6caccd\")" \
   -e "/^sha256sums=(/,/^)/c\\sha256sums=('SKIP' 'SKIP' 'SKIP')" \
   PKGBUILD
 makepkg -si
 ```
 
 > Why this works: the PKGBUILD `cd`s into `$srcdir/LibreMiddleware`
-> in all four phase functions, and `prepare()` copies `../OpenSC-07d0d40b…`
+> in all four phase functions, and `prepare()` copies `../OpenSC-d83210f70…`
 > and `../curl-013468290…` into `thirdparty/opensc-source` and
 > `thirdparty/curl-source`. The first git source checks out to exactly
 > `$srcdir/LibreMiddleware`; the second and third, named
-> `OpenSC-07d0d40b…` and `curl-013468290…`, check out to
-> `$srcdir/OpenSC-07d0d40b…` and `$srcdir/curl-013468290…` — precisely where
+> `OpenSC-d83210f70…` and `curl-013468290…`, check out to
+> `$srcdir/OpenSC-d83210f70…` and `$srcdir/curl-013468290…` — precisely where
 > `prepare()` looks. makepkg does NOT carry submodules, so these explicit
 > extra sources are what make the vendored trees present for the static
 > builds. Both arrays stay three-element, so `sha256sums` is three `'SKIP'`s.

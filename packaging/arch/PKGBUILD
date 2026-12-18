@@ -65,14 +65,14 @@ source=(
     "git+https://github.com/LibreSCRS/LibreMiddleware.git#tag=$pkgver?signed"
     # The pinned upstream trees, laid into the submodule paths by prepare().
     # Pins match `git -C thirdparty/<sub> rev-parse HEAD`.
-    "opensc-source-$pkgver.tar.gz::https://github.com/OpenSC/OpenSC/archive/07d0d40b0e4051f6fe11f3a92cec56d320670d85.tar.gz"
+    "opensc-source-$pkgver.tar.gz::https://github.com/OpenSC/OpenSC/archive/d83210f70b40d6fb6eade261d2807c2a5d0da901.tar.gz"
     "curl-source-$pkgver.tar.gz::https://github.com/curl/curl/archive/01346829096c61b372692f6dc43ffa778c6caccd.tar.gz"
 )
 # The LibreSCRS release key's primary fingerprint, as published in KEYS.
 validpgpkeys=('6B05889AC9A6A7188DF639B06F27A989C2031D16')
 sha256sums=(
     'SKIP'
-    '395904bf1ebf929825b6c5fe3f3345929675bd2cbb4689a17760a5c14186606c'
+    'ea020860c2f1c6d82bd3e5656a2f223348a9d66df45f119e340ea3073a944cb7'
     '64cd4fdf196bce8bc381f4ae6f8d0e4e4c4f3b93b73b69deb8d78dab24f2d9ff'
 )
 
@@ -86,9 +86,9 @@ prepare() {
     # does nothing otherwise, which would leave cp -aT to merge the pinned tree
     # over a populated one: a file upstream deleted would survive in the
     # package with nothing to show it had.
-    if [ -d ../OpenSC-07d0d40b0e4051f6fe11f3a92cec56d320670d85 ]; then
+    if [ -d ../OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901 ]; then
         rm -rf thirdparty/opensc-source
-        cp -aT ../OpenSC-07d0d40b0e4051f6fe11f3a92cec56d320670d85 thirdparty/opensc-source
+        cp -aT ../OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901 thirdparty/opensc-source
     fi
     if [ -d ../curl-01346829096c61b372692f6dc43ffa778c6caccd ]; then
         rm -rf thirdparty/curl-source

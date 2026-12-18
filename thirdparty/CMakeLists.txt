@@ -204,7 +204,7 @@ else()
 endif()
 
 # ──────────────────────────────────────────────────────────────────────────
-# Vendored OpenSC (upstream OpenSC/OpenSC, pinned commit 07d0d40b).
+# Vendored OpenSC (upstream OpenSC/OpenSC, pinned commit d83210f70).
 #
 # Built as a STATIC archive via ExternalProject_Add so the OpenSC card plugin
 # can link it without pulling a runtime dependency on the host distribution's

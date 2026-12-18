@@ -55,7 +55,7 @@ git add thirdparty/curl-source
 ## opensc-source
 
 **Upstream:** https://github.com/OpenSC/OpenSC (canonical upstream — tracked directly)
-**Pinned commit:** `07d0d40b0` (upstream `master`). NO downstream patches and NO fork:
+**Pinned commit:** `d83210f70` (upstream `master`). NO downstream patches and NO fork:
 every contribution we need is merged upstream —
   - Serbian CardEdge (srbeid) driver: `card-srbeid.c` / `pkcs15-srbeid.c`
     (introduced `82d8fb895`, hardened `28ace0595`, ATR-whitelist match `7d5d10ef3`).
@@ -64,8 +64,10 @@ every contribution we need is merged upstream —
     cryptogram byte of a 256-byte block.
   - Giesecke & Devrient SCE7 PIV support in `card-piv.c` (G&D Sm@rtCafe Expert v7.0).
 **License:** LGPL-2.1
-**Vendored on:** 2026-06-29 (re-pointed from the LibreSCRS/OpenSC fork to upstream master;
-dropped both downstream patches — the PIV SCE7 and APDU-trace patches are no longer needed).
+**Vendored on:** 2026-12-18 (pin moved to a newer upstream `master` commit, 96 commits past
+the previous pin). Upstream has been tracked directly since 2026-06-29, when the pin was
+re-pointed from the LibreSCRS/OpenSC fork and both downstream patches — the PIV SCE7 and
+APDU-trace patches — were dropped as no longer needed.
 
 Why vendored: avoid a runtime dependency on the host OpenSC version; pin to a known
 upstream commit so the OpenSC card plugin always picks up rs-eid / PKS / RFZO
