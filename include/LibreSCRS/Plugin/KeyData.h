@@ -173,9 +173,12 @@ struct KeyData
     /// @endcode
     bool alwaysAuthenticate = false;
     /// The key waits for an activation step before its first use. @c true
-    /// only when the plugin read that state from the card. @c false does not
-    /// say the key is active: a plugin that did not read the state, or got
-    /// no answer, leaves it @c false too.
+    /// only when the plugin read that state from the card. The PKCS#15
+    /// plugin and the OpenSC plugin both set it, for a card whose key state
+    /// they read: the first from the card's own objects, the second through
+    /// the card's driver. @c false does not say the key is active: a plugin
+    /// that did not read the state, or got no answer, leaves it @c false
+    /// too. Neither plugin reads it under secure messaging.
     bool activationPending = false;
     /// The plugin can run that activation step
     /// (@ref CardPlugin::activateSigningKey): the card declares that the

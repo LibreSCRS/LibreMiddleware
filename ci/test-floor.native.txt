@@ -18,7 +18,7 @@ CardSessionApiInvariantTest 1
 CardSessionByteTransportTest 46
 CardSessionOpenTests 4
 CardStateConsentHwTest 6
-CardStateHwTest 9
+CardStateHwTest 15
 CrossBackendTests 1
 CrossProviderCoordinationTests 7
 CtkConnectionTests 37
@@ -70,10 +70,10 @@ OpenSCPluginTests 10
 OpenScBridgeTests 21
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
-OpenscChangePinSelectorTests 12
-OpenscChannelLifecycleTests 111
-OpenscKeyPairingTests 30
-OpenscPinLifecycleTests 9
+OpenscChangePinSelectorTests 18
+OpenscChannelLifecycleTests 153
+OpenscKeyPairingTests 31
+OpenscPinLifecycleTests 23
 OpenscRoutingTests 2
 PAdESDssOracleTests 1
 PAdESModuleTests 21
@@ -103,6 +103,7 @@ Pkcs15PluginRigTests 4
 Pkcs15ProbeEfDirTests 2
 Pkcs15ProfileReadCensusTests 63
 Pkcs15ReadTokenInfoPartialTests 2
+Pkcs15SecondSuiteScenarioTests 12
 Pkcs15SignByKeyIdTests 13
 PluginAbiVersionTest 1
 PluginIntegrationTests 7

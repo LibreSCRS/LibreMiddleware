@@ -20,6 +20,7 @@
 #include <apdu.h>
 #include <smartcard/session_connection.h>
 
+#include <libopensc/cardctl.h>
 #include <libopensc/opensc.h>
 #include <libopensc/pkcs15.h>
 
@@ -268,6 +269,25 @@ void OpenSCSession::release() noexcept
     context.reset();
 }
 
+namespace {
+
+/// The short name of the driver that took @p card; nullptr without one.
+const char* driverShortNameOf(const sc_card_t* card) noexcept
+{
+    return (card != nullptr && card->driver != nullptr) ? card->driver->short_name : nullptr;
+}
+
+/// Whether the family row of the driver named @p driverShortName says the
+/// state of its PINs and keys is read from the card's own objects. The one
+/// place that asks: the listings and the PIN change all rule through it.
+bool readsStateFromCard(const char* driverShortName) noexcept
+{
+    const auto* quirks = LibreSCRS::Plugin::Internal::findFamilyQuirks(familyFromDriverShortName(driverShortName));
+    return quirks != nullptr && quirks->stateFromCard;
+}
+
+} // namespace
+
 // Unrecognised drivers stay Unknown (nullptr quirks: nothing beyond
 // evidence-derived kind/state is advertised for them).
 LibreSCRS::Plugin::Internal::FamilyId familyFromDriverShortName(const char* shortName) noexcept
@@ -447,6 +467,13 @@ CardRead decodeOutcome(int rc) noexcept
 LibreSCRS::Plugin::KeyData keyPolicyOf(const sc_pkcs15_object_t& key, std::span<const PinTableRow> pins,
                                        unsigned long cardEcFlags, unsigned long cardRsaFlags)
 {
+    return keyPolicyOf(key, pins, {}, cardEcFlags, cardRsaFlags);
+}
+
+LibreSCRS::Plugin::KeyData keyPolicyOf(const sc_pkcs15_object_t& key, std::span<const PinTableRow> pins,
+                                       std::span<const LibreSCRS::Plugin::PinId> inactivePins,
+                                       unsigned long cardEcFlags, unsigned long cardRsaFlags)
+{
     using LibreSCRS::Plugin::KeyProtection;
     LibreSCRS::Plugin::KeyData policy;
     policy.label = key.label;
@@ -476,6 +503,10 @@ LibreSCRS::Plugin::KeyData keyPolicyOf(const sc_pkcs15_object_t& key, std::span<
         // the wrong one. Unknown as well.
         if (std::count_if(pins.begin(), pins.end(), namedByTheKey) != 1 ||
             std::count_if(pins.begin(), pins.end(), [&row](const PinTableRow& pin) { return pin.id == row->id; }) != 1)
+            return policy;
+        // The card says that PIN is not active: it opens nothing, so there
+        // is no PIN to present for the key. Unknown as well.
+        if (std::find(inactivePins.begin(), inactivePins.end(), row->id) != inactivePins.end())
             return policy;
         policy.protection = KeyProtection::Pin;
         policy.pin = row->id;
@@ -765,6 +796,11 @@ CardRead readCertificateDer(sc_pkcs15_card_t* p15card, const sc_pkcs15_object_t&
     return CardRead::Read;
 }
 
+namespace {
+bool pinCanBeAsked(const sc_pkcs15_card_t& card, const sc_pkcs15_auth_info_t& info,
+                   const LibreSCRS::Plugin::PinId& id) noexcept;
+} // namespace
+
 KeyTableSources keyTableSourcesOf(sc_pkcs15_card_t* p15card)
 {
     const CardFileRead readFile = [p15card](const sc_path_t& path, bool privateObject, std::vector<std::uint8_t>& out) {
@@ -783,6 +819,8 @@ KeyTableSources keyTableSourcesOf(sc_pkcs15_card_t* p15card)
         [p15card, readFile](const sc_pkcs15_object_t& object, std::vector<std::uint8_t>& out) {
             return readCertificateDer(p15card, object, readFile, out);
         },
+        &readPinStateFromCard,
+        &readKeyStateFromCard,
     };
 }
 
@@ -798,9 +836,54 @@ KeyTableBuild keyTableOf(OpenSCSession& session, const KeyTableSources& sources)
     const auto certificates = allObjectsOfType(p15card, SC_PKCS15_TYPE_CERT_X509);
     const auto pins = allObjectsOfType(p15card, SC_PKCS15_TYPE_AUTH_PIN);
     auto build = buildKeyTable(*p15card, session.card, {keys, publicKeys, certificates, pins}, sources);
-    // Kept only when every read was judged; handed back with its key objects
-    // either way, so each key the caller is told about has its object.
-    if (build.complete) {
+
+    // The state of the PINs, after every other read of the table. Nothing is
+    // asked, and nothing below changes, off the row that reads state from
+    // the card's own objects and in a run that may not.
+    const auto pinRows = pinTableOf(*p15card, pins.data(), static_cast<int>(pins.size()));
+    const auto pinStates =
+        readPinStates(*p15card, pins.data(), static_cast<int>(pins.size()), driverShortNameOf(session.card),
+                      session.stateReadAllowed, sources.readPinState);
+    std::vector<LibreSCRS::Plugin::PinId> inactivePins;
+    bool everyPinAnswered = true;
+    for (std::size_t i = 0; i < pinStates.size() && i < pinRows.size(); ++i) {
+        if (pinStates[i].kind == PinStateOutcome::Kind::Inactive)
+            inactivePins.push_back(pinRows[i].id);
+        else if (pinStates[i].kind == PinStateOutcome::Kind::Failed &&
+                 pinCanBeAsked(*p15card, *static_cast<const sc_pkcs15_auth_info_t*>(pinRows[i].object->data),
+                               pinRows[i].id))
+            // Asked and failed, or left unasked behind a read that failed. A
+            // PIN the card cannot be asked about is not read by any call.
+            everyPinAnswered = false;
+    }
+    if (!inactivePins.empty()) {
+        // A key that names an inactive PIN is described again, by the one
+        // rule that describes a key; who the key is stays as it was paired.
+        for (std::size_t i = 0; i < build.table.keys.size() && i < build.keyObjects.size(); ++i) {
+            auto& described = build.table.keys[i];
+            if (!described.pin ||
+                std::find(inactivePins.begin(), inactivePins.end(), *described.pin) == inactivePins.end())
+                continue;
+            const sc_pkcs15_object_t* object = build.keyObjects[i];
+            const auto* info = object ? static_cast<const sc_pkcs15_prkey_info_t*>(object->data) : nullptr;
+            if (info == nullptr)
+                continue;
+            auto policy =
+                keyPolicyOf(*object, pinRows, inactivePins, ecAlgorithmFlags(session.card, info->field_length),
+                            rsaAlgorithmFlags(session.card, info->modulus_length));
+            policy.id = std::move(described.id);
+            policy.publicKey = std::move(described.publicKey);
+            policy.keyInfo = std::move(described.keyInfo);
+            described = std::move(policy);
+        }
+    }
+
+    // Kept only when every read was judged and every PIN the card could be
+    // asked about answered: a failed state read does not say the PIN is active,
+    // and a kept table would go on saying so. Handed back with its key
+    // objects either way, so each key the caller is told about has its
+    // object.
+    if (build.complete && everyPinAnswered) {
         session.keyTable = build.table;
         session.keyObjects = build.keyObjects;
     }
@@ -1170,6 +1253,20 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
             rawTxn.emplace(std::move(*began));
         }
     }
+    // The one place that rules on reading the state of a PIN or a key from
+    // the card's objects: yes on the raw branch of a card session with no
+    // secure-channel protocol active on it, for this body alone. Under a
+    // secure channel -- this session's own or one another provider activated
+    // -- those objects are not asked for.
+    struct StateReadRuling
+    {
+        ~StateReadRuling()
+        {
+            session.stateReadAllowed = false;
+        }
+        OpenSCSession& session;
+    } ruling{s};
+    s.stateReadAllowed = !s.requiresPace && !cardSession.activatedProtocol().has_value();
     return runWithChannelPtr(s, channel, token, fn, [&holder, &rawTxn]() {
         holder.reset();
         rawTxn.reset();
@@ -1243,23 +1340,188 @@ mapActivationErrorToDecipherOutcome(LibreSCRS::SecureChannel::ChannelActivationE
     }
 }
 
+namespace {
+
+/// The DF the card holds the object of that PIN in: the path its record
+/// carries, and for a record without one the place its id names -- the
+/// master file for a PIN of the whole card, the application's DF for a PIN
+/// of the application, the named DF otherwise. False when there is none: a
+/// PIN of the application without a path on a card that gave no application
+/// DF, and a named DF that does not fit a path. The one place that rule is
+/// written.
+bool pinObjectDf(const sc_pkcs15_card_t& card, const sc_pkcs15_auth_info_t& info, const LibreSCRS::Plugin::PinId& id,
+                 sc_path_t& df) noexcept
+{
+    if (info.path.len > 0 || info.path.aid.len > 0) {
+        df = info.path;
+        return true;
+    }
+    switch (id.scope) {
+    case LibreSCRS::Plugin::PinScope::Global:
+        df = *sc_get_mf_path();
+        return true;
+    case LibreSCRS::Plugin::PinScope::Application:
+        // Not reached through OpenSC's AODF decoder, which gives a local PIN without a path the application's
+        // (pkcs15-pin.c:173-183); kept so the rule is whole, and the same as in the PKCS#15 plugin.
+        if (card.file_app == nullptr)
+            return false;
+        df = card.file_app->path;
+        return true;
+    case LibreSCRS::Plugin::PinScope::Df:
+        df = *sc_get_mf_path();
+        return sc_append_path_id(&df, id.dfPath.data(), id.dfPath.size()) == SC_SUCCESS;
+    }
+    return false;
+}
+
+/// Whether the card can be asked about the object @p info describes, named
+/// @p id -- everything that is known before a command is sent. The object is
+/// a PIN, its reference is one byte, and it has a DF to be asked in
+/// (@ref pinObjectDf).
+bool pinCanBeAsked(const sc_pkcs15_card_t& card, const sc_pkcs15_auth_info_t& info,
+                   const LibreSCRS::Plugin::PinId& id) noexcept
+{
+    if (info.auth_type != SC_PKCS15_PIN_AUTH_TYPE_PIN)
+        return false;
+    if (info.attrs.pin.reference < 0 || info.attrs.pin.reference > 0xFF)
+        return false;
+    sc_path_t df{};
+    return pinObjectDf(card, info, id, df);
+}
+
+} // namespace
+
+/// @brief Reads the state of one PIN from the card without presenting it:
+///        selects the DF of the PIN's object and sends the driver's state
+///        query, both under one card lock. The production @ref ReadPinStateFn.
+///
+/// The answer goes to @p facts and nowhere else: the query is made with a
+/// structure of its own, and the directory object of the PIN is not written.
+/// A counter the driver reports as unknown stays empty; the PIN is in
+/// transport mode when the driver says it must be changed, and blocked when
+/// no tries are left. This is the one place the driver's answer is converted.
+///
+/// @param id     What names the PIN: its row of @ref pinTableOf. It names
+///               the DF for a record that carries no path.
+/// @param facts  Filled on SC_SUCCESS only.
+/// @return SC_SUCCESS, or the error of the lock, the selection or the query;
+///         SC_ERROR_REF_DATA_NOT_USABLE is the driver's answer for a PIN
+///         object that is not active.
+int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, const LibreSCRS::Plugin::PinId& id,
+                         LibreSCRS::Plugin::Internal::PinCardFacts* facts)
+{
+    if (p15card == nullptr || p15card->card == nullptr || pinObj == nullptr || pinObj->data == nullptr ||
+        facts == nullptr)
+        return SC_ERROR_INVALID_ARGUMENTS;
+    const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(pinObj->data);
+    // Callers ask only about a PIN that passed pinCanBeAsked; refused here
+    // again so that nothing is sent for one that did not.
+    sc_path_t df{};
+    if (!pinCanBeAsked(*p15card, *info, id) || !pinObjectDf(*p15card, *info, id, df))
+        return SC_ERROR_INVALID_ARGUMENTS;
+
+    sc_pin_cmd_data data{};
+    data.cmd = SC_PIN_CMD_GET_INFO;
+    data.pin_type = info->auth_method;
+    data.pin_reference = info->attrs.pin.reference;
+
+    sc_card_t* card = p15card->card;
+    int rc = sc_lock(card);
+    if (rc != SC_SUCCESS)
+        return rc;
+    // The DF is selected for every PIN: never the one a PIN before it left.
+    rc = sc_select_file(card, &df, nullptr);
+    if (rc == SC_SUCCESS)
+        rc = sc_pin_cmd(card, &data);
+    sc_unlock(card);
+    if (rc != SC_SUCCESS)
+        return rc;
+
+    LibreSCRS::Plugin::Internal::PinCardFacts read;
+    if (data.pin1.tries_left >= 0)
+        read.retriesLeft = data.pin1.tries_left;
+    if (data.pin1.max_tries >= 0)
+        read.retriesMax = data.pin1.max_tries;
+    read.transport = (data.pin1.logged_in & SC_PIN_STATE_NEEDS_CHANGE) != 0;
+    read.blocked = read.retriesLeft == 0;
+    *facts = read;
+    return SC_SUCCESS;
+}
+
+/// @brief Asks the card for the state of every PIN of @ref pinTableOf over
+///        @p card, through @p readFn, and gives one outcome per row, in the
+///        rows' order.
+///
+/// Nothing is asked, and the result is empty, unless the family row of
+/// @p driverShortName says the state of its PINs is read from the card's own
+/// objects and @p stateReadAllowed says this run may read them. An object
+/// the card cannot be asked about -- not a PIN, a reference that is not one
+/// byte, no DF to be asked in -- is Failed without a call and the reads go
+/// on. The first read the card fails ends them: the PINs after it are Failed
+/// unasked. A PIN the card says is not active is Inactive and ends nothing.
+///
+/// Non-member seam (same rationale as @ref buildPinStatusEntries): a test
+/// injects @p readFn and counts its calls.
+std::vector<PinStateOutcome> readPinStates(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                           const char* driverShortName, bool stateReadAllowed, ReadPinStateFn readFn)
+{
+    namespace Internal = LibreSCRS::Plugin::Internal;
+
+    std::vector<PinStateOutcome> outcomes;
+    if (!readsStateFromCard(driverShortName) || !stateReadAllowed || readFn == nullptr)
+        return outcomes;
+
+    const auto pins = pinTableOf(card, pinObjs, pinCount);
+    outcomes.resize(pins.size());
+    bool cardFailed = false;
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+        PinStateOutcome& outcome = outcomes[i];
+        outcome.kind = PinStateOutcome::Kind::Failed;
+        const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(pins[i].object->data);
+        if (cardFailed || !pinCanBeAsked(card, *info, pins[i].id))
+            continue;
+        Internal::PinCardFacts facts;
+        const int rc = readFn(&card, pins[i].object, pins[i].id, &facts);
+        if (rc == SC_SUCCESS) {
+            outcome.kind = PinStateOutcome::Kind::Read;
+            outcome.facts = std::move(facts);
+        } else if (rc == SC_ERROR_REF_DATA_NOT_USABLE) {
+            outcome.kind = PinStateOutcome::Kind::Inactive;
+        } else {
+            cardFailed = true;
+        }
+    }
+    return outcomes;
+}
+
 /// @brief Builds lifecycle-classified PIN entries from parsed PKCS#15 auth
 ///        objects via the shared derivation engine.
 ///
 /// Non-member seam so unit tests can drive it with synthetic sc_pkcs15
 /// objects (the test target compiles this translation unit directly).
-/// Reads ONLY the already-parsed structures — no card I/O — so calling it
-/// from getPINList preserves the non-consumption invariant.
+/// Reads ONLY the already-parsed structures and @p states — no card I/O — so
+/// calling it from getPINList preserves the non-consumption invariant.
 ///
 /// Each entry is named by its row of @ref pinTableOf over @p card, and lists
 /// in @c protects the keys of @p keys (the key table's) published with that
 /// same id.
+///
+/// @param states  What the card said about each row (@ref readPinStates), or
+///                empty when it was not asked: every PIN then derives from
+///                its directory object alone. A PIN that was read derives
+///                from the card's answer, and in transport mode offers
+///                neither a change nor leaving that mode: the commands for
+///                them are not the library's. A PIN whose read failed
+///                derives as not read, without the counter of its directory
+///                object. A PIN that is not active is left out.
 std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
                                                                      sc_pkcs15_object_t* const* pinObjs, int pinCount,
                                                                      const char* driverShortName,
-                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys)
+                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys,
+                                                                     std::span<const PinStateOutcome> states)
 {
     namespace Internal = LibreSCRS::Plugin::Internal;
+    using Kind = PinStateOutcome::Kind;
 
     std::vector<LibreSCRS::Plugin::PinStatusEntry> result;
     if (!pinObjs || pinCount <= 0)
@@ -1269,14 +1531,33 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
     // needs-change signal is a bit test: drivers OR
     // SC_PIN_STATE_NEEDS_CHANGE onto the logged state.
     const auto pins = pinTableOf(card, pinObjs, pinCount);
+    const auto stateOf = [&](std::size_t i) { return i < states.size() ? states[i].kind : Kind::NotAsked; };
     std::vector<Internal::PinEvidence> evidence;
     std::vector<const sc_pkcs15_auth_info_t*> infos; // aligned with evidence
     evidence.reserve(pins.size());
     infos.reserve(pins.size());
-    for (const auto& pin : pins) {
+    for (std::size_t i = 0; i < pins.size(); ++i) {
+        const auto& pin = pins[i];
         const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(pin.object->data);
         evidence.push_back(LibreSCRS::OpenSc::authEvidence(*pin.object, *info, pin.id));
         infos.push_back(info);
+        Internal::PinEvidence& ev = evidence.back();
+        switch (stateOf(i)) {
+        case Kind::Read:
+            ev.cardConsulted = true;
+            ev.card = states[i].facts;
+            break;
+        case Kind::Failed:
+            // Asked for and not read: what the directory object holds about
+            // the state is not put in the card's place.
+            ev.cardConsulted = true;
+            ev.blocked = false;
+            ev.needsChangeSignal = false;
+            break;
+        case Kind::Inactive:
+        case Kind::NotAsked:
+            break;
+        }
     }
 
     // Pass 2: the AODF authId protection chain, resolved by the engine's own rule.
@@ -1285,10 +1566,17 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
     const Internal::FamilyQuirks* quirks = Internal::findFamilyQuirks(familyFromDriverShortName(driverShortName));
 
     for (std::size_t i = 0; i < evidence.size(); ++i) {
+        const Kind state = stateOf(i);
+        if (state == Kind::Inactive)
+            continue;
         auto entry = Internal::derivePinStatus(evidence[i], evidence, quirks);
+        if (state == Kind::Read && entry.state == LibreSCRS::Plugin::PinState::Transport) {
+            entry.canChange = false;
+            entry.activatable = false;
+        }
         // Caller-populated counters/lengths (outside the engine's remit).
         const sc_pkcs15_auth_info_t* info = infos[i];
-        if (info->tries_left >= 0)
+        if (state == Kind::NotAsked && info->tries_left >= 0)
             entry.retriesLeft = info->tries_left;
         if (info->attrs.pin.min_length > 0)
             entry.minLength = info->attrs.pin.min_length;
@@ -1301,6 +1589,135 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
         result.push_back(std::move(entry));
     }
     return result;
+}
+
+/// @brief @ref buildPinStatusEntries for a card that was not asked about its
+///        PINs: every entry derives from its directory object alone.
+std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
+                                                                     sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                                                     const char* driverShortName,
+                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys)
+{
+    return buildPinStatusEntries(card, pinObjs, pinCount, driverShortName, keys, std::span<const PinStateOutcome>{});
+}
+
+namespace {
+
+/// The DF the card holds the object of the key @p info describes in: the
+/// path its directory record carries, when that is the root and one DF below
+/// it, with no application identifier -- the one shape read from a card, in
+/// which the record names the DF and the path is taken whole -- and the
+/// application's DF for a record without a path. False for a record that
+/// names its place any other way, a longer path among them, and for one
+/// without a path on a card that gave no application DF: where such a key
+/// lives is not known, and the card is not searched for it.
+bool keyObjectDf(const sc_pkcs15_card_t& card, const sc_pkcs15_prkey_info_t& info, sc_path_t& df) noexcept
+{
+    if (info.path.aid.len > 0)
+        return false;
+    if (info.path.len == 0) {
+        if (card.file_app == nullptr)
+            return false;
+        df = card.file_app->path;
+        return true;
+    }
+    const sc_path_t* root = sc_get_mf_path();
+    if (info.path.type != SC_PATH_TYPE_PATH || info.path.len != root->len + 2 ||
+        !std::equal(root->value, root->value + root->len, info.path.value))
+        return false;
+    df = info.path;
+    return true;
+}
+
+} // namespace
+
+/// @brief Reads the life cycle status of one key from the card without
+///        using the key, through the control call of the card's driver. The
+///        production @ref ReadKeyStateFn.
+///
+/// The driver selects @p df and reads the control parameters of the key
+/// object under one card lock. The values of the status byte are the
+/// driver's (SC_SRBEID2_LCS_*, in the header that declares the call).
+///
+/// @return SC_SUCCESS, or the driver's error: SC_ERROR_NOT_SUPPORTED from a
+///         driver that has no such call.
+int readKeyStateFromCard(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle)
+{
+    if (card == nullptr || lifeCycle == nullptr)
+        return SC_ERROR_INVALID_ARGUMENTS;
+    sc_cardctl_srbeid2_key_life_cycle_t query{};
+    query.path = df;
+    query.key_reference = keyReference;
+    query.life_cycle = -1;
+    const int rc = sc_card_ctl(card, SC_CARDCTL_SRBEID2_GET_KEY_LIFE_CYCLE, &query);
+    if (rc != SC_SUCCESS)
+        return rc;
+    *lifeCycle = query.life_cycle;
+    return SC_SUCCESS;
+}
+
+std::vector<LibreSCRS::Plugin::KeyData> readKeysOf(OpenSCSession& session, const KeyTableSources& sources)
+{
+    namespace Internal = LibreSCRS::Plugin::Internal;
+
+    const auto build = keyTableOf(session, sources);
+    auto keys = build.table.keys;
+    if (!readsStateFromCard(driverShortNameOf(session.card)) || !session.stateReadAllowed ||
+        sources.readKeyState == nullptr || session.card == nullptr || session.p15card == nullptr)
+        return keys;
+
+    for (std::size_t i = 0; i < keys.size() && i < build.keyObjects.size(); ++i) {
+        const sc_pkcs15_object_t* object = build.keyObjects[i];
+        const auto* info = object ? static_cast<const sc_pkcs15_prkey_info_t*>(object->data) : nullptr;
+        // Not asked about, and ending nothing: an object that is not a key
+        // of the card's own numbering, or has no DF to be asked in.
+        sc_path_t df{};
+        if (info == nullptr || info->key_reference < 0x01 || info->key_reference > 0x7F ||
+            !keyObjectDf(*session.p15card, *info, df))
+            continue;
+        int lifeCycle = -1;
+        // The first read the card fails ends them: the keys after it stay
+        // as the table describes them.
+        if (sources.readKeyState(session.card, df, static_cast<unsigned int>(info->key_reference), &lifeCycle) !=
+            SC_SUCCESS)
+            break;
+        auto& key = keys[i];
+        if (lifeCycle == SC_SRBEID2_LCS_DEACTIVATED) {
+            // It waits for its activation step, which this plugin has no
+            // command for: activatable stays false.
+            key.activationPending = true;
+        } else if (lifeCycle == SC_SRBEID2_LCS_INITIALISATION || lifeCycle == SC_SRBEID2_LCS_TERMINATED) {
+            // The card refuses every use of such a key.
+            key.canSign = false;
+            key.canDecipher = false;
+            key.canDerive = false;
+            key.canSignPss = false;
+        }
+    }
+    return keys;
+}
+
+std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListOf(OpenSCSession& session, const KeyTableSources& sources)
+{
+    if (session.p15card == nullptr)
+        return {};
+    auto pinObjsAll = allObjectsOfType(session.p15card, SC_PKCS15_TYPE_AUTH_PIN);
+    sc_pkcs15_object_t** pinObjs = pinObjsAll.data();
+    const int pinCount = static_cast<int>(pinObjsAll.size());
+    if (pinCount <= 0)
+        return {};
+
+    // No PIN is presented and no retry is consumed: the entries come from
+    // the AODF data OpenSC already parsed, and the keys each PIN protects
+    // from the key table, which selects and reads files on its first use in
+    // a session.
+    const char* driverShortName = driverShortNameOf(session.card);
+    const auto keys = keyTableOf(session, sources).table.keys;
+    // On the row that reads PIN state from the card's own objects, and where
+    // this run may: still no PIN presented.
+    const auto states = readPinStates(*session.p15card, pinObjs, pinCount, driverShortName, session.stateReadAllowed,
+                                      sources.readPinState);
+    return buildPinStatusEntries(*session.p15card, pinObjs, pinCount, driverShortName, keys, states);
 }
 
 /// @brief The one PIN object among @p pinObjs that @p id names -- by the ids
@@ -1323,14 +1740,6 @@ sc_pkcs15_object_t* pinObjectFor(const sc_pkcs15_card_t& card, sc_pkcs15_object_
     return found;
 }
 
-/// @brief Signature of the libopensc PIN-change entry point
-///        (@c sc_pkcs15_change_pin) as consumed by the change-dispatch seam.
-using ChangePinFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const unsigned char*, std::size_t,
-                            const unsigned char*, std::size_t);
-/// @brief Signature of the post-change counter refresh
-///        (@c sc_pkcs15_get_pin_info) as consumed by the change-dispatch seam.
-using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
-
 /// @brief Change-dispatch seam: finds the PIN object @p pin names among the
 ///        enumerated AUTH_PIN objects (@ref pinObjectFor) and dispatches the
 ///        change to it through the injected driver entry points.
@@ -1338,13 +1747,23 @@ using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
 /// Non-member seam (same rationale as @ref buildPinStatusEntries): the unit
 /// tests compile this translation unit directly and drive it with
 /// synthetic sc_pkcs15 objects plus fake driver functions, so the
-/// addressed-object contract is asserted without any card I/O. Production
-/// callers pass @c sc_pkcs15_change_pin / @c sc_pkcs15_get_pin_info.
+/// addressed-object contract is asserted without any card I/O.
+///
+/// The counter of the result comes from one of two places. Without a state
+/// read (@p readStateFn is nullptr) @p refreshFn refreshes the directory
+/// object and the counter is read from it. With one -- a row whose PIN state
+/// is read from the card's own objects -- @p refreshFn is never called:
+/// @p readStateFn is asked when @p stateReadAllowed says this run may read,
+/// and its answer is the counter only when it succeeded; otherwise the
+/// counter is what the change itself left in the directory object.
+///
+/// @param refreshFn  Used only without a state read; may then not be nullptr.
 LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* pinObjs,
                                                    int pinCount, const LibreSCRS::Plugin::PinId& pin,
                                                    const LibreSCRS::Secure::String& oldPin,
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
-                                                   RefreshPinInfoFn refreshFn)
+                                                   RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn,
+                                                   bool stateReadAllowed)
 {
     static_assert(LibreSCRS::Auth::SecretParameter<decltype(oldPin)>,
                   "changePIN oldPin parameter must be Secure::String const&");
@@ -1379,15 +1798,39 @@ LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc
     const int rc = changeFn(p15card, target, reinterpret_cast<const unsigned char*>(oldView.data()), oldView.size(),
                             reinterpret_cast<const unsigned char*>(newView.data()), newView.size());
 
-    // Refresh tries_left from card (change may not update auth_info on all
-    // drivers).
-    refreshFn(p15card, target);
     const auto* authInfo = static_cast<const sc_pkcs15_auth_info_t*>(target->data);
-    if (authInfo->tries_left >= 0)
-        result.retriesLeft = authInfo->tries_left;
-    result.blocked = (authInfo->tries_left == 0);
+    std::optional<LibreSCRS::Plugin::Internal::PinCardFacts> read;
+    if (readStateFn == nullptr) {
+        // Refresh tries_left from card (change may not update auth_info on all
+        // drivers).
+        refreshFn(p15card, target);
+    } else if (stateReadAllowed && pinCanBeAsked(*p15card, *authInfo, pin)) {
+        LibreSCRS::Plugin::Internal::PinCardFacts facts;
+        if (readStateFn(p15card, target, pin, &facts) == SC_SUCCESS)
+            read = std::move(facts);
+    }
+    if (read.has_value()) {
+        result.retriesLeft = read->retriesLeft;
+        result.blocked = read->blocked;
+    } else {
+        if (authInfo->tries_left >= 0)
+            result.retriesLeft = authInfo->tries_left;
+        result.blocked = (authInfo->tries_left == 0);
+    }
     result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, rc == 0);
     return result;
+}
+
+/// @brief @ref changePinWithSelector without a state read: the counter is
+///        refreshed through @p refreshFn. Production callers pass
+///        @c sc_pkcs15_change_pin / @c sc_pkcs15_get_pin_info.
+LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* pinObjs,
+                                                   int pinCount, const LibreSCRS::Plugin::PinId& pin,
+                                                   const LibreSCRS::Secure::String& oldPin,
+                                                   const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
+                                                   RefreshPinInfoFn refreshFn)
+{
+    return changePinWithSelector(p15card, pinObjs, pinCount, pin, oldPin, newPin, changeFn, refreshFn, nullptr, false);
 }
 
 } // namespace LibreSCRS::OpenSc
@@ -1792,12 +2235,12 @@ public:
         auto s = pinnedSession(cardSession);
         if (!s)
             return result;
-        (void)LibreSCRS::OpenSc::runUnderChannel(cardSession, *s, LibreSCRS::CancelToken{},
-                                                 [&](OpenSCSession& session) {
-                                                     if (!session.p15card)
-                                                         return;
-                                                     result = LibreSCRS::OpenSc::keyTableOf(session).table.keys;
-                                                 });
+        (void)LibreSCRS::OpenSc::runUnderChannel(
+            cardSession, *s, LibreSCRS::CancelToken{}, [&](OpenSCSession& session) {
+                if (!session.p15card)
+                    return;
+                result = LibreSCRS::OpenSc::readKeysOf(session, LibreSCRS::OpenSc::keyTableSourcesOf(session.p15card));
+            });
         return result;
     }
 
@@ -1817,21 +2260,9 @@ public:
         // is the only representable outcome on this surface.)
         (void)LibreSCRS::OpenSc::runUnderChannel(
             cardSession, *s, LibreSCRS::CancelToken{}, [&](OpenSCSession& session) {
-                auto pinObjsAll = LibreSCRS::OpenSc::allObjectsOfType(session.p15card, SC_PKCS15_TYPE_AUTH_PIN);
-                sc_pkcs15_object_t** pinObjs = pinObjsAll.data();
-                int pinCount = static_cast<int>(pinObjsAll.size());
-                if (pinCount <= 0)
+                if (!session.p15card)
                     return;
-
-                // No PIN is presented and no retry is consumed: the entries
-                // come from the AODF data OpenSC already parsed, and the keys
-                // each PIN protects from the key table, which selects and
-                // reads files on its first use in a session.
-                const char* driverShortName =
-                    (session.card && session.card->driver) ? session.card->driver->short_name : nullptr;
-                const auto keys = LibreSCRS::OpenSc::keyTableOf(session).table.keys;
-                result = LibreSCRS::OpenSc::buildPinStatusEntries(*session.p15card, pinObjs, pinCount, driverShortName,
-                                                                  keys);
+                result = LibreSCRS::OpenSc::pinListOf(session, LibreSCRS::OpenSc::keyTableSourcesOf(session.p15card));
             });
         return result;
     }
@@ -1860,8 +2291,18 @@ public:
                 if (count <= 0)
                     return; // maps to PluginError below
 
-                result = LibreSCRS::OpenSc::changePinWithSelector(session.p15card, pinObjs, count, pin, oldPin, newPin,
-                                                                  &sc_pkcs15_change_pin, &sc_pkcs15_get_pin_info);
+                if (LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(session.card))) {
+                    // The library's refresh would send the driver's state
+                    // query whatever this run allows: the counter is read by
+                    // the plugin's own state read, or not at all.
+                    result = LibreSCRS::OpenSc::changePinWithSelector(
+                        session.p15card, pinObjs, count, pin, oldPin, newPin, &sc_pkcs15_change_pin, nullptr,
+                        &LibreSCRS::OpenSc::readPinStateFromCard, session.stateReadAllowed);
+                } else {
+                    result =
+                        LibreSCRS::OpenSc::changePinWithSelector(session.p15card, pinObjs, count, pin, oldPin, newPin,
+                                                                 &sc_pkcs15_change_pin, &sc_pkcs15_get_pin_info);
+                }
                 completed = true;
             });
         if (run.activationFailed) {

@@ -108,6 +108,47 @@ Notable user-visible changes per release. Format follows
   scripted card only. A session under secure messaging is not read this way.
   Every other card behaves as before: same commands, same published records.
 
+- **The OpenSC plugin reads the state of PINs and keys of the second applet
+  suite from the card.** Where the bundled OpenSC binds a card through its
+  `srbeid2` driver, the plugin asks that driver what the card's own objects
+  say, on every call and without presenting a PIN:
+  - `getPINList` publishes `PinStatusEntry::state` (transport mode and
+    blocked included), `retriesLeft` and `retriesMax` as the card gives
+    them. A counter the card did not give stays empty, and a PIN whose read
+    failed is published as not read, without the counter of its directory
+    record. The first read the card fails ends the reads of that call.
+  - `KeyData::activationPending` is `true` for a key the card reports as
+    deactivated. `KeyData::activatable` stays `false`: this plugin has no
+    command for the activation step, and for the same reason a PIN in
+    transport mode is offered neither `canChange` nor `activatable`. A key
+    the card reports as still being initialised, or as terminated, is
+    offered for no operation.
+  - A PIN object the card reports as not active is left out of the PIN
+    list, and a key that names it has `KeyProtection::Unknown` -- through
+    this plugin as through the PKCS#15 plugin.
+  - Under secure messaging the plugin reads none of this and publishes the
+    state the card's directory records give: no try counter read from the
+    card, and no key state. The state query of the generic command path is
+    never sent to such a card.
+
+  What the plugin does not publish for this suite stays empty or unknown:
+  `usesLeft`, `usesMax`, `unblocksLeft`, `unblockedBy` and `recovery`.
+
+  Where this applies: the driver recognises a card by its contactless ATR, and
+  a contactless session runs under secure messaging, where nothing is read.
+  The card these objects were measured on gives, on contact, an ATR the driver
+  does not list. Without an OpenSC configuration entry that assigns that ATR
+  to the driver, the plugin declines the card on contact and publishes nothing
+  for it; the PKCS#15 plugin is the one that reads it there. The reads through
+  the driver have run against a scripted card, and against the test card on
+  contact through an OpenSC configuration entry that assigns its ATR to the
+  driver and is not shipped. For every other card the plugin is unchanged: a
+  scripted characterization of those rows holds the commands the plugin sends
+  and the records it publishes as they were before this change. The bundled
+  OpenSC under them moved to a newer upstream commit in this release (see
+  "Changed"), and those cards have not been read on real hardware since that
+  move.
+
 - **`ParsedCertificate::isQualifiedESignature()`.** True when the certificate
   is a qualified certificate for electronic signatures in the sense of ETSI EN
   319 412-5: its QCStatements extension carries QcCompliance and a QcType that

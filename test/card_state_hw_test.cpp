@@ -32,6 +32,12 @@
 //     recognises the card. What the opensc plugin publishes is printed only.
 //   * records-only — any card: the records of both plugins are printed and
 //     nothing is claimed about their values.
+//   * both-plugins-agree — a card that both plugins serve and read without a
+//     secret: the records of both are printed, and for every PIN both publish
+//     and every key both name, the state they read from the card must be the
+//     same. SKIPs when the opensc plugin does not serve the card. Which
+//     OpenSC driver takes the card is OpenSC's decision and follows its
+//     configuration (OPENSC_CONF), which this test neither sets nor reads.
 // Optional: LIBRESCRS_TEST_READER (exact reader name; default: every reader).
 //
 // The judges are plain functions over what was read, so the suite
@@ -60,6 +66,7 @@
 #include <expected>
 #include <filesystem>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -100,11 +107,13 @@ using LibreSCRS::TestSupport::HwReaderRig::text;
 constexpr std::string_view kModeVariable = "LIBRESCRS_HW_CARD_STATE";
 constexpr std::string_view kModeTransport = "transport-pin-and-deactivated-key";
 constexpr std::string_view kModeRecords = "records-only";
+constexpr std::string_view kModeAgree = "both-plugins-agree";
 
 // The plugins read, in this order. The first is the one the transport mode
 // judges.
 constexpr std::string_view kJudgedPlugin = "pkcs15";
-constexpr std::array<std::string_view, 2> kPluginIds = {kJudgedPlugin, "opensc"};
+constexpr std::string_view kOtherPlugin = "opensc";
+constexpr std::array<std::string_view, 2> kPluginIds = {kJudgedPlugin, kOtherPlugin};
 
 // One plugin's claim on one card.
 struct Claim
@@ -365,6 +374,69 @@ Findings judgeTransportPinAndDeactivatedKey(const Reading& r)
     return out;
 }
 
+// What comparing the records of the two plugins about one card came to.
+struct Agreement
+{
+    Findings findings;
+    std::size_t pins = 0; ///< PINs both plugins publish.
+    std::size_t keys = 0; ///< Keys both plugins name.
+};
+
+bool offersNoOperation(const KeyData& k)
+{
+    return !k.canSign && !k.canDecipher && !k.canDerive && !k.canSignPss;
+}
+
+// What the pkcs15 plugin (@p judged) and the opensc plugin (@p other) read
+// from one card must be the same: for a PIN both publish, its state and its
+// tries; for a key both name, whether it waits for its activation, whether
+// any operation is offered with it at all, and whether its protection is
+// known. A state one of them did not read is not the state the other read.
+// Everything else in a record is the plugin's own: what it offers to do, the
+// counters only one of them publishes, the kind, the lengths. A PIN or a key
+// one plugin leaves out is not compared; the counts say how much was. A key
+// is named by its place in the list of @p judged, never by its identity.
+Agreement judgeAgreement(const Reading& judged, const Reading& other)
+{
+    Agreement out;
+    const auto through = [](const std::string& a, const std::string& b) {
+        return a + " through " + std::string{kJudgedPlugin} + " and " + b + " through " + std::string{kOtherPlugin};
+    };
+    for (const auto& a : judged.pinsFirst) {
+        const PinStatusEntry* b = pinById(other.pinsFirst, a.id);
+        if (b == nullptr)
+            continue;
+        ++out.pins;
+        const std::string pin = "PIN " + text(a.id) + ": ";
+        if (a.state != b->state) {
+            out.findings.push_back(pin + "state is " +
+                                   through(std::string{text(a.state)}, std::string{text(b->state)}));
+        }
+        if (a.retriesLeft != b->retriesLeft)
+            out.findings.push_back(pin + "retriesLeft is " + through(text(a.retriesLeft), text(b->retriesLeft)));
+        if (a.retriesMax != b->retriesMax)
+            out.findings.push_back(pin + "retriesMax is " + through(text(a.retriesMax), text(b->retriesMax)));
+    }
+    for (std::size_t i = 0; i < judged.keysFirst.size(); ++i) {
+        const auto& a = judged.keysFirst[i];
+        const auto found = std::ranges::find(other.keysFirst, a.id, &KeyData::id);
+        if (found == other.keysFirst.end())
+            continue;
+        const auto& b = *found;
+        ++out.keys;
+        const std::string key = "key[" + std::to_string(i) + "] ";
+        if (a.activationPending != b.activationPending) {
+            out.findings.push_back(key + "activationPending is " +
+                                   through(std::to_string(a.activationPending), std::to_string(b.activationPending)));
+        }
+        if (offersNoOperation(a) != offersNoOperation(b))
+            out.findings.push_back(key + "is offered an operation by one plugin only");
+        if ((a.protection == KeyProtection::Unknown) != (b.protection == KeyProtection::Unknown))
+            out.findings.push_back(key + "has an unknown protection through one plugin only");
+    }
+    return out;
+}
+
 // What the walk over the cards came to.
 struct Walk
 {
@@ -574,6 +646,57 @@ std::string onlyFinding(const Reading& r)
     return all;
 }
 
+// The transport card as the two plugins describe it, each key under an
+// identity of its own. The OpenSC plugin reads the state and the tries and
+// stops there: it offers no step out of the transport mode and no activation,
+// publishes no use or unblock counter and no recovery, names the signature
+// PIN as a user PIN and leaves the access number out. None of that is state.
+struct TwoDescriptions
+{
+    Reading judged;
+    Reading other;
+};
+
+TwoDescriptions transportCardThroughBothPlugins()
+{
+    TwoDescriptions out{transportCard(), transportCard()};
+    for (Reading* r : {&out.judged, &out.other}) {
+        for (std::size_t i = 0; i < r->keysFirst.size(); ++i)
+            r->keysFirst[i].id.bytes[0] = static_cast<std::uint8_t>(i + 1);
+        r->keysSecond = r->keysFirst;
+    }
+    out.judged.pinsFirst.push_back(entry(PinId{0x02, PinScope::Global, {}}, PinKind::Can, PinState::Operational, 10));
+
+    PinStatusEntry& sign = out.other.pinsFirst[0];
+    sign.kind = PinKind::UserPin;
+    sign.unblocksLeft.reset();
+    sign.activatable = false;
+    sign.canChange = false;
+    sign.unblockable = false;
+    sign.unblockedBy.reset();
+    sign.unblockStyle = UnblockStyle::Unknown;
+    sign.recovery = PinRecovery::Unknown;
+    sign.maxLength = 10;
+    PinStatusEntry& puk = out.other.pinsFirst[2];
+    puk.usesLeft.reset();
+    puk.usesMax.reset();
+    puk.recovery = PinRecovery::Unknown;
+    out.other.keysFirst[1].activatable = false;
+    return out;
+}
+
+// The one finding the agreement judge has; that it is the only one is claimed
+// here.
+std::string onlyDisagreement(const TwoDescriptions& d)
+{
+    const auto agreement = judgeAgreement(d.judged, d.other);
+    std::string all;
+    for (const auto& f : agreement.findings)
+        all += f + " | ";
+    EXPECT_EQ(agreement.findings.size(), 1U) << all;
+    return all;
+}
+
 } // namespace
 
 TEST_F(CardStateHw, TransportPinAndDeactivatedKey)
@@ -614,6 +737,52 @@ TEST_F(CardStateHw, RecordsOnly)
         GTEST_SKIP() << busyReason(walk);
     if (walk.read == 0)
         GTEST_SKIP() << "no reader holds a card that the pkcs15 or the opensc plugin serves";
+}
+
+TEST_F(CardStateHw, BothPluginsAgree)
+{
+    requireMode(kModeAgree);
+    if (IsSkipped())
+        return;
+    // Per reader: what each plugin read from its card.
+    struct Pair
+    {
+        std::optional<Reading> judged;
+        std::optional<Reading> other;
+    };
+    std::map<std::string, Pair> cards;
+    const Walk walk = forEachClaim([&](const Claim& claim, const Reading& r) {
+        (claim.pluginId == kJudgedPlugin ? cards[claim.reader].judged : cards[claim.reader].other) = r;
+    });
+    if (HasFailure())
+        return;
+    if (!walk.asksSecret.empty())
+        GTEST_SKIP() << asksSecretReason(walk);
+    // A busy reader took one of the two readings away, or the closing listing.
+    if (!walk.busy.empty())
+        GTEST_SKIP() << busyReason(walk);
+    if (walk.read == 0)
+        GTEST_SKIP() << "no reader holds a card that the pkcs15 or the opensc plugin serves";
+
+    std::size_t compared = 0;
+    for (const auto& [reader, pair] : cards) {
+        if (!pair.judged || !pair.other)
+            continue;
+        ++compared;
+        SCOPED_TRACE("reader=" + reader + " both plugins");
+        const Agreement agreement = judgeAgreement(*pair.judged, *pair.other);
+        std::cout << "[card-state] reader=\"" << reader << "\" agreement pinsCompared=" << agreement.pins
+                  << " keysCompared=" << agreement.keys << " disagreements=" << agreement.findings.size() << "\n";
+        report(agreement.findings);
+        // An agreement about nothing is not one.
+        EXPECT_GT(agreement.pins, 0U) << "the two plugins publish no PIN in common";
+        EXPECT_GT(agreement.keys, 0U) << "the two plugins name no key in common";
+    }
+    if (compared != 0)
+        return;
+    if (!walk.judgedPlugin)
+        GTEST_SKIP() << "the pkcs15 plugin did not claim the card";
+    GTEST_SKIP() << "the OpenSC plugin did not claim the card";
 }
 
 TEST(CardStateJudge, TransportCardHolds)
@@ -754,4 +923,88 @@ TEST(CardStateJudge, ClosingListingIsHeldToTheFirst)
     closing.pop_back();
     EXPECT_TRUE(
         mentions(judgeCounters(r.pinsFirst, closing, kClosingListing).findings, "vanished from the closing listing"));
+}
+
+TEST(CardStateJudge, PluginsThatAgreeHaveNoFinding)
+{
+    // What differs between the two descriptions here is an offer, a counter
+    // one plugin does not publish, the kind, a length, and the access number
+    // only one of them lists. The state, the tries and the keys are the same.
+    const TwoDescriptions d = transportCardThroughBothPlugins();
+    const auto agreement = judgeAgreement(d.judged, d.other);
+    EXPECT_TRUE(agreement.findings.empty()) << agreement.findings.front();
+    EXPECT_EQ(agreement.pins, 3U);
+    EXPECT_EQ(agreement.keys, 2U);
+}
+
+TEST(CardStateJudge, ADifferentStateIsFound)
+{
+    TwoDescriptions d = transportCardThroughBothPlugins();
+    d.other.pinsFirst[0].state = PinState::Operational;
+    EXPECT_NE(onlyDisagreement(d).find("state is Transport through pkcs15 and Operational through opensc"),
+              std::string::npos);
+
+    // A state one plugin did not read is not the state the other read.
+    TwoDescriptions unread = transportCardThroughBothPlugins();
+    unread.other.pinsFirst[1].state = PinState::Unknown;
+    EXPECT_NE(onlyDisagreement(unread).find("state is Operational through pkcs15 and Unknown through opensc"),
+              std::string::npos);
+}
+
+TEST(CardStateJudge, ADifferentRetryCounterIsFound)
+{
+    TwoDescriptions left = transportCardThroughBothPlugins();
+    left.other.pinsFirst[0].retriesLeft = 2;
+    EXPECT_NE(onlyDisagreement(left).find("retriesLeft is 3 through pkcs15 and 2 through opensc"), std::string::npos);
+
+    TwoDescriptions max = transportCardThroughBothPlugins();
+    max.other.pinsFirst[2].retriesMax = 3;
+    EXPECT_NE(onlyDisagreement(max).find("retriesMax is 5 through pkcs15 and 3 through opensc"), std::string::npos);
+
+    TwoDescriptions absent = transportCardThroughBothPlugins();
+    absent.other.pinsFirst[1].retriesLeft.reset();
+    EXPECT_NE(onlyDisagreement(absent).find("retriesLeft is 3 through pkcs15 and - through opensc"), std::string::npos);
+}
+
+TEST(CardStateJudge, ADifferentKeyStateIsFound)
+{
+    TwoDescriptions pending = transportCardThroughBothPlugins();
+    pending.other.keysFirst[1].activationPending = false;
+    EXPECT_NE(onlyDisagreement(pending).find("key[1] activationPending is 1 through pkcs15 and 0 through opensc"),
+              std::string::npos);
+
+    // A key one plugin offers an operation with and the other none.
+    TwoDescriptions offered = transportCardThroughBothPlugins();
+    offered.judged.keysFirst[0].canSign = true;
+    EXPECT_NE(onlyDisagreement(offered).find("key[0] is offered an operation by one plugin only"), std::string::npos);
+
+    // Which operation is the plugin's own; that there is one is not.
+    TwoDescriptions both = transportCardThroughBothPlugins();
+    both.judged.keysFirst[0].canSign = true;
+    both.other.keysFirst[0].canDerive = true;
+    EXPECT_TRUE(judgeAgreement(both.judged, both.other).findings.empty());
+
+    TwoDescriptions unprotected = transportCardThroughBothPlugins();
+    unprotected.other.keysFirst[0].protection = KeyProtection::Pin;
+    EXPECT_NE(onlyDisagreement(unprotected).find("key[0] has an unknown protection through one plugin only"),
+              std::string::npos);
+}
+
+TEST(CardStateJudge, WhatOnePluginLeavesOutIsNotCompared)
+{
+    // A PIN or a key that one plugin does not publish is no disagreement, and
+    // it is not counted as compared either: a caller that needs a comparison
+    // reads the counts.
+    TwoDescriptions d = transportCardThroughBothPlugins();
+    d.other.pinsFirst.erase(d.other.pinsFirst.begin());
+    d.other.keysFirst.pop_back();
+    const auto agreement = judgeAgreement(d.judged, d.other);
+    EXPECT_TRUE(agreement.findings.empty()) << agreement.findings.front();
+    EXPECT_EQ(agreement.pins, 2U);
+    EXPECT_EQ(agreement.keys, 1U);
+
+    const auto nothing = judgeAgreement(d.judged, Reading{});
+    EXPECT_TRUE(nothing.findings.empty());
+    EXPECT_EQ(nothing.pins, 0U);
+    EXPECT_EQ(nothing.keys, 0U);
 }

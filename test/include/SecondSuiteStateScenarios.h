@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// SPDX-FileCopyrightText: 2026 hirashix0
+
+/// @file
+/// @brief One table of card states of the second applet suite, and what a
+///        plugin publishes for each.
+///
+/// Two plugins read such a card: the pkcs15 plugin, with the project's own
+/// PKCS#15 layer, and the opensc plugin, through the driver of the suite.
+/// For one card they must publish the same state of a PIN and of a key. The
+/// table here is the only place that says what that state is; the tests of
+/// both plugins read it, and judge what their plugin answered with the two
+/// functions at the end of this file. An expectation changed here changes
+/// what both tests ask for.
+
+#pragma once
+
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
+
+#include "ScriptedSdoCard.h"
+#include "ec_test_key.h"
+#include "key_identity_helpers.h"
+
+#include <apdu.h>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <ostream>
+#include <string>
+#include <vector>
+
+namespace LibreSCRS::TestSupport {
+
+/// One record of a certificate directory: the certificate under the directory
+/// id @p id, in the file @p file of the root. Its path is the SEQUENCE a Path
+/// is; OpenSC lists no certificate from a record that leaves it out.
+inline std::vector<std::uint8_t> certificateRecordWithPathSequence(std::uint8_t id, std::uint16_t file)
+{
+    const std::vector<std::uint8_t> path = {0x3F, 0x00, static_cast<std::uint8_t>(file >> 8),
+                                            static_cast<std::uint8_t>(file & 0xFF)};
+    return derTlv(0x30, joined({derTlv(0x30, {0x0C, 0x04, 0x43, 0x65, 0x72, 0x74}), derTlv(0x30, derTlv(0x04, {id})),
+                                derTlv(0xA1, derTlv(0x30, derTlv(0x30, derTlv(0x04, path))))}));
+}
+
+/// The key the certificate of the signature key of
+/// @ref secondSuiteCardWithCertificates certifies. Made for tests.
+inline const EcTestKey& secondSuiteSignatureCertificateKey()
+{
+    static const EcTestKey key = makeEcTestKey("P-384");
+    return key;
+}
+
+/// The key the certificate of the application's key of that card certifies.
+/// Made for tests.
+inline const EcTestKey& secondSuiteApplicationCertificateKey()
+{
+    static const EcTestKey key = makeEcTestKey("P-384");
+    return key;
+}
+
+/// The measured card with a certificate for each of its two keys, which it
+/// does not carry: a key the card names no public key for is described only
+/// through its certificate.
+inline ScriptedSdoCard secondSuiteCardWithCertificates()
+{
+    const EcTestKey& signing = secondSuiteSignatureCertificateKey();
+    const EcTestKey& application = secondSuiteApplicationCertificateKey();
+    constexpr std::uint16_t odf = 0x5031, cdf = 0x4404, signingFile = 0xC146, applicationFile = 0xC147;
+
+    ScriptedSdoCard card = measuredShapeBCard();
+    card.parentOf[cdf] = card.applicationDf;
+    card.parentOf[signingFile] = ScriptedSdoCard::kMf;
+    card.parentOf[applicationFile] = ScriptedSdoCard::kMf;
+    card.files[odf] = joined({card.files[odf], {0xA4, 0x06, 0x30, 0x04, 0x04, 0x02, 0x44, 0x04}});
+    card.files[cdf] = joined({certificateRecordWithPathSequence(0x46, signingFile),
+                              certificateRecordWithPathSequence(0x47, applicationFile)});
+    card.files[signingFile] = signing.certDer;
+    card.files[applicationFile] = application.certDer;
+    return card;
+}
+
+/// The ids the three PINs of that card are published under: the user PIN and
+/// the unblocking code, of the whole card, and the signature PIN, of the
+/// signature DF. The card access number is not in the table: one plugin lists
+/// it and the other does not, and neither reads a state for it.
+inline const LibreSCRS::Plugin::PinId kScenarioUserPin{0x86, LibreSCRS::Plugin::PinScope::Global, {}};
+inline const LibreSCRS::Plugin::PinId kScenarioSignaturePin{0x92, LibreSCRS::Plugin::PinScope::Df, {0x0D, 0xF5}};
+inline const LibreSCRS::Plugin::PinId kScenarioUnblockingCode{0x93, LibreSCRS::Plugin::PinScope::Global, {}};
+
+/// The directory ids of the card's two keys: the signature key, under the
+/// signature PIN, and the key of the application, under the user PIN. They
+/// name the key in a failure message; a key is found by its identity.
+inline const std::vector<std::uint8_t> kScenarioSignatureKey{0x46};
+inline const std::vector<std::uint8_t> kScenarioApplicationKey{0x47};
+
+/// What both plugins publish for one PIN.
+struct PinExpectation
+{
+    LibreSCRS::Plugin::PinId id;
+    /// False: the PIN is not in the list at all, and nothing below is asked.
+    bool listed = true;
+    LibreSCRS::Plugin::PinState state = LibreSCRS::Plugin::PinState::Unknown;
+    std::optional<int> retriesLeft;
+    std::optional<int> retriesMax;
+    /// False for the one state in which the two plugins publish different
+    /// counters under the same state: a PIN whose uses ran out. One plugin
+    /// reports the tries the card still counts, the other reports none left;
+    /// both report it blocked.
+    bool retriesLeftIsTheSame = true;
+};
+
+/// What both plugins publish for one key.
+struct KeyExpectation
+{
+    /// Who the key is: the identity of the key its certificate certifies.
+    LibreSCRS::Plugin::KeyId id;
+    /// The directory id of its record, for a failure message only.
+    std::vector<std::uint8_t> cardId;
+    bool activationPending = false;
+    bool canSign = false;
+    bool canDecipher = false;
+    bool canDerive = false;
+    bool canSignPss = false;
+    /// True: the key names no PIN a plugin could present.
+    bool protectionUnknown = false;
+};
+
+/// A status word the card answers the query for the usage part of one PIN
+/// object with, in place of that part. It carries no data and changes nothing
+/// on the card.
+struct UsageRefusal
+{
+    std::uint8_t object = 0; ///< Second byte of the object's identifier.
+    std::uint16_t statusWord = 0;
+};
+
+/// One state of the card and what is published for it.
+struct StateScenario
+{
+    std::string name;
+    /// Turns the measured card with certificates into the state.
+    std::function<void(ScriptedSdoCard&)> change;
+    std::optional<UsageRefusal> usageRefusal;
+    std::vector<PinExpectation> pins;
+    std::vector<KeyExpectation> keys;
+};
+
+inline std::ostream& operator<<(std::ostream& out, const StateScenario& scenario)
+{
+    return out << scenario.name;
+}
+
+/// The card of @p scenario.
+inline ScriptedSdoCard cardOf(const StateScenario& scenario)
+{
+    ScriptedSdoCard card = secondSuiteCardWithCertificates();
+    if (scenario.change)
+        scenario.change(card);
+    return card;
+}
+
+/// What a rig answers in the card's place for @p scenario: the status word of
+/// its refusal for the usage query of that one object, nothing for any other
+/// command. Empty when the scenario refuses nothing. Every answer given is
+/// counted in @p answered: a scenario that refuses must be seen to have
+/// refused, or its state came about some other way.
+inline std::function<
+    std::optional<LibreSCRS::SmartCard::Internal::APDUResponse>(const LibreSCRS::SmartCard::Internal::APDUCommand&)>
+answeredInsteadIn(const StateScenario& scenario, std::shared_ptr<std::size_t> answered)
+{
+    if (!scenario.usageRefusal)
+        return {};
+    return [refusal = *scenario.usageRefusal,
+            answered = std::move(answered)](const LibreSCRS::SmartCard::Internal::APDUCommand& cmd)
+               -> std::optional<LibreSCRS::SmartCard::Internal::APDUResponse> {
+        const auto& q = cmd.data;
+        const bool usageQuery = cmd.ins == 0xCB && cmd.p1 == 0x3F && cmd.p2 == 0xFF && q.size() == 11 && q[0] == 0x4D &&
+                                q[4] == 0xBF && q[8] == 0x7F && q[9] == 0x41;
+        if (!usageQuery || q[6] != refusal.object)
+            return std::nullopt;
+        if (answered)
+            ++*answered;
+        return LibreSCRS::SmartCard::Internal::APDUResponse{
+            {}, static_cast<std::uint8_t>(refusal.statusWord >> 8), static_cast<std::uint8_t>(refusal.statusWord)};
+    };
+}
+
+/// The table. Every scenario lists all three PINs and both keys.
+inline const std::vector<StateScenario>& secondSuiteStateScenarios()
+{
+    using LibreSCRS::Plugin::PinState;
+    using Pins = std::vector<PinExpectation>;
+    using Keys = std::vector<KeyExpectation>;
+    constexpr std::uint8_t userPin = 0x86, signaturePin = 0x92;
+    constexpr std::uint8_t userPinObject = 0x06;
+
+    // The card as it was read: the signature PIN in transport mode, its key deactivated.
+    const PinExpectation user{kScenarioUserPin, true, PinState::Operational, 3, 3};
+    const PinExpectation signature{kScenarioSignaturePin, true, PinState::Transport, 3, 3};
+    const PinExpectation unblocking{kScenarioUnblockingCode, true, PinState::Operational, 5, 5};
+    const auto signatureKeyId = keyIdOf(secondSuiteSignatureCertificateKey().certDer);
+    const auto applicationKeyId = keyIdOf(secondSuiteApplicationCertificateKey().certDer);
+    const KeyExpectation signatureKey{signatureKeyId, kScenarioSignatureKey, true, true, false, false, false, false};
+    const KeyExpectation applicationKey{
+        applicationKeyId, kScenarioApplicationKey, false, true, false, false, false, false};
+
+    const auto signatureKeyWith = [&signatureKey](auto change) {
+        KeyExpectation key = signatureKey;
+        change(key);
+        return key;
+    };
+    const KeyExpectation activeSignatureKey = signatureKeyWith([](KeyExpectation& k) { k.activationPending = false; });
+    const KeyExpectation unusableSignatureKey = signatureKeyWith([](KeyExpectation& k) {
+        k.activationPending = false;
+        k.canSign = false;
+    });
+
+    static const std::vector<StateScenario> scenarios{
+        {"TheMeasuredState", {}, {}, Pins{user, signature, unblocking}, Keys{signatureKey, applicationKey}},
+        {"TheUserPinBlocked",
+         [](ScriptedSdoCard& card) { card.blockPin(userPin); },
+         {},
+         Pins{{kScenarioUserPin, true, PinState::Blocked, 0, 3}, signature, unblocking},
+         Keys{signatureKey, applicationKey}},
+        // No method of the card takes a PIN out of transport mode without presenting it: the field is set here.
+        {"TheSignaturePinOutOfTransportMode",
+         [](ScriptedSdoCard& card) { card.pin(signaturePin).transportAuthId = 0x00; },
+         {},
+         Pins{user, {kScenarioSignaturePin, true, PinState::Operational, 3, 3}, unblocking},
+         Keys{signatureKey, applicationKey}},
+        {"TheSignatureKeyActive",
+         [](ScriptedSdoCard& card) { card.setKeyLcs(0x05); },
+         {},
+         Pins{user, signature, unblocking},
+         Keys{activeSignatureKey, applicationKey}},
+        {"TheSignatureKeyWithoutALifeCycle",
+         [](ScriptedSdoCard& card) { card.setKeyLcs(std::nullopt); },
+         {},
+         Pins{user, signature, unblocking},
+         Keys{activeSignatureKey, applicationKey}},
+        {"TheSignatureKeyBeingInitialised",
+         [](ScriptedSdoCard& card) { card.setKeyLcs(0x03); },
+         {},
+         Pins{user, signature, unblocking},
+         Keys{unusableSignatureKey, applicationKey}},
+        {"TheSignatureKeyTerminated",
+         [](ScriptedSdoCard& card) { card.setKeyLcs(0x0F); },
+         {},
+         Pins{user, signature, unblocking},
+         Keys{unusableSignatureKey, applicationKey}},
+        {"TheSignaturePinBeingInitialised",
+         [](ScriptedSdoCard& card) { card.setPinLcs(signaturePin, 0x03); },
+         {},
+         Pins{user, {kScenarioSignaturePin, false, PinState::Unknown, {}, {}}, unblocking},
+         Keys{signatureKeyWith([](KeyExpectation& k) {
+                  k.protectionUnknown = true;
+                  k.canSign = false;
+              }),
+              applicationKey}},
+        {"TheUnblockingCodeWithoutUses",
+         [](ScriptedSdoCard& card) { card.exhaustPukUses(); },
+         {},
+         Pins{user, signature, {kScenarioUnblockingCode, true, PinState::Blocked, {}, 5, false}},
+         Keys{signatureKey, applicationKey}},
+        // The control part of the signature PIN names no tries left; its usage part says transport mode.
+        {"NoTriesCounterAndTransportMode",
+         [](ScriptedSdoCard& card) { card.pin(signaturePin).retriesLeft.reset(); },
+         {},
+         Pins{user, {kScenarioSignaturePin, true, PinState::Transport, {}, 3}, unblocking},
+         Keys{signatureKey, applicationKey}},
+        // The control part of the user PIN gives a maximum of no tries: published as the card gives it.
+        {"AMaximumOfNoTries",
+         [](ScriptedSdoCard& card) { card.pin(userPin).retriesMax = 0; },
+         {},
+         Pins{{kScenarioUserPin, true, PinState::Operational, 3, 0}, signature, unblocking},
+         Keys{signatureKey, applicationKey}},
+        // The user PIN has no tries left, and the card refuses the query for its usage part.
+        {"NoTriesLeftAndTheUsagePartRefused", [](ScriptedSdoCard& card) { card.blockPin(userPin); },
+         UsageRefusal{userPinObject, 0x6982},
+         Pins{{kScenarioUserPin, true, PinState::Blocked, 0, 3}, signature, unblocking},
+         Keys{signatureKey, applicationKey}},
+    };
+    return scenarios;
+}
+
+/// Judges the PIN list @p entries a plugin answered for @p scenario.
+inline void expectPinsOf(const StateScenario& scenario, const std::vector<LibreSCRS::Plugin::PinStatusEntry>& entries)
+{
+    for (const PinExpectation& expected : scenario.pins) {
+        SCOPED_TRACE("PIN reference " + std::to_string(expected.id.reference));
+        const auto named = [&](const LibreSCRS::Plugin::PinStatusEntry& e) { return e.id == expected.id; };
+        const auto at = std::find_if(entries.begin(), entries.end(), named);
+        if (!expected.listed) {
+            EXPECT_EQ(at, entries.end()) << "the PIN is listed";
+            continue;
+        }
+        ASSERT_NE(at, entries.end()) << "the PIN is not listed";
+        EXPECT_EQ(std::count_if(entries.begin(), entries.end(), named), 1) << "the id names more than one entry";
+        EXPECT_EQ(at->state, expected.state);
+        if (expected.retriesLeftIsTheSame) {
+            EXPECT_EQ(at->retriesLeft, expected.retriesLeft);
+        }
+        EXPECT_EQ(at->retriesMax, expected.retriesMax);
+    }
+}
+
+/// Judges the keys @p keys a plugin answered for @p scenario.
+inline void expectKeysOf(const StateScenario& scenario, const std::vector<LibreSCRS::Plugin::KeyData>& keys)
+{
+    EXPECT_EQ(keys.size(), scenario.keys.size());
+    for (const KeyExpectation& expected : scenario.keys) {
+        SCOPED_TRACE("key " + std::to_string(expected.cardId.empty() ? 0 : expected.cardId.front()));
+        const auto at = std::find_if(keys.begin(), keys.end(),
+                                     [&](const LibreSCRS::Plugin::KeyData& k) { return k.id == expected.id; });
+        ASSERT_NE(at, keys.end()) << "no key is described under that identity";
+        EXPECT_EQ(at->activationPending, expected.activationPending);
+        EXPECT_EQ(at->canSign, expected.canSign);
+        EXPECT_EQ(at->canDecipher, expected.canDecipher);
+        EXPECT_EQ(at->canDerive, expected.canDerive);
+        EXPECT_EQ(at->canSignPss, expected.canSignPss);
+        EXPECT_EQ(at->protection == LibreSCRS::Plugin::KeyProtection::Unknown, expected.protectionUnknown);
+    }
+}
+
+} // namespace LibreSCRS::TestSupport

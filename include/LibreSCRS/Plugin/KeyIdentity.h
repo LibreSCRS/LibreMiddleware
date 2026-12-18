@@ -168,7 +168,9 @@ enum class Pairing : std::uint8_t {
 enum class KeyProtection : std::uint8_t {
     /// The card names a PIN the plugin cannot resolve, says nothing
     /// reliable, or names a PIN object the card reports as not active. The
-    /// key is described but never used.
+    /// third cause holds through the PKCS#15 plugin and through the OpenSC
+    /// plugin alike, wherever the plugin reads the state of the PIN from the
+    /// card. The key is described but never used.
     Unknown,
     /// The card names no PIN object for this key; the plugin runs the
     /// operation without a VERIFY. This states the absence of a PIN object,

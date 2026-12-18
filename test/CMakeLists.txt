@@ -2170,6 +2170,37 @@ target_compile_definitions(Pkcs15CardCommandTests PRIVATE
 add_dependencies(Pkcs15CardCommandTests pkcs15-plugin)
 gtest_discover_tests(Pkcs15CardCommandTests)
 
+# The shared table of card states of the second applet suite, through the
+# pkcs15 plugin (no hardware): same harness as Pkcs15CardStateTests. The
+# opensc plugin is held to the same table in OpenscChannelLifecycleTests.
+add_executable(Pkcs15SecondSuiteScenarioTests Pkcs15SecondSuiteScenarioTests.cpp)
+target_link_libraries(Pkcs15SecondSuiteScenarioTests PRIVATE
+    GTest::gtest_main
+    CardPlugin_Impl
+    PKCS15
+    LibreSCRS_SmartCard
+    LibreSCRS_SmartCard_TestHelpers
+    # arms a seam of the session's connection: a test copy of the class
+    LibreSCRS_SmartCard_RawDiagnostic
+    SmartCard_Impl
+    OpenSSL_Crypto
+    Threads::Threads
+)
+target_include_directories(Pkcs15SecondSuiteScenarioTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/SecureChannel/include
+    ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_definitions(Pkcs15SecondSuiteScenarioTests PRIVATE
+    PLUGIN_DIR="${LIBREMIDDLEWARE_PLUGIN_OUTPUT_DIR}"
+    LIBRESCRS_INTERNAL_BUILD
+)
+add_dependencies(Pkcs15SecondSuiteScenarioTests pkcs15-plugin)
+gtest_discover_tests(Pkcs15SecondSuiteScenarioTests)
+
 # An empty secret handed to the pkcs15 plugin (no hardware): every entry
 # point that takes a secret refuses it before anything reaches the card,
 # plain and under secure messaging. Same rig as Pkcs15PluginRigTests.

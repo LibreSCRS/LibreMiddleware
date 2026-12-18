@@ -103,10 +103,12 @@ FamilyQuirks makeAppletSuiteGen1()
 // Applet-suite generation 2: same transport model as generation 1. The row
 // is live: the PKCS#15 plugin gives it to a card that confirms it by
 // answering for one of its PIN objects, and through the other plugin the
-// card's driver gives it. Where the card's own objects are read, the state
-// of its PINs and keys comes from them (stateFromCard) and no state query is
-// sent. That query, sent through the generic command path, is not measured
-// for this generation, so its gate stays shut (probeSafe=false).
+// card's driver gives it. The PKCS#15 plugin reads the state of its PINs and
+// keys from the card's own objects (stateFromCard); through the other plugin
+// the state of its PINs and keys comes from the same objects, read by the
+// card's driver.
+// The state query of the generic command path is still never sent: it is not
+// measured for this generation, so its gate stays shut (probeSafe=false).
 FamilyQuirks makeAppletSuiteGen2()
 {
     FamilyQuirks q;

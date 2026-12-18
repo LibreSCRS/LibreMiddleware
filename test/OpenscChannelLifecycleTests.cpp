@@ -17,10 +17,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <format>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -38,6 +42,7 @@
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/KeyIdentity.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Secure/String.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
@@ -54,6 +59,9 @@
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 
+#include <OpenscScriptedSdoCard.h>
+#include <SecondSuiteStateScenarios.h>
+#include <ec_test_key.h>
 #include <key_identity_helpers.h>
 #include <rsa_test_key.h>
 #include <signature_verify.h>
@@ -3006,17 +3014,15 @@ APDUCommand parseShortApdu(std::span<const std::uint8_t> b)
     return cmd;
 }
 
-/// One fixture bound to the scripted CardEdge card through the plugin's own
-/// binding function, never the supplement directly.
-struct BoundCardEdge
+/// One fixture bound to a scripted card through the plugin's own binding
+/// function. @p Script answers one typed command at a time.
+template <class Script>
+struct BoundScriptedCard
 {
+    /// @param atr      what the reader reports; picks the vendored driver.
     /// @param bindNow  false leaves the card unbound, for the deferred-bind path.
-    explicit BoundCardEdge(bool bindNow = true)
+    explicit BoundScriptedCard(const std::vector<std::uint8_t>& atr, bool bindNow = true)
     {
-        // ATR of "Serbian eID (Gemalto Multiapp 80K)" in the vendored table.
-        static const std::vector<std::uint8_t> atr{0x3B, 0xFF, 0x94, 0x00, 0x00, 0x81, 0x31, 0x80, 0x43,
-                                                   0x80, 0x31, 0x80, 0x65, 0xB0, 0x85, 0x02, 0x01, 0xF3,
-                                                   0x12, 0x0F, 0xFF, 0x82, 0x90, 0x00, 0x79};
         s = std::make_shared<OpenSCSession>();
         s->readerName = "ChannelTestReader";
         sc_context_t* ctx = owner.context();
@@ -3042,10 +3048,33 @@ struct BoundCardEdge
             bindRc = LibreSCRS::OpenSc::bindWithoutPinCache(s->card, &s->p15card);
     }
 
-    ~BoundCardEdge()
+    ~BoundScriptedCard()
     {
         s->bound = (s->p15card != nullptr);
         s.reset();
+    }
+
+    LibreSCRS::OpenSc::PluginContext owner;
+    PCSCConnection conn{PCSCConnection::DetachedTag{}, "ChannelTestReader"};
+    Script script;
+    std::shared_ptr<OpenSCSession> s;
+    int connectRc = -1;
+    int bindRc = -1;
+};
+
+/// The scripted CardEdge card, bound.
+struct BoundCardEdge : BoundScriptedCard<CardEdgeScript>
+{
+    /// @param bindNow  false leaves the card unbound, for the deferred-bind path.
+    explicit BoundCardEdge(bool bindNow = true) : BoundScriptedCard<CardEdgeScript>(atr(), bindNow) {}
+
+    /// An ATR the vendored srbeid driver has in its table.
+    static const std::vector<std::uint8_t>& atr()
+    {
+        static const std::vector<std::uint8_t> bytes{0x3B, 0xFF, 0x94, 0x00, 0x00, 0x81, 0x31, 0x80, 0x43,
+                                                     0x80, 0x31, 0x80, 0x65, 0xB0, 0x85, 0x02, 0x01, 0xF3,
+                                                     0x12, 0x0F, 0xFF, 0x82, 0x90, 0x00, 0x79};
+        return bytes;
     }
 
     const sc_pkcs15_object_t* keyByReference(int reference) const
@@ -3059,13 +3088,6 @@ struct BoundCardEdge
         }
         return nullptr;
     }
-
-    LibreSCRS::OpenSc::PluginContext owner;
-    PCSCConnection conn{PCSCConnection::DetachedTag{}, "ChannelTestReader"};
-    CardEdgeScript script;
-    std::shared_ptr<OpenSCSession> s;
-    int connectRc = -1;
-    int bindRc = -1;
 };
 
 } // namespace
@@ -4063,4 +4085,2004 @@ TEST(OpenscSignByKeyId, RefusedPinIsReportedAndNothingIsSigned)
     EXPECT_EQ(result.outcome, SignResultOutcome::PinIncorrect);
     EXPECT_EQ(card.script.count(carriesAPin), 1U) << "a refused PIN is presented once";
     EXPECT_EQ(card.script.count(isSecurityOperation), 0U);
+}
+
+// ── existing rows: begin
+//
+// What the plugin does today for every card it serves, written down as it
+// was measured: the commands a claim and a listing send, and the records a
+// listing returns. The values below are a recording, not a rule; a change
+// that moves one of them changed a card this suite stands for.
+
+// Internal seam defined in lib/opensc-plugin/src/opensc_card_plugin.cpp
+// (compiled into this test binary).
+namespace LibreSCRS::OpenSc {
+std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
+                                                                     sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                                                     const char* driverShortName,
+                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys);
+} // namespace LibreSCRS::OpenSc
+
+namespace {
+
+using LibreSCRS::Plugin::Pairing;
+using LibreSCRS::Plugin::PinKind;
+using LibreSCRS::Plugin::PinRecovery;
+using LibreSCRS::Plugin::PinScope;
+using LibreSCRS::Plugin::PinState;
+using LibreSCRS::Plugin::PinStatusEntry;
+using LibreSCRS::Plugin::UnblockStyle;
+
+/// A command as the rig records it: its instruction byte and whether it carried data.
+using RecordedCommand = std::pair<std::uint8_t, bool>;
+
+const std::optional<int> kNoCount;
+const std::optional<std::size_t> kNoLength;
+const std::optional<PinId> kNoPin;
+
+/// What one PIN record carried when it was recorded. The keys it protects
+/// are named by the case, which knows them.
+struct RecordedPin
+{
+    const char* label;
+    PinId id;
+    PinKind kind;
+    PinState state;
+    std::optional<int> retriesLeft;
+    std::optional<int> retriesMax;
+    bool canChange;
+    bool activatable;
+    bool unblockable;
+    std::optional<PinId> unblockedBy;
+    UnblockStyle unblockStyle;
+    PinRecovery recovery;
+    bool probeSafe;
+    std::optional<int> unblocksLeft;
+    std::optional<int> usesLeft;
+    std::optional<int> usesMax;
+    std::optional<std::size_t> minLength;
+    std::optional<std::size_t> maxLength;
+    bool givesBlockedGuidance;
+};
+
+/// Every field of @p entry against @p recorded, and @p protects against the
+/// keys it lists.
+void expectAsRecorded(const PinStatusEntry& entry, const RecordedPin& recorded, const std::vector<KeyId>& protects)
+{
+    SCOPED_TRACE(recorded.label);
+    EXPECT_EQ(entry.label, recorded.label);
+    EXPECT_EQ(entry.id, recorded.id);
+    EXPECT_EQ(entry.kind, recorded.kind);
+    EXPECT_EQ(entry.state, recorded.state);
+    EXPECT_EQ(entry.retriesLeft, recorded.retriesLeft);
+    EXPECT_EQ(entry.retriesMax, recorded.retriesMax);
+    EXPECT_EQ(entry.canChange, recorded.canChange);
+    EXPECT_EQ(entry.activatable, recorded.activatable);
+    EXPECT_EQ(entry.unblockable, recorded.unblockable);
+    EXPECT_EQ(entry.unblockedBy, recorded.unblockedBy);
+    EXPECT_EQ(entry.unblockStyle, recorded.unblockStyle);
+    EXPECT_EQ(entry.recovery, recorded.recovery);
+    EXPECT_EQ(entry.probeSafe, recorded.probeSafe);
+    EXPECT_EQ(entry.unblocksLeft, recorded.unblocksLeft);
+    EXPECT_EQ(entry.usesLeft, recorded.usesLeft);
+    EXPECT_EQ(entry.usesMax, recorded.usesMax);
+    EXPECT_EQ(entry.minLength, recorded.minLength);
+    EXPECT_EQ(entry.maxLength, recorded.maxLength);
+    EXPECT_EQ(entry.blockedGuidance.has_value(), recorded.givesBlockedGuidance);
+    EXPECT_EQ(entry.protects, protects);
+}
+
+/// What one key record carried when it was recorded.
+struct RecordedKey
+{
+    const char* label;
+    KeyProtection protection;
+    std::optional<PinId> pin;
+    bool canSign;
+    bool canDecipher;
+    bool canDerive;
+    bool canSignPss;
+    bool alwaysAuthenticate;
+    bool activationPending;
+    bool activatable;
+    bool givesActivationGuidance;
+};
+
+void expectAsRecorded(const KeyData& key, const RecordedKey& recorded)
+{
+    SCOPED_TRACE(recorded.label);
+    EXPECT_EQ(key.label, recorded.label);
+    EXPECT_EQ(key.protection, recorded.protection);
+    EXPECT_EQ(key.pin, recorded.pin);
+    EXPECT_EQ(key.canSign, recorded.canSign);
+    EXPECT_EQ(key.canDecipher, recorded.canDecipher);
+    EXPECT_EQ(key.canDerive, recorded.canDerive);
+    EXPECT_EQ(key.canSignPss, recorded.canSignPss);
+    EXPECT_EQ(key.alwaysAuthenticate, recorded.alwaysAuthenticate);
+    EXPECT_EQ(key.activationPending, recorded.activationPending);
+    EXPECT_EQ(key.activatable, recorded.activatable);
+    EXPECT_EQ(key.activationGuidance.has_value(), recorded.givesActivationGuidance);
+}
+
+/// The commands the scripted card saw while it was claimed.
+const std::vector<RecordedCommand> kRecordedClaim{
+    {0xA4, true},  {0xA4, true},  {0xA4, true}, {0xA4, true},  {0xA4, true},  {0xA4, true}, {0xB0, false},
+    {0xA4, true},  {0xB0, false}, {0xA4, true}, {0xB0, false}, {0x20, false}, {0xA4, true}, {0xB0, false},
+    {0xB0, false}, {0xB0, false}, {0xA4, true}, {0xB0, false}, {0xB0, false}, {0xB0, false}};
+
+/// The commands it saw while its keys, certificates and PINs were listed.
+const std::vector<RecordedCommand> kRecordedListing{};
+
+/// The one PIN the scripted card lists.
+const PinId kRecordedCardPin{0x80, PinScope::Application, {}};
+const RecordedPin kRecordedCardPinRecord{"User PIN",
+                                         kRecordedCardPin,
+                                         PinKind::UserPin,
+                                         PinState::Operational,
+                                         kNoCount,
+                                         kNoCount,
+                                         true,
+                                         false,
+                                         false,
+                                         kNoPin,
+                                         UnblockStyle::Unknown,
+                                         PinRecovery::IssuerProcess,
+                                         true,
+                                         kNoCount,
+                                         kNoCount,
+                                         kNoCount,
+                                         std::size_t{4},
+                                         std::size_t{8},
+                                         true};
+
+std::size_t countOf(const std::vector<RecordedCommand>& commands, std::uint8_t instruction)
+{
+    return static_cast<std::size_t>(std::count_if(
+        commands.begin(), commands.end(), [instruction](const auto& command) { return command.first == instruction; }));
+}
+
+/// The PIN objects every row below is given: a plain PIN, a local one whose
+/// counter is unknown, a PIN with no tries left, a PIN the card wants
+/// changed, and the unblocking PIN the first and the third name.
+struct RecordedPinObjects
+{
+    static constexpr std::size_t kCount = 5;
+
+    RecordedPinObjects()
+    {
+        set(0, "PIN", 0x01, SC_PKCS15_PIN_FLAG_INITIALIZED, 2);
+        set(1, "Local PIN", 0x02, SC_PKCS15_PIN_FLAG_INITIALIZED | SC_PKCS15_PIN_FLAG_LOCAL, -1);
+        set(2, "Spent PIN", 0x03, SC_PKCS15_PIN_FLAG_INITIALIZED, 0);
+        set(3, "PIN to change", 0x04, SC_PKCS15_PIN_FLAG_INITIALIZED, 2);
+        set(4, "PUK", 0x05, SC_PKCS15_PIN_FLAG_INITIALIZED | SC_PKCS15_PIN_FLAG_UNBLOCKING_PIN, 2);
+        infos[3].logged_in = SC_PIN_STATE_LOGGED_OUT | SC_PIN_STATE_NEEDS_CHANGE;
+        infos[4].auth_id.value[0] = 0x09;
+        infos[4].auth_id.len = 1;
+        for (const std::size_t unblocked : {std::size_t{0}, std::size_t{2}}) {
+            objects[unblocked].auth_id.value[0] = 0x09;
+            objects[unblocked].auth_id.len = 1;
+        }
+    }
+
+    void set(std::size_t i, const char* label, int reference, unsigned int flags, int triesLeft)
+    {
+        infos[i].attrs.pin.flags = flags;
+        infos[i].attrs.pin.reference = reference;
+        infos[i].tries_left = triesLeft;
+        objects[i].type = SC_PKCS15_TYPE_AUTH_PIN;
+        std::strncpy(objects[i].label, label, sizeof(objects[i].label) - 1);
+        objects[i].data = &infos[i];
+        pointers[i] = &objects[i];
+    }
+
+    std::array<sc_pkcs15_auth_info_t, kCount> infos{};
+    std::array<sc_pkcs15_object_t, kCount> objects{};
+    std::array<sc_pkcs15_object_t*, kCount> pointers{};
+};
+
+/// The records of one driver's row, in the order of @ref RecordedPinObjects.
+struct RecordedRow
+{
+    const char* driver;
+    std::array<RecordedPin, RecordedPinObjects::kCount> pins;
+};
+
+const PinId kPlain{0x01, PinScope::Global, {}};
+const PinId kLocal{0x02, PinScope::Application, {}};
+const PinId kSpent{0x03, PinScope::Global, {}};
+const PinId kToChange{0x04, PinScope::Global, {}};
+const PinId kPuk{0x05, PinScope::Global, {}};
+
+/// A record of the rows that carry no counters but the tries, no lengths
+/// and no keys: the fields that differ between them.
+RecordedPin recordedPin(const char* label, const PinId& id, PinKind kind, PinState state,
+                        std::optional<int> retriesLeft, bool canChange, bool unblockable,
+                        std::optional<PinId> unblockedBy, UnblockStyle unblockStyle, PinRecovery recovery,
+                        bool probeSafe, bool givesBlockedGuidance)
+{
+    return RecordedPin{label,
+                       id,
+                       kind,
+                       state,
+                       retriesLeft,
+                       kNoCount,
+                       canChange,
+                       false,
+                       unblockable,
+                       unblockedBy,
+                       unblockStyle,
+                       recovery,
+                       probeSafe,
+                       kNoCount,
+                       kNoCount,
+                       kNoCount,
+                       kNoLength,
+                       kNoLength,
+                       givesBlockedGuidance};
+}
+
+std::array<RecordedPin, RecordedPinObjects::kCount> recordedWithoutARow()
+{
+    const auto unknown = PinRecovery::Unknown;
+    const auto noStyle = UnblockStyle::Unknown;
+    return {{
+        recordedPin("PIN", kPlain, PinKind::UserPin, PinState::Operational, 2, true, false, kNoPin, noStyle, unknown,
+                    false, false),
+        recordedPin("Local PIN", kLocal, PinKind::UserPin, PinState::Operational, kNoCount, true, false, kNoPin,
+                    noStyle, unknown, false, false),
+        recordedPin("Spent PIN", kSpent, PinKind::UserPin, PinState::Blocked, 0, true, false, kNoPin, noStyle, unknown,
+                    false, false),
+        recordedPin("PIN to change", kToChange, PinKind::UserPin, PinState::NeedsChange, 2, true, false, kNoPin,
+                    noStyle, unknown, false, false),
+        recordedPin("PUK", kPuk, PinKind::Puk, PinState::Operational, 2, false, false, kNoPin, noStyle, unknown, false,
+                    false),
+    }};
+}
+
+std::vector<RecordedRow> recordedRows()
+{
+    const auto unknown = PinRecovery::Unknown;
+    const auto issuer = PinRecovery::IssuerProcess;
+    const auto viaPuk = PinRecovery::HolderViaPuk;
+    const auto noStyle = UnblockStyle::Unknown;
+    const auto newPin = UnblockStyle::SetsNewPin;
+    return {
+        {"PIV-II",
+         {{
+             recordedPin("PIN", kPlain, PinKind::UserPin, PinState::Operational, 2, true, true, kPuk, newPin, viaPuk,
+                         true, false),
+             recordedPin("Local PIN", kLocal, PinKind::UserPin, PinState::Operational, kNoCount, true, false, kNoPin,
+                         noStyle, unknown, true, false),
+             recordedPin("Spent PIN", kSpent, PinKind::UserPin, PinState::Blocked, 0, true, true, kPuk, newPin, viaPuk,
+                         true, false),
+             recordedPin("PIN to change", kToChange, PinKind::UserPin, PinState::NeedsChange, 2, true, false, kNoPin,
+                         noStyle, unknown, true, false),
+             recordedPin("PUK", kPuk, PinKind::Puk, PinState::Operational, 2, false, false, kNoPin, noStyle,
+                         PinRecovery::None, true, false),
+         }}},
+        {"srbeid",
+         {{
+             recordedPin("PIN", kPlain, PinKind::UserPin, PinState::Operational, 2, true, false, kNoPin, noStyle,
+                         issuer, true, true),
+             recordedPin("Local PIN", kLocal, PinKind::UserPin, PinState::Operational, kNoCount, true, false, kNoPin,
+                         noStyle, issuer, true, true),
+             recordedPin("Spent PIN", kSpent, PinKind::UserPin, PinState::Blocked, 0, true, false, kNoPin, noStyle,
+                         issuer, true, true),
+             recordedPin("PIN to change", kToChange, PinKind::UserPin, PinState::NeedsChange, 2, true, false, kNoPin,
+                         noStyle, issuer, true, true),
+             recordedPin("PUK", kPuk, PinKind::Puk, PinState::Operational, 2, false, false, kNoPin, noStyle, unknown,
+                         true, false),
+         }}},
+        {"no-such-driver", recordedWithoutARow()},
+        {nullptr, recordedWithoutARow()},
+    };
+}
+
+} // namespace
+
+// A first-generation card whose two containers hold one certificate: the
+// claim, then keys, certificates and PINs, the PINs twice. The commands the
+// card saw are the recording, each with whether it carried data; so is every
+// record the listing returned.
+TEST(OpenscExistingRowsUnchanged, ListingACardEdgeCardSendsTheRecordedCommands)
+{
+    ClaimedCardEdge card("CardEdgeRecordedListingReader");
+    ASSERT_TRUE(card.claim());
+    const auto claiming = card.commands;
+    card.commands.clear();
+
+    const auto keys = card.h.plugin->readKeys(*card.session);
+    const auto certs = card.h.plugin->readCertificates(*card.session);
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    const auto pinsAgain = card.h.plugin->getPINList(*card.session);
+    const auto listing = card.commands;
+
+    EXPECT_EQ(claiming, kRecordedClaim);
+    EXPECT_EQ(listing, kRecordedListing);
+    EXPECT_EQ(countOf(claiming, 0xCB), 0U) << "no card of this row is sent GET DATA";
+    EXPECT_EQ(countOf(listing, 0xCB), 0U) << "no card of this row is sent GET DATA";
+
+    EXPECT_EQ(keys.size(), 0U);
+    ASSERT_EQ(pins.size(), 1U);
+    expectAsRecorded(pins[0], kRecordedCardPinRecord, {});
+    ASSERT_EQ(pinsAgain.size(), 1U);
+    expectAsRecorded(pinsAgain[0], kRecordedCardPinRecord, {});
+
+    ASSERT_EQ(certs.size(), 2U);
+    EXPECT_EQ(certs[0].label, "Key Exchange Certificate");
+    EXPECT_EQ(certs[1].label, "Digital Signature Certificate");
+    for (const auto& cert : certs) {
+        SCOPED_TRACE(cert.label);
+        EXPECT_EQ(cert.pairing, Pairing::NoKey);
+        EXPECT_FALSE(cert.key.has_value());
+    }
+}
+
+// The same PIN objects under every other driver name: each record carries
+// what it carried when it was recorded, field by field.
+TEST(OpenscExistingRowsUnchanged, RecordsOfEveryOtherRowAreAsRecorded)
+{
+    const sc_pkcs15_card_t noApplicationFile{};
+    for (const auto& row : recordedRows()) {
+        SCOPED_TRACE(row.driver != nullptr ? row.driver : "(no driver name)");
+        RecordedPinObjects pins;
+        const auto entries = LibreSCRS::OpenSc::buildPinStatusEntries(
+            noApplicationFile, pins.pointers.data(), static_cast<int>(RecordedPinObjects::kCount), row.driver, {});
+        ASSERT_EQ(entries.size(), RecordedPinObjects::kCount);
+        for (std::size_t i = 0; i < entries.size(); ++i)
+            expectAsRecorded(entries[i], row.pins[i], {});
+    }
+}
+
+// A first-generation card with a certificate of its own for each key: no key
+// waits for an activation step and none offers one, and the keys, the
+// certificates and the PIN are listed as they were recorded, without a
+// command after the claim.
+TEST(OpenscExistingRowsUnchanged, KeysOfACardEdgeCardCarryNoActivationState)
+{
+    ClaimedCardEdge card("CardEdgeRecordedKeysReader");
+    card.script.setSigningCertificate(LibreSCRS::TestSupport::makeRsaTestKey("signing").certDer);
+    ASSERT_TRUE(card.claim());
+    const auto claiming = card.commands;
+    card.commands.clear();
+
+    const auto keys = card.h.plugin->readKeys(*card.session);
+    const auto certs = card.h.plugin->readCertificates(*card.session);
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    const auto pinsAgain = card.h.plugin->getPINList(*card.session);
+    const auto listing = card.commands;
+
+    ASSERT_EQ(keys.size(), 2U);
+    expectAsRecorded(keys[0], RecordedKey{"Key Exchange Certificate", KeyProtection::Pin, kRecordedCardPin, true, true,
+                                          false, true, false, false, false, false});
+    expectAsRecorded(keys[1], RecordedKey{"Digital Signature Certificate", KeyProtection::Pin, kRecordedCardPin, true,
+                                          false, false, true, true, false, false, false});
+
+    const std::vector<KeyId> bothKeys{keys[0].id, keys[1].id};
+    ASSERT_EQ(pins.size(), 1U);
+    expectAsRecorded(pins[0], kRecordedCardPinRecord, bothKeys);
+    ASSERT_EQ(pinsAgain.size(), 1U);
+    expectAsRecorded(pinsAgain[0], kRecordedCardPinRecord, bothKeys);
+
+    ASSERT_EQ(certs.size(), 2U);
+    EXPECT_EQ(certs[0].label, "Key Exchange Certificate");
+    EXPECT_EQ(certs[1].label, "Digital Signature Certificate");
+    for (std::size_t i = 0; i < certs.size(); ++i) {
+        SCOPED_TRACE(certs[i].label);
+        EXPECT_EQ(certs[i].pairing, Pairing::CardDeclared);
+        EXPECT_EQ(certs[i].key, std::optional<KeyId>{keys[i].id});
+    }
+
+    EXPECT_EQ(listing, kRecordedListing);
+    EXPECT_EQ(countOf(claiming, 0xCB), 0U) << "no card of this row is sent GET DATA";
+    EXPECT_EQ(countOf(listing, 0xCB), 0U) << "no card of this row is sent GET DATA";
+}
+
+// ── existing rows: end
+
+// ── second-suite card behind the vendored driver ────────────────────────────
+//
+// The scripted card of the second applet suite, connected and bound by the
+// srbeid2 driver that is linked into this binary. What OpenSC sends that the
+// card does not know is rewritten by the adapter; the card answers.
+
+namespace {
+
+using LibreSCRS::TestSupport::OpenscScriptedSdoCard;
+
+/// The scripted second-suite card behind sc_connect_card and the plugin's
+/// binding function. A test changes the fields of `script.card`; to start
+/// from another state it passes that state to the constructor, never assigns
+/// it to `script.card`: the adapter adds files to the state it is built over.
+struct BoundSecondSuiteCard : BoundScriptedCard<OpenscScriptedSdoCard>
+{
+    /// @param bindNow  false leaves the card unbound, for a test that changes it first.
+    explicit BoundSecondSuiteCard(bool bindNow = true)
+        : BoundScriptedCard<OpenscScriptedSdoCard>(OpenscScriptedSdoCard::atr(), bindNow)
+    {}
+
+    /// @param state    the card to start from, in place of the measured one.
+    /// @param bindNow  false leaves the card unbound, for a test that changes it first.
+    explicit BoundSecondSuiteCard(LibreSCRS::TestSupport::ScriptedSdoCard state, bool bindNow = true)
+        : BoundScriptedCard<OpenscScriptedSdoCard>(OpenscScriptedSdoCard::atr(), false)
+    {
+        script = OpenscScriptedSdoCard{std::move(state)};
+        if (bindNow)
+            bind();
+    }
+
+    /// The objects OpenSC lists for @p type, read from the card when their
+    /// directory was not read yet.
+    std::vector<sc_pkcs15_object_t*> objectsOfType(unsigned int type) const
+    {
+        std::vector<sc_pkcs15_object_t*> found(16);
+        const int count = s->p15card ? sc_pkcs15_get_objects(s->p15card, type, found.data(), found.size()) : 0;
+        found.resize(count > 0 ? static_cast<std::size_t>(count) : 0);
+        return found;
+    }
+
+    /// The first command the adapter could not rewrite, for a failure message.
+    std::string firstUnexpected() const
+    {
+        return script.unexpected.empty() ? std::string{"(none)"}
+                                         : OpenscScriptedSdoCard::hex(script.unexpected.front());
+    }
+};
+
+} // namespace
+
+TEST(OpenscSecondSuiteCard, TheVendoredDriverBindsTheScriptedCard)
+{
+    BoundSecondSuiteCard card;
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+    ASSERT_EQ(card.connectRc, SC_SUCCESS);
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    ASSERT_NE(card.s->card, nullptr);
+    ASSERT_STREQ(card.s->card->driver->short_name, "srbeid2");
+
+    // The card access number is in the directory and is not a PIN to anyone above the driver.
+    EXPECT_EQ(card.objectsOfType(SC_PKCS15_TYPE_AUTH_PIN).size(), 3u);
+    EXPECT_EQ(card.objectsOfType(SC_PKCS15_TYPE_PRKEY).size(), 2u);
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// A test that starts from another card state hands it to the rig, which
+// builds the adapter over it: the files OpenSC needs are added to that state
+// too, and the card binds as the default one does.
+TEST(OpenscSecondSuiteCard, AStatePassedToTheRigBinds)
+{
+    auto state = LibreSCRS::TestSupport::measuredShapeBCard();
+    state.setRetries(0x86, 2);
+
+    BoundSecondSuiteCard card{std::move(state)};
+    ASSERT_EQ(card.connectRc, SC_SUCCESS);
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    ASSERT_STREQ(card.s->card->driver->short_name, "srbeid2");
+    EXPECT_EQ(card.objectsOfType(SC_PKCS15_TYPE_AUTH_PIN).size(), 3u);
+    EXPECT_EQ(card.script.card.pin(0x86).retriesLeft, 2);
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// The driver that is linked here answers the state query of a PIN from the
+// PIN object: GET DATA, and no VERIFY. A driver that left the query to the
+// ISO 7816 layer would get "not supported" from it, or -- once it declares
+// that the card answers the query -- the VERIFY without data. Either turns
+// this red.
+//
+// The query is made the way the plugin will make it: under the card lock, the
+// DF of the PIN selected first, with a structure of its own. The answer is
+// read from that structure; what the directory object holds is not touched.
+TEST(OpenscSecondSuiteCard, ThePinStateQueryOfTheDriverSendsNoVerify)
+{
+    BoundSecondSuiteCard card;
+    ASSERT_EQ(card.connectRc, SC_SUCCESS);
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    ASSERT_STREQ(card.s->card->driver->short_name, "srbeid2");
+
+    struct Expected
+    {
+        int reference;
+        int tries;
+        bool needsChange;
+    };
+    // The user PIN, the signature PIN in transport mode, the unblocking code.
+    const std::vector<Expected> expected{{0x86, 3, false}, {0x92, 3, true}, {0x93, 5, false}};
+
+    const auto pins = card.objectsOfType(SC_PKCS15_TYPE_AUTH_PIN);
+    ASSERT_EQ(pins.size(), expected.size());
+
+    std::vector<int> asked;
+    for (const sc_pkcs15_object_t* object : pins) {
+        const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(object->data);
+        ASSERT_NE(info, nullptr);
+        SCOPED_TRACE(object->label);
+        const auto row = std::find_if(expected.begin(), expected.end(),
+                                      [&](const Expected& e) { return e.reference == info->attrs.pin.reference; });
+        ASSERT_NE(row, expected.end()) << "PIN reference " << info->attrs.pin.reference;
+        asked.push_back(row->reference);
+
+        const sc_pkcs15_auth_info_t before = *info;
+        const std::size_t from = card.script.log.size();
+
+        sc_pin_cmd_data data{};
+        data.cmd = SC_PIN_CMD_GET_INFO;
+        data.pin_type = info->auth_method;
+        data.pin_reference = info->attrs.pin.reference;
+
+        ASSERT_GT(info->path.len, 0u);
+        ASSERT_EQ(sc_lock(card.s->card), SC_SUCCESS);
+        const int selectRc = sc_select_file(card.s->card, &info->path, nullptr);
+        const int queryRc = selectRc == SC_SUCCESS ? sc_pin_cmd(card.s->card, &data) : selectRc;
+        ASSERT_EQ(sc_unlock(card.s->card), SC_SUCCESS);
+
+        std::size_t objectReads = 0;
+        for (std::size_t i = from; i < card.script.log.size(); ++i) {
+            const auto& cmd = card.script.log[i];
+            EXPECT_NE(cmd.ins, 0x20) << OpenscScriptedSdoCard::hex(cmd);
+            if (cmd.ins == 0xCB) {
+                ++objectReads;
+                EXPECT_EQ(cmd.p1, 0x3F) << OpenscScriptedSdoCard::hex(cmd);
+                EXPECT_EQ(cmd.p2, 0xFF) << OpenscScriptedSdoCard::hex(cmd);
+            }
+        }
+        EXPECT_GT(objectReads, 0u);
+
+        ASSERT_EQ(selectRc, SC_SUCCESS);
+        ASSERT_EQ(queryRc, SC_SUCCESS);
+        EXPECT_EQ(data.pin1.tries_left, row->tries);
+        EXPECT_EQ(data.pin1.max_tries, row->tries);
+        EXPECT_EQ((data.pin1.logged_in & SC_PIN_STATE_NEEDS_CHANGE) != 0, row->needsChange);
+
+        EXPECT_EQ(info->tries_left, before.tries_left);
+        EXPECT_EQ(info->max_tries, before.max_tries);
+        EXPECT_EQ(info->logged_in, before.logged_in);
+    }
+    std::sort(asked.begin(), asked.end());
+    EXPECT_EQ(asked, (std::vector<int>{0x86, 0x92, 0x93}));
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// ── the bare platform ATR ───────────────────────────────────────────────────
+
+namespace {
+
+/// A scripted card claimed through the plugin's entry points. @p Script
+/// answers one typed command at a time and keeps its own record of them.
+template <class Script>
+struct ClaimedScriptedCard
+{
+    /// @param reader   the name of the detached reader the session stands on.
+    /// @param initial  the card to start from; a test that needs another
+    ///                 state passes it here.
+    explicit ClaimedScriptedCard(const char* reader, Script initial = Script{})
+        : session(LibreSCRS::SmartCard::Testing::makeDetachedCardSession(reader)), script(std::move(initial))
+    {
+        LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(
+            [this](std::span<const std::uint8_t> bytes) { return script(parseShortApdu(bytes)); });
+    }
+
+    /// Offers the card to the plugin under @p atr.
+    [[nodiscard]] bool claim(const std::vector<std::uint8_t>& atr)
+    {
+        return h.plugin->canHandleConnection(atr, *session);
+    }
+
+    PluginHandle h;
+    std::shared_ptr<CardSession> session;
+    Script script;
+};
+
+/// The bare platform ATR a card of the second suite may carry on its
+/// contact interface. The driver of the second suite does not list it.
+const std::vector<std::uint8_t> kBarePlatformAtr{0x3B, 0xDE, 0x97, 0x00, 0x80, 0x31, 0xFE, 0x45, 0x53, 0x43, 0x45, 0x20,
+                                                 0x38, 0x2E, 0x30, 0x2D, 0x43, 0x32, 0x56, 0x30, 0x0D, 0x0A, 0x2D};
+
+/// The commands of @p log from @p from on, each as hexadecimal text.
+std::vector<std::string> sentFrom(const std::vector<APDUCommand>& log, std::size_t from)
+{
+    std::vector<std::string> sent;
+    for (std::size_t i = from; i < log.size(); ++i)
+        sent.push_back(OpenscScriptedSdoCard::hex(log[i]));
+    return sent;
+}
+
+/// The status word of @p answer as hexadecimal text.
+std::string statusText(const APDUResponse& answer)
+{
+    return std::format("{:04X}", (answer.sw1 << 8) | answer.sw2);
+}
+
+} // namespace
+
+// A card of the second suite that answers to reset with the bare platform
+// string, and nothing configured: who takes it, what is sent to it, and what
+// the plugin publishes for it. Every value below was read from a run and is a
+// recording, not a rule.
+//
+// The card driver of the first generation lists this ATR and takes the
+// card after one SELECT of the application. Nothing binds it: that
+// driver selects files by a single identifier only, so the files of the
+// application are never asked for, and its own layout is not on the card.
+// The plugin therefore declines the card and publishes nothing for it.
+//
+// The scripted card refuses what it does not hold; a card that answers one of
+// these commands otherwise is sent commands this recording does not show.
+TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecorded)
+{
+    using Sent = std::vector<std::string>;
+    const std::string selectApplication = "00A4040C 0C A000000063504B43532D3135";
+    // Sent while OpenSC looks for a card layout it knows; the last is the one
+    // file the first-generation layout starts from.
+    const Sent recordedBinding{"00A4040C 0F E828BD080FA000000167455349474E", "00A4040C 07 D2760001448000",
+                               selectApplication, "00A40000 02 7000 0A"};
+
+    // Connected and bound directly, each answer of the card beside its command.
+    {
+        BoundScriptedCard<OpenscScriptedSdoCard> card(kBarePlatformAtr, false);
+        Sent answers;
+        card.conn.setDetachedRawResponder([&](std::span<const std::uint8_t> bytes) {
+            const auto answer = card.script(parseShortApdu(bytes));
+            answers.push_back(statusText(answer));
+            return answer;
+        });
+
+        card.connectRc = sc_connect_card(&card.s->bridge->reader, &card.s->card);
+        ASSERT_EQ(card.connectRc, SC_SUCCESS);
+        ASSERT_NE(card.s->card, nullptr);
+        ASSERT_STREQ(card.s->card->driver->short_name, "srbeid");
+        // The family the driver would map to; nothing is bound.
+        EXPECT_EQ(LibreSCRS::OpenSc::familyFromDriverShortName(card.s->card->driver->short_name),
+                  LibreSCRS::Plugin::Internal::FamilyId::CurrentLkCardEdge);
+        const std::size_t connected = card.script.log.size();
+        EXPECT_EQ(sentFrom(card.script.log, 0), Sent{selectApplication});
+        EXPECT_EQ(answers, Sent{"9000"});
+
+        card.bindRc = LibreSCRS::OpenSc::bindWithoutPinCache(card.s->card, &card.s->p15card);
+        EXPECT_EQ(card.bindRc, SC_ERROR_FILE_NOT_FOUND);
+        EXPECT_EQ(card.s->p15card, nullptr);
+        EXPECT_EQ(sentFrom(card.script.log, connected), recordedBinding);
+        EXPECT_EQ(answers, (Sent{"9000", "6A82", "6A82", "9000", "6A82"}));
+        EXPECT_TRUE(card.script.unexpected.empty()) << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+    }
+
+    // Through the plugin: the claim, then the PIN list and the keys.
+    {
+        ClaimedScriptedCard<OpenscScriptedSdoCard> card("BarePlatformAtrReader");
+        EXPECT_FALSE(card.claim(kBarePlatformAtr));
+
+        // The plugin's own SELECT of the application, then the connection and the binding as above.
+        Sent recordedClaim{selectApplication, selectApplication};
+        recordedClaim.insert(recordedClaim.end(), recordedBinding.begin(), recordedBinding.end());
+        EXPECT_EQ(sentFrom(card.script.log, 0), recordedClaim);
+
+        const std::size_t claimed = card.script.log.size();
+        const auto pins = card.h.plugin->getPINList(*card.session);
+        const auto keys = card.h.plugin->readKeys(*card.session);
+        EXPECT_TRUE(pins.empty());
+        EXPECT_TRUE(keys.empty());
+        EXPECT_EQ(sentFrom(card.script.log, claimed), Sent{}) << "a card nobody bound is not listed";
+
+        // The listing was not reached: the declined card has no session to
+        // list from, so this records no command of a listing, clean or not.
+        // What did reach the card, in the claim, is SELECT alone.
+        for (const auto& cmd : card.script.log)
+            EXPECT_EQ(cmd.ins, 0xA4) << OpenscScriptedSdoCard::hex(cmd);
+        EXPECT_TRUE(card.script.unexpected.empty()) << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+    }
+}
+
+// ── whether a run may read PIN state from the card ──────────────────────────
+//
+// One place rules on it, before the body of an operation runs, and the body
+// only reads the ruling: yes on the raw branch of a session on which no
+// protocol of a secure channel is active, no everywhere else. Under a secure
+// channel the state objects of the card are not asked for.
+
+TEST(OpenscCardStateUnderSm, ASessionThatDefersToPaceMayNotRead)
+{
+    // The channel rides the protocol recorded on the card session, so the
+    // body runs under secure messaging the session itself asked for.
+    LiveSmSession live;
+    DeferredSessionFixture f;
+    f.s->bound = true; // bind already done; the body is reached directly
+
+    bool ran = false;
+    bool allowedInside = true;
+    const ChannelRunReport report =
+        LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+            ran = true;
+            allowedInside = session.stateReadAllowed;
+        });
+    EXPECT_FALSE(report.activationFailed);
+    ASSERT_TRUE(ran);
+    EXPECT_FALSE(allowedInside);
+    EXPECT_FALSE(f.s->stateReadAllowed);
+}
+
+// The session itself needs no channel, but another provider activated a
+// protocol on the card session it runs over.
+TEST(OpenscCardStateUnderSm, AProtocolActivatedOnTheSessionForbidsTheRead)
+{
+    LiveSmSession live;
+    ASSERT_TRUE(live.session->activatedProtocol().has_value());
+    RawSessionFixture f;
+
+    bool ran = false;
+    bool allowedInside = true;
+    (void)LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+        ran = true;
+        allowedInside = session.stateReadAllowed;
+    });
+    ASSERT_TRUE(ran);
+    EXPECT_FALSE(allowedInside);
+    EXPECT_FALSE(f.s->stateReadAllowed);
+}
+
+// A body that is run past the place that rules gets no permission, with a
+// channel and without one.
+TEST(OpenscCardStateUnderSm, ABodyRunPastTheRulingMayNotRead)
+{
+    RawSessionFixture f;
+    bool ran = false;
+    bool allowedInside = true;
+    (void)LibreSCRS::OpenSc::runWithChannelPtr(
+        *f.s, nullptr, CancelToken{},
+        [&](OpenSCSession& session) {
+            ran = true;
+            allowedInside = session.stateReadAllowed;
+        },
+        kNoHolderRelease);
+    ASSERT_TRUE(ran);
+    EXPECT_FALSE(allowedInside);
+
+    FakeChannel channel{pkcs15Aid(), ChannelState::Open, /*carriesSm=*/true};
+    allowedInside = true;
+    (void)LibreSCRS::OpenSc::runWithChannelPtr(
+        *f.s, &channel, CancelToken{}, [&](OpenSCSession& session) { allowedInside = session.stateReadAllowed; },
+        kNoHolderRelease);
+    EXPECT_FALSE(allowedInside);
+}
+
+// The raw branch with no protocol active is the one run that may read, for
+// as long as its body runs: after it -- returned or thrown -- the permission
+// is gone again.
+TEST(OpenscCardStateUnderSm, OnlyTheRawBranchWithoutAProtocolMayRead)
+{
+    RawSessionFixture f;
+    ASSERT_FALSE(f.session->activatedProtocol().has_value());
+    EXPECT_FALSE(f.s->stateReadAllowed) << "no by default";
+
+    bool allowedInside = false;
+    (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{},
+                                             [&](OpenSCSession& session) { allowedInside = session.stateReadAllowed; });
+    EXPECT_TRUE(allowedInside);
+    EXPECT_FALSE(f.s->stateReadAllowed);
+
+    allowedInside = false;
+    const ChannelRunReport thrown =
+        LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+            allowedInside = session.stateReadAllowed;
+            throw std::runtime_error("the body failed");
+        });
+    EXPECT_TRUE(allowedInside);
+    EXPECT_TRUE(thrown.bindFailed);
+    EXPECT_FALSE(f.s->stateReadAllowed);
+}
+
+// ── an inactive PIN, and the state of a key ─────────────────────────────────
+//
+// On the row that reads state from the card's own objects, and in a run that
+// may: a PIN the card says is not active is not listed, and the key that
+// names it has no PIN this plugin could present; the life cycle of a key is
+// asked of the driver on every listing of the keys. Both reads are injected
+// here, so what is proved is what the plugin does with their answers and
+// when it asks at all -- not what the driver sends.
+
+namespace {
+
+using LibreSCRS::OpenSc::KeyTableSources;
+using LibreSCRS::Plugin::Internal::PinCardFacts;
+
+/// The ids the measured card's user PIN and signature PIN are published under.
+const PinId kSecondSuiteUserPin{0x86, PinScope::Global, {}};
+const PinId kSecondSuiteSignaturePin{0x92, PinScope::Df, {0x0D, 0xF5}};
+
+/// The directory ids of the measured card's two keys: the signature key, in
+/// the signature DF under the signature PIN, and the key of the application,
+/// under the user PIN.
+const std::vector<std::uint8_t> kSignatureKeyId{0x46};
+const std::vector<std::uint8_t> kApplicationKeyId{0x47};
+
+using LibreSCRS::TestSupport::secondSuiteCardWithCertificates;
+
+/// The two state reads, injected: each answers from a table the test fills
+/// and writes down what it was asked. One set for the process, emptied by
+/// every rig below.
+struct InjectedStateReads
+{
+    struct KeyAnswer
+    {
+        int rc = SC_SUCCESS;
+        int lifeCycle = -1;
+    };
+    struct KeyQuestion
+    {
+        std::vector<std::uint8_t> df;
+        int pathType = 0;
+        unsigned int reference = 0;
+    };
+
+    /// The code the read of a PIN answers, by the PIN's reference; success for one that is not here.
+    static inline std::map<int, int> pinAnswers;
+    /// The references of the PINs asked about, in order.
+    static inline std::vector<int> pinsAsked;
+    /// What the read of a key answers, by the key's reference; success without a life cycle for one that is not here.
+    static inline std::map<unsigned int, KeyAnswer> keyAnswers;
+    /// What was asked about each key, in order.
+    static inline std::vector<KeyQuestion> keysAsked;
+
+    static void reset()
+    {
+        pinAnswers.clear();
+        pinsAsked.clear();
+        keyAnswers.clear();
+        keysAsked.clear();
+    }
+
+    static int readPin(sc_pkcs15_card_t*, sc_pkcs15_object_t* pin, const PinId&, PinCardFacts* facts)
+    {
+        const int reference = static_cast<const sc_pkcs15_auth_info_t*>(pin->data)->attrs.pin.reference;
+        pinsAsked.push_back(reference);
+        const auto answer = pinAnswers.find(reference);
+        if (answer != pinAnswers.end() && answer->second != SC_SUCCESS)
+            return answer->second;
+        PinCardFacts read;
+        read.retriesLeft = 3;
+        read.retriesMax = 3;
+        *facts = read;
+        return SC_SUCCESS;
+    }
+
+    static int readKey(sc_card_t*, const sc_path_t& df, unsigned int reference, int* lifeCycle)
+    {
+        keysAsked.push_back({std::vector<std::uint8_t>(df.value, df.value + df.len), df.type, reference});
+        const auto answer = keyAnswers.find(reference);
+        const KeyAnswer said = answer != keyAnswers.end() ? answer->second : KeyAnswer{};
+        // Written whatever the code: a caller must not read it after a failure.
+        *lifeCycle = said.lifeCycle;
+        return said.rc;
+    }
+};
+
+/// The measured card with its certificates, bound by the driver of the second
+/// suite, in a run that may read state, with both state reads injected.
+struct SecondSuiteKeys : BoundSecondSuiteCard
+{
+    SecondSuiteKeys() : BoundSecondSuiteCard(secondSuiteCardWithCertificates())
+    {
+        InjectedStateReads::reset();
+        if (bindRc != SC_SUCCESS)
+            return;
+        sources = LibreSCRS::OpenSc::keyTableSourcesOf(s->p15card);
+        const auto readCertificate = sources.readCertificate;
+        sources.readCertificate = [this, readCertificate](const sc_pkcs15_object_t& object,
+                                                          std::vector<std::uint8_t>& out) {
+            ++certificateReads;
+            return readCertificate(object, out);
+        };
+        sources.readPinState = &InjectedStateReads::readPin;
+        sources.readKeyState = &InjectedStateReads::readKey;
+        s->stateReadAllowed = true;
+    }
+
+    /// What readKeys answers.
+    [[nodiscard]] std::vector<KeyData> readKeys()
+    {
+        return LibreSCRS::OpenSc::readKeysOf(*s, sources);
+    }
+
+    /// What getPINList answers.
+    [[nodiscard]] std::vector<LibreSCRS::Plugin::PinStatusEntry> pinList()
+    {
+        return LibreSCRS::OpenSc::pinListOf(*s, sources);
+    }
+
+    /// The key table of the session, built when the session keeps none.
+    [[nodiscard]] std::vector<KeyData> tableKeys()
+    {
+        return LibreSCRS::OpenSc::keyTableOf(*s, sources).table.keys;
+    }
+
+    /// Drops the table the session keeps, so that the next call builds one.
+    void forgetTheTable()
+    {
+        s->keyTable.reset();
+        s->keyObjects.clear();
+    }
+
+    /// The private key object the directory lists under @p id.
+    [[nodiscard]] sc_pkcs15_object_t* keyObject(const std::vector<std::uint8_t>& id) const
+    {
+        for (sc_pkcs15_object_t* object : objectsOfType(SC_PKCS15_TYPE_PRKEY)) {
+            const auto* info = static_cast<const sc_pkcs15_prkey_info_t*>(object->data);
+            if (info != nullptr && std::vector<std::uint8_t>(info->id.value, info->id.value + info->id.len) == id)
+                return object;
+        }
+        return nullptr;
+    }
+
+    KeyTableSources sources;
+    int certificateReads = 0;
+};
+
+/// The key of @p keys the directory lists under @p id; a default record, and
+/// a failure, when there is none.
+KeyData keyUnder(const std::vector<KeyData>& keys, const std::vector<std::uint8_t>& id)
+{
+    for (const auto& key : keys) {
+        if (key.cardId == id)
+            return key;
+    }
+    ADD_FAILURE() << "no key is described under that directory id";
+    return {};
+}
+
+/// The card's driver under another name for as long as this lives: the name
+/// is all the plugin picks a row by.
+struct DriverNamed
+{
+    DriverNamed(sc_card_t* card, const char* name) : card(card), original(card->driver), renamed(*card->driver)
+    {
+        renamed.short_name = name;
+        card->driver = &renamed;
+    }
+    ~DriverNamed()
+    {
+        card->driver = original;
+    }
+    DriverNamed(const DriverNamed&) = delete;
+    DriverNamed& operator=(const DriverNamed&) = delete;
+
+    sc_card_t* card;
+    sc_card_driver* original;
+    sc_card_driver renamed;
+};
+
+void expectOfferedForNothing(const KeyData& key)
+{
+    EXPECT_FALSE(key.canSign);
+    EXPECT_FALSE(key.canDecipher);
+    EXPECT_FALSE(key.canDerive);
+    EXPECT_FALSE(key.canSignPss);
+}
+
+} // namespace
+
+// The rig itself: both keys of the card are described, each under its PIN,
+// and the signature key is one the plugin signs with. The cases below change
+// one answer at a time against this.
+TEST(OpenscCardState, TheCardOfTheseCasesDescribesBothKeys)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+
+    const auto keys = card.tableKeys();
+    ASSERT_EQ(keys.size(), 2U);
+    const auto signature = keyUnder(keys, kSignatureKeyId);
+    EXPECT_EQ(signature.protection, KeyProtection::Pin);
+    EXPECT_EQ(signature.pin, std::optional<PinId>{kSecondSuiteSignaturePin});
+    EXPECT_TRUE(signature.canSign);
+    const auto application = keyUnder(keys, kApplicationKeyId);
+    EXPECT_EQ(application.protection, KeyProtection::Pin);
+    EXPECT_EQ(application.pin, std::optional<PinId>{kSecondSuiteUserPin});
+    EXPECT_TRUE(application.canSign);
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92, 0x93}));
+}
+
+// Only the row that reads state from the card's own objects is ever asked.
+// The same bound card under every other driver name, and under none: neither
+// read is called once, by the listing of the keys or by the listing of the
+// PINs, and the keys are the ones a plugin with no state read describes.
+TEST(OpenscCardState, OnlyTheRowThatReadsStateIsAsked)
+{
+    std::vector<KeyData> withoutAStateRead;
+    {
+        SecondSuiteKeys card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        card.sources.readPinState = nullptr;
+        card.sources.readKeyState = nullptr;
+        withoutAStateRead = card.readKeys();
+        ASSERT_EQ(withoutAStateRead.size(), 2U);
+    }
+
+    for (const char* name : {"PIV-II", "srbeid", "no-such-driver", static_cast<const char*>(nullptr)}) {
+        SCOPED_TRACE(name != nullptr ? name : "(no driver name)");
+        SecondSuiteKeys card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        // Every key says it waits for activation, and every PIN that it is
+        // not active: an answer that would show in the records if it were asked for.
+        InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x04};
+        InjectedStateReads::keyAnswers[0x47] = {SC_SUCCESS, 0x04};
+        for (const int reference : {0x86, 0x92, 0x93})
+            InjectedStateReads::pinAnswers[reference] = SC_ERROR_REF_DATA_NOT_USABLE;
+        const DriverNamed other(card.s->card, name);
+
+        const auto keys = card.readKeys();
+        EXPECT_TRUE(InjectedStateReads::pinsAsked.empty()) << "listing the keys asked about a PIN";
+        EXPECT_TRUE(InjectedStateReads::keysAsked.empty()) << "listing the keys asked about a key";
+        const auto pins = card.pinList();
+        EXPECT_TRUE(InjectedStateReads::pinsAsked.empty()) << "listing the PINs asked about a PIN";
+        EXPECT_TRUE(InjectedStateReads::keysAsked.empty()) << "listing the PINs asked about a key";
+
+        EXPECT_EQ(keys, withoutAStateRead);
+        EXPECT_EQ(pins.size(), 3U);
+        EXPECT_TRUE(card.s->keyTable.has_value()) << "a table no state was read for is kept as it always was";
+    }
+
+    // The row of the second suite is asked: about every PIN for the table
+    // and about every key for the listing of the keys, then about every PIN
+    // again for the listing of the PINs.
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    ASSERT_STREQ(card.s->card->driver->short_name, "srbeid2");
+    (void)card.readKeys();
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92, 0x93}));
+    EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U);
+    (void)card.pinList();
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92, 0x93, 0x86, 0x92, 0x93}));
+    EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U) << "the listing of the PINs asks about no key";
+}
+
+// A run that may not read state asks nothing on the row of the second suite
+// either, and keeps its table as it always did.
+TEST(OpenscCardState, ARunThatMayNotReadAsksAboutNoPinAndNoKey)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x04};
+    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
+    card.s->stateReadAllowed = false;
+
+    const auto keys = card.readKeys();
+    const auto pins = card.pinList();
+
+    EXPECT_TRUE(InjectedStateReads::pinsAsked.empty());
+    EXPECT_TRUE(InjectedStateReads::keysAsked.empty());
+    ASSERT_EQ(keys.size(), 2U);
+    const auto signature = keyUnder(keys, kSignatureKeyId);
+    EXPECT_EQ(signature.protection, KeyProtection::Pin);
+    EXPECT_FALSE(signature.activationPending);
+    EXPECT_EQ(pins.size(), 3U);
+    EXPECT_TRUE(card.s->keyTable.has_value());
+}
+
+// The PIN a key names is not active: which PIN would open the key is not
+// known, so the key is offered for nothing and names no PIN. The same key
+// whose PIN was read, or whose read failed, is the key it always was -- a
+// failed read does not say the PIN is inactive.
+TEST(OpenscCardState, AKeyOfAnInactivePinHasUnknownProtection)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    card.s->stateReadAllowed = false;
+    const auto asToday = card.tableKeys();
+    ASSERT_EQ(asToday.size(), 2U);
+    ASSERT_EQ(keyUnder(asToday, kSignatureKeyId).protection, KeyProtection::Pin);
+    card.s->stateReadAllowed = true;
+
+    card.forgetTheTable();
+    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
+    const auto inactive = card.tableKeys();
+    ASSERT_EQ(inactive.size(), 2U);
+    const auto signature = keyUnder(inactive, kSignatureKeyId);
+    EXPECT_EQ(signature.protection, KeyProtection::Unknown);
+    EXPECT_FALSE(signature.pin.has_value());
+    expectOfferedForNothing(signature);
+    {
+        const auto before = keyUnder(asToday, kSignatureKeyId);
+        auto restored = signature;
+        restored.protection = before.protection;
+        restored.pin = before.pin;
+        restored.canSign = before.canSign;
+        restored.canDecipher = before.canDecipher;
+        restored.canDerive = before.canDerive;
+        restored.canSignPss = before.canSignPss;
+        EXPECT_EQ(restored, before) << "nothing but the protection, the PIN and the four offers differs";
+    }
+    EXPECT_EQ(keyUnder(inactive, kApplicationKeyId), keyUnder(asToday, kApplicationKeyId))
+        << "the key of another PIN is untouched";
+
+    card.forgetTheTable();
+    InjectedStateReads::pinAnswers[0x92] = SC_SUCCESS;
+    EXPECT_EQ(card.tableKeys(), asToday) << "a PIN that was read";
+
+    // The first PIN asked about fails, so the signature PIN is not asked
+    // about at all; then the signature PIN itself fails.
+    for (const int failing : {0x86, 0x92}) {
+        SCOPED_TRACE(failing);
+        card.forgetTheTable();
+        InjectedStateReads::pinAnswers.clear();
+        InjectedStateReads::pinAnswers[failing] = SC_ERROR_CARD_CMD_FAILED;
+        EXPECT_EQ(card.tableKeys(), asToday) << "a PIN whose read failed";
+    }
+}
+
+// A PIN that is not active is not in the list; the others are, and none of
+// them lists the key that named the inactive one.
+TEST(OpenscCardState, AnInactivePinIsNotListed)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const auto everyPin = card.pinList();
+    ASSERT_EQ(everyPin.size(), 3U);
+    const auto listed = [](const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins, const PinId& id) {
+        return std::find_if(pins.begin(), pins.end(), [&](const auto& pin) { return pin.id == id; });
+    };
+    const auto signaturePin = listed(everyPin, kSecondSuiteSignaturePin);
+    ASSERT_NE(signaturePin, everyPin.end());
+    const auto signatureKey = keyUnder(card.readKeys(), kSignatureKeyId).id;
+    EXPECT_EQ(signaturePin->protects, std::vector<KeyId>{signatureKey});
+
+    card.forgetTheTable();
+    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
+    const auto pins = card.pinList();
+
+    ASSERT_EQ(pins.size(), 2U);
+    EXPECT_EQ(listed(pins, kSecondSuiteSignaturePin), pins.end());
+    const auto userPin = listed(pins, kSecondSuiteUserPin);
+    ASSERT_NE(userPin, pins.end());
+    EXPECT_EQ(userPin->protects, std::vector<KeyId>{keyUnder(card.readKeys(), kApplicationKeyId).id});
+    for (const auto& pin : pins) {
+        EXPECT_EQ(std::find(pin.protects.begin(), pin.protects.end(), signatureKey), pin.protects.end())
+            << pin.label << " lists the key of the inactive PIN";
+    }
+}
+
+// A key whose PIN is not active is refused like any key whose PIN is not
+// known: before a PIN is presented and before a key is chosen, whatever is
+// deposited. Nothing at all reaches the card.
+TEST(OpenscSignByKeyId, KeyOfAnInactivePinNeverSigns)
+{
+    const std::vector<std::uint8_t> hash(48, 0x5A);
+    // A value of a length the directory allows for both PINs, and not the value of either.
+    const LibreSCRS::Secure::String sixDigits{std::string_view{"135790"}};
+    const auto signWith = [&](SecondSuiteKeys& card, const KeyId& id) {
+        LibreSCRS::Plugin::SignResult result;
+        const auto run = LibreSCRS::OpenSc::signWithKey(*card.s, id, SignMechanism::ECDSA_SHA384, hash, result);
+        return std::pair{run.refusedPin.has_value(), result.ok()};
+    };
+
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
+    const auto signature = keyUnder(card.tableKeys(), kSignatureKeyId);
+    ASSERT_EQ(signature.protection, KeyProtection::Unknown);
+    ASSERT_TRUE(card.s->keyTable.has_value()) << "the table every operation answers from";
+    card.s->pinDeposits.insert_or_assign(kSecondSuiteSignaturePin, sixDigits);
+    card.s->pinDeposits.insert_or_assign(kSecondSuiteUserPin, sixDigits);
+    const std::size_t sentBefore = card.script.log.size();
+
+    const auto [refusedPin, signedIt] = signWith(card, signature.id);
+
+    EXPECT_FALSE(refusedPin) << "no PIN was presented, so none was refused";
+    EXPECT_FALSE(signedIt);
+    EXPECT_EQ(sentFrom(card.script.log, sentBefore), std::vector<std::string>{})
+        << "no VERIFY, no MANAGE SECURITY ENVIRONMENT and no PERFORM SECURITY OPERATION";
+    EXPECT_TRUE(LibreSCRS::OpenSc::keptTableRefuses(*card.s, signature.id));
+    EXPECT_EQ(card.s->pinDeposits.size(), 2U) << "deposits stay where the host put them";
+
+    // Control: the same key of the same card with its PIN read is not
+    // refused by the table, and its PIN is presented.
+    SecondSuiteKeys active;
+    ASSERT_EQ(active.bindRc, SC_SUCCESS);
+    const auto activeKey = keyUnder(active.tableKeys(), kSignatureKeyId);
+    ASSERT_EQ(activeKey.protection, KeyProtection::Pin);
+    EXPECT_FALSE(LibreSCRS::OpenSc::keptTableRefuses(*active.s, activeKey.id));
+    active.s->pinDeposits.insert_or_assign(kSecondSuiteSignaturePin, sixDigits);
+    const std::size_t activeSentBefore = active.script.log.size();
+    (void)signWith(active, activeKey.id);
+    const auto& log = active.script.log;
+    EXPECT_TRUE(std::any_of(log.begin() + static_cast<std::ptrdiff_t>(activeSentBefore), log.end(),
+                            [](const APDUCommand& cmd) { return cmd.ins == 0x20 && !cmd.data.empty(); }))
+        << "the control key was not asked for its PIN: the refusal above proves nothing";
+}
+
+// A table built while a state read failed is handed out and not kept: it
+// would say for the rest of the session that no PIN is inactive when none
+// was asked. The next call builds again, and a table whose state reads all
+// came to an answer is kept.
+TEST(OpenscCardState, AKeyTableBuiltOnAFailedReadIsNotKept)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    card.s->stateReadAllowed = false;
+    const auto asToday = card.tableKeys();
+    card.s->stateReadAllowed = true;
+    card.forgetTheTable();
+
+    InjectedStateReads::pinAnswers[0x86] = SC_ERROR_CARD_CMD_FAILED;
+    const int readsBeforeFirst = card.certificateReads;
+    const auto first = LibreSCRS::OpenSc::keyTableOf(*card.s, card.sources);
+    EXPECT_GT(card.certificateReads, readsBeforeFirst);
+    EXPECT_EQ(first.table.keys, asToday) << "the keys are described as without a state read";
+    EXPECT_EQ(first.keyObjects.size(), first.table.keys.size()) << "a published key without its object";
+    EXPECT_FALSE(card.s->keyTable.has_value()) << "a table from a failed state read was kept";
+    EXPECT_TRUE(card.s->keyObjects.empty());
+
+    InjectedStateReads::pinAnswers.clear();
+    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
+    const int readsBeforeSecond = card.certificateReads;
+    const auto second = LibreSCRS::OpenSc::keyTableOf(*card.s, card.sources);
+    EXPECT_GT(card.certificateReads, readsBeforeSecond) << "the table was not built again";
+    EXPECT_EQ(keyUnder(second.table.keys, kSignatureKeyId).protection, KeyProtection::Unknown);
+    ASSERT_TRUE(card.s->keyTable.has_value()) << "a table whose state reads all answered was not kept";
+    EXPECT_EQ(card.s->keyTable->keys, second.table.keys);
+    EXPECT_EQ(card.s->keyObjects, second.keyObjects);
+
+    const int readsBeforeThird = card.certificateReads;
+    const std::size_t pinsAskedBeforeThird = InjectedStateReads::pinsAsked.size();
+    const auto third = LibreSCRS::OpenSc::keyTableOf(*card.s, card.sources);
+    EXPECT_EQ(card.certificateReads, readsBeforeThird) << "a kept table is not read again";
+    EXPECT_EQ(InjectedStateReads::pinsAsked.size(), pinsAskedBeforeThird) << "nor are its PINs asked about again";
+    EXPECT_EQ(third.table.keys, second.table.keys);
+}
+
+// A PIN the card cannot be asked about -- nothing was sent for it -- does not
+// keep the table from being kept: the next call would learn no more. Only a
+// read the card failed does.
+TEST(OpenscCardState, AKeyTableWithAPinThatCannotBeAskedAboutIsKept)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    card.s->stateReadAllowed = false;
+    const auto asToday = card.tableKeys();
+    card.s->stateReadAllowed = true;
+    card.forgetTheTable();
+    // The unblocking code stops being a PIN object: there is no state query for it.
+    sc_pkcs15_auth_info_t* unblocking = nullptr;
+    for (sc_pkcs15_object_t* object : card.objectsOfType(SC_PKCS15_TYPE_AUTH_PIN)) {
+        auto* info = static_cast<sc_pkcs15_auth_info_t*>(object->data);
+        if (info != nullptr && info->attrs.pin.reference == 0x93)
+            unblocking = info;
+    }
+    ASSERT_NE(unblocking, nullptr);
+    unblocking->auth_type = SC_PKCS15_PIN_AUTH_TYPE_BIOMETRIC;
+
+    const auto built = LibreSCRS::OpenSc::keyTableOf(*card.s, card.sources);
+
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92})) << "the other PINs are asked about";
+    EXPECT_EQ(built.table.keys, asToday);
+    ASSERT_TRUE(card.s->keyTable.has_value()) << "a PIN that was never asked about kept the table from being kept";
+    EXPECT_EQ(card.s->keyTable->keys, built.table.keys);
+
+    // The same card with a read the card failed is still not kept.
+    card.forgetTheTable();
+    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_CARD_CMD_FAILED;
+    (void)LibreSCRS::OpenSc::keyTableOf(*card.s, card.sources);
+    EXPECT_FALSE(card.s->keyTable.has_value());
+}
+
+// A key the card says is deactivated waits for its activation step. This
+// plugin has no command for that step, so it does not offer it; what the key
+// is offered for stays what the table says.
+TEST(OpenscCardState, ADeactivatedKeyWaitsForActivation)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const auto table = card.tableKeys();
+    InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x04};
+
+    const auto keys = card.readKeys();
+
+    ASSERT_EQ(keys.size(), 2U);
+    auto signature = keyUnder(keys, kSignatureKeyId);
+    EXPECT_TRUE(signature.activationPending);
+    EXPECT_FALSE(signature.activatable);
+    signature.activationPending = false;
+    EXPECT_EQ(signature, keyUnder(table, kSignatureKeyId)) << "nothing but the activation state differs";
+    EXPECT_EQ(keyUnder(keys, kApplicationKeyId), keyUnder(table, kApplicationKeyId));
+    ASSERT_TRUE(card.s->keyTable.has_value());
+    EXPECT_EQ(card.s->keyTable->keys, table) << "the table the session keeps was changed";
+}
+
+// A key that is still being initialised, or is terminated, is offered for
+// nothing: the card would refuse every use of it. It does not wait for an
+// activation step.
+TEST(OpenscCardState, AKeyBeingInitialisedOrTerminatedOffersNothing)
+{
+    for (const int lifeCycle : {0x03, 0x0F}) {
+        SCOPED_TRACE(lifeCycle);
+        SecondSuiteKeys card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        const auto table = card.tableKeys();
+        ASSERT_TRUE(keyUnder(table, kSignatureKeyId).canSign) << "the key must be offered for something first";
+        InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, lifeCycle};
+
+        const auto keys = card.readKeys();
+
+        ASSERT_EQ(keys.size(), 2U);
+        auto signature = keyUnder(keys, kSignatureKeyId);
+        expectOfferedForNothing(signature);
+        EXPECT_FALSE(signature.activationPending);
+        EXPECT_FALSE(signature.activatable);
+        EXPECT_EQ(signature.protection, KeyProtection::Pin) << "its PIN is still known";
+        signature.canSign = keyUnder(table, kSignatureKeyId).canSign;
+        signature.canDecipher = keyUnder(table, kSignatureKeyId).canDecipher;
+        signature.canDerive = keyUnder(table, kSignatureKeyId).canDerive;
+        signature.canSignPss = keyUnder(table, kSignatureKeyId).canSignPss;
+        EXPECT_EQ(signature, keyUnder(table, kSignatureKeyId)) << "nothing but the four offers differs";
+        EXPECT_EQ(keyUnder(keys, kApplicationKeyId), keyUnder(table, kApplicationKeyId));
+    }
+}
+
+// Every other answer changes nothing: an active key, a key that shows no
+// life cycle, a value this plugin has no rule for, and a read that failed.
+// After the first failure the keys behind it are not asked about.
+TEST(OpenscCardState, AnyOtherKeyStateChangesNothing)
+{
+    for (const int lifeCycle : {0x05, -1, 0x07}) {
+        SCOPED_TRACE(lifeCycle);
+        SecondSuiteKeys card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        const auto table = card.tableKeys();
+        InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, lifeCycle};
+        InjectedStateReads::keyAnswers[0x47] = {SC_SUCCESS, lifeCycle};
+        EXPECT_EQ(card.readKeys(), table);
+        EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U);
+    }
+
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const auto table = card.tableKeys();
+    (void)card.readKeys();
+    ASSERT_EQ(InjectedStateReads::keysAsked.size(), 2U);
+    const unsigned int firstAsked = InjectedStateReads::keysAsked[0].reference;
+    const unsigned int secondAsked = InjectedStateReads::keysAsked[1].reference;
+    InjectedStateReads::keysAsked.clear();
+
+    // The failed read leaves a value behind, and the key after it would say
+    // it is deactivated: neither is taken.
+    InjectedStateReads::keyAnswers[firstAsked] = {SC_ERROR_CARD_CMD_FAILED, 0x04};
+    InjectedStateReads::keyAnswers[secondAsked] = {SC_SUCCESS, 0x04};
+    EXPECT_EQ(card.readKeys(), table);
+    ASSERT_EQ(InjectedStateReads::keysAsked.size(), 1U) << "a key was asked about after a read had failed";
+    EXPECT_EQ(InjectedStateReads::keysAsked[0].reference, firstAsked);
+
+    // The failure ends that listing only: the next one asks again.
+    InjectedStateReads::keysAsked.clear();
+    InjectedStateReads::keyAnswers[firstAsked] = {SC_SUCCESS, 0x05};
+    const auto next = card.readKeys();
+    EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U);
+    for (const auto& key : next)
+        EXPECT_EQ(key.activationPending,
+                  key.cardId == std::vector<std::uint8_t>{static_cast<std::uint8_t>(secondAsked)});
+}
+
+// The state of a key is asked for by every listing of the keys and is not
+// kept with the table: a key activated between two listings no longer waits.
+TEST(OpenscCardState, TheKeyStateIsReadOnEveryCall)
+{
+    SecondSuiteKeys card;
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x04};
+    EXPECT_TRUE(keyUnder(card.readKeys(), kSignatureKeyId).activationPending);
+    const int readsAfterFirst = card.certificateReads;
+    ASSERT_EQ(InjectedStateReads::keysAsked.size(), 2U);
+
+    InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x05};
+    EXPECT_FALSE(keyUnder(card.readKeys(), kSignatureKeyId).activationPending);
+    EXPECT_EQ(InjectedStateReads::keysAsked.size(), 4U) << "the second listing did not ask";
+    EXPECT_EQ(card.certificateReads, readsAfterFirst) << "the table itself is the one the session keeps";
+}
+
+// A key is asked about in the DF its directory record names -- on the
+// measured card the record's path is that DF, the root and one DF below it,
+// and is passed whole -- and by the reference of that record. A record without a path is asked
+// about in the DF of the application. A record that names its place any
+// other way, or has none, is not asked about; the keys after it are.
+TEST(OpenscCardState, TheKeyStateIsAskedInTheKeysOwnDf)
+{
+    using Bytes = std::vector<std::uint8_t>;
+    const auto questionAbout = [](unsigned int reference) -> std::optional<InjectedStateReads::KeyQuestion> {
+        for (const auto& question : InjectedStateReads::keysAsked) {
+            if (question.reference == reference)
+                return question;
+        }
+        return std::nullopt;
+    };
+
+    {
+        SecondSuiteKeys card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        (void)card.readKeys();
+        ASSERT_EQ(InjectedStateReads::keysAsked.size(), 2U);
+        const auto signature = questionAbout(0x46);
+        ASSERT_TRUE(signature.has_value());
+        EXPECT_EQ(signature->df, (Bytes{0x3F, 0x00, 0x0D, 0xF5}));
+        EXPECT_EQ(signature->pathType, SC_PATH_TYPE_PATH);
+        const auto application = questionAbout(0x47);
+        ASSERT_TRUE(application.has_value());
+        EXPECT_EQ(application->df, (Bytes{0x3F, 0x00, 0x50, 0x15}));
+    }
+
+    // What the record of the signature key is changed into, and where the
+    // key is then asked about; nothing for a key that must not be asked about.
+    struct Shape
+    {
+        const char* name;
+        void (*reshape)(sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t&);
+        std::optional<Bytes> df;
+    };
+    const Shape shapes[] = {
+        {"no path: the DF of the application", [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) { key.path = {}; },
+         Bytes{0x3F, 0x00, 0x50, 0x15}},
+        {"no path, and no application DF known",
+         [](sc_pkcs15_card_t& card, sc_pkcs15_prkey_info_t& key) {
+             key.path = {};
+             card.file_app = nullptr;
+         },
+         std::nullopt},
+        {"a path by application identifier",
+         [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) {
+             key.path.aid.len = 5;
+             std::memset(key.path.aid.value, 0xA0, 5);
+         },
+         std::nullopt},
+        {"an application identifier alone",
+         [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) {
+             key.path = {};
+             key.path.aid.len = 5;
+             std::memset(key.path.aid.value, 0xA0, 5);
+         },
+         std::nullopt},
+        {"a DF name", [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) { key.path.type = SC_PATH_TYPE_DF_NAME; },
+         std::nullopt},
+        {"a path that does not start at the root",
+         [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) {
+             key.path.value[0] = 0x0D;
+             key.path.value[1] = 0xF5;
+             key.path.len = 2;
+         },
+         std::nullopt},
+        {"a path longer than the root and one DF",
+         [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) {
+             key.path.value[4] = 0x44;
+             key.path.value[5] = 0x01;
+             key.path.len = 6;
+         },
+         std::nullopt},
+        {"a reference the card has no key object under",
+         [](sc_pkcs15_card_t&, sc_pkcs15_prkey_info_t& key) { key.key_reference = 0x80; }, std::nullopt},
+    };
+    for (const auto& shape : shapes) {
+        SCOPED_TRACE(shape.name);
+        SecondSuiteKeys card;
+        ASSERT_EQ(card.bindRc, SC_SUCCESS);
+        const auto table = card.tableKeys();
+        sc_pkcs15_object_t* object = card.keyObject(kSignatureKeyId);
+        ASSERT_NE(object, nullptr);
+        auto* info = static_cast<sc_pkcs15_prkey_info_t*>(object->data);
+        const unsigned int reference = static_cast<unsigned int>(info->key_reference);
+        ASSERT_EQ(reference, 0x46U);
+        sc_file_t* const applicationFile = card.s->p15card->file_app;
+        ASSERT_NE(applicationFile, nullptr);
+        shape.reshape(*card.s->p15card, *info);
+        InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x04};
+        InjectedStateReads::keyAnswers[0x80] = {SC_SUCCESS, 0x04};
+        InjectedStateReads::keyAnswers[0x47] = {SC_SUCCESS, 0x04};
+
+        const auto keys = card.readKeys();
+        card.s->p15card->file_app = applicationFile;
+
+        const auto asked = questionAbout(static_cast<unsigned int>(info->key_reference));
+        ASSERT_EQ(asked.has_value(), shape.df.has_value());
+        ASSERT_EQ(keys.size(), 2U);
+        EXPECT_EQ(keyUnder(keys, kSignatureKeyId).activationPending, shape.df.has_value());
+        if (shape.df) {
+            EXPECT_EQ(asked->df, *shape.df);
+            EXPECT_EQ(asked->pathType, SC_PATH_TYPE_PATH);
+        }
+        // A key that is not asked about ends nothing: the other key is asked about.
+        EXPECT_TRUE(questionAbout(0x47).has_value());
+        EXPECT_TRUE(keyUnder(keys, kApplicationKeyId).activationPending);
+    }
+}
+
+// ── one table of card states, both plugins ──────────────────────────────────
+//
+// The states of a card of the second applet suite, through this plugin's
+// entry points and the driver of the suite: for every scenario of the shared
+// table the PIN list and the keys are what the table says -- the table the
+// pkcs15 plugin is held to over the same scripted card. Neither state read
+// is injected here: the plugin's own reads run, and what they send is judged
+// too.
+
+namespace {
+
+using LibreSCRS::TestSupport::answeredInsteadIn;
+using LibreSCRS::TestSupport::cardOf;
+using LibreSCRS::TestSupport::expectKeysOf;
+using LibreSCRS::TestSupport::expectPinsOf;
+using LibreSCRS::TestSupport::secondSuiteStateScenarios;
+using LibreSCRS::TestSupport::StateScenario;
+
+/// The card of a scenario behind the adapter, with the scenario's refusal
+/// armed; every refusal given is counted in @p refusals.
+OpenscScriptedSdoCard scriptOf(const StateScenario& scenario, std::shared_ptr<std::size_t> refusals = nullptr)
+{
+    OpenscScriptedSdoCard script{cardOf(scenario)};
+    script.answerInstead = answeredInsteadIn(scenario, std::move(refusals));
+    return script;
+}
+
+/// The DF the card of the scenarios holds each object a state read asks for
+/// in, by the second byte of the object's identifier: the user PIN and the
+/// unblocking code in the root, the signature PIN and its key in the
+/// signature DF, the key of the application in the application's DF.
+const std::map<std::uint8_t, std::uint16_t> kHomeOfObject{
+    {0x06, 0x3F00}, {0x13, 0x3F00}, {0x12, 0x0DF5}, {0x46, 0x0DF5}, {0x47, 0x5015}};
+/// The object of the card access number, in the root.
+constexpr std::uint8_t kCardAccessNumberObject = 0x02;
+
+/// The commands of @p script from @p from on are SELECT, READ BINARY and the
+/// query for an object, and nothing else; every query asks for one of the
+/// objects of @ref kHomeOfObject, never for the card access number, and was
+/// sent while the DF that holds the object was current.
+/// @return how many queries for an object there were.
+std::size_t expectOnlyReadsEachObjectInItsDf(const OpenscScriptedSdoCard& script, std::size_t from)
+{
+    std::size_t objectQueries = 0;
+    for (std::size_t i = from; i < script.log.size(); ++i) {
+        const auto& cmd = script.log[i];
+        const std::string text = OpenscScriptedSdoCard::hex(cmd);
+        EXPECT_TRUE(cmd.ins == 0xA4 || cmd.ins == 0xB0 || cmd.ins == 0xCB) << text;
+        if (cmd.ins != 0xCB)
+            continue;
+        ++objectQueries;
+        if (cmd.data.size() < 7) {
+            ADD_FAILURE() << "a query that names no object: " << text;
+            continue;
+        }
+        const std::uint8_t object = cmd.data[6];
+        EXPECT_NE(object, kCardAccessNumberObject) << text;
+        const auto home = kHomeOfObject.find(object);
+        if (home == kHomeOfObject.end()) {
+            ADD_FAILURE() << "a query for an object no state read asks for: " << text;
+            continue;
+        }
+        EXPECT_EQ(script.currentDfAt[i], home->second) << text;
+    }
+    return objectQueries;
+}
+
+// One suite for the cases of the table and for the single cases beside them,
+// so that every case about the scenarios is found under the one name. The
+// table's cases are TEST_P; a single case is a TEST_F on the same fixture and
+// has no parameter: it must not call GetParam().
+class OpenscSecondSuiteScenarios : public testing::TestWithParam<StateScenario>
+{};
+
+} // namespace
+
+TEST_P(OpenscSecondSuiteScenarios, ThePluginPublishesWhatTheTableSays)
+{
+    const StateScenario& scenario = GetParam();
+    const auto refusals = std::make_shared<std::size_t>(0);
+    ClaimedScriptedCard<OpenscScriptedSdoCard> card("SecondSuiteScenarioReader", scriptOf(scenario, refusals));
+    ASSERT_TRUE(card.claim(OpenscScriptedSdoCard::atr()));
+    const std::size_t claimed = card.script.log.size();
+
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    const auto keys = card.h.plugin->readKeys(*card.session);
+
+    expectPinsOf(scenario, pins);
+    expectKeysOf(scenario, keys);
+    EXPECT_GT(expectOnlyReadsEachObjectInItsDf(card.script, claimed), 0U) << "the card was not asked about any object";
+    if (scenario.usageRefusal) {
+        EXPECT_GT(*refusals, 0U) << "the refusal of the scenario was never given";
+    }
+    EXPECT_TRUE(card.script.unexpected.empty())
+        << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+}
+
+INSTANTIATE_TEST_SUITE_P(, OpenscSecondSuiteScenarios, testing::ValuesIn(secondSuiteStateScenarios()),
+                         [](const testing::TestParamInfo<StateScenario>& info) { return info.param.name; });
+
+namespace {
+
+/// The scripted card of the second suite behind a secure channel that is
+/// already open on the card session: the plugin claims it without binding,
+/// and the first operation binds it inside the channel.
+struct ClaimedUnderSecureMessaging
+{
+    ClaimedUnderSecureMessaging(const char* reader, OpenscScriptedSdoCard initial)
+        : live(reader), script(std::move(initial))
+    {
+        live.channel->transmitHandler = [this](const APDUCommand& cmd) { return script(cmd); };
+    }
+
+    [[nodiscard]] bool claim()
+    {
+        return h.plugin->canHandleConnection(OpenscScriptedSdoCard::atr(), *live.session);
+    }
+
+    PluginHandle h;
+    LiveSmSession live;
+    OpenscScriptedSdoCard script;
+};
+
+/// How many commands of @p log from @p from on carry the instruction @p ins.
+std::size_t countOfInstruction(const std::vector<APDUCommand>& log, std::size_t from, std::uint8_t ins)
+{
+    std::size_t count = 0;
+    for (std::size_t i = from; i < log.size(); ++i)
+        count += log[i].ins == ins ? 1 : 0;
+    return count;
+}
+
+/// The measured card with certificates whose user PIN is changed by its old
+/// and new value alone: the measured rule asks for a right first that
+/// presenting the PIN does not give.
+LibreSCRS::TestSupport::ScriptedSdoCard cardWhoseUserPinChangesFreely()
+{
+    auto card = secondSuiteCardWithCertificates();
+    card.setAcl(LibreSCRS::TestSupport::ScriptedSdoCard::kMf, 0x06, {0x00, 0x00, 0x13, 0x00, 0x0C});
+    return card;
+}
+
+/// A new value for the user PIN of that card. Made up.
+const LibreSCRS::Secure::String kNewUserPin{"135790"};
+
+} // namespace
+
+// Under a secure channel the card is asked about no object: the PIN list is
+// the one the directory alone gives -- every PIN as the directory describes
+// it, no counter -- and no key waits for activation, whatever its object
+// says. The card is the one of the first scenario, whose signature PIN is in
+// transport mode and whose signature key is deactivated.
+TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingNothingIsRead)
+{
+    const StateScenario& measured = secondSuiteStateScenarios().front();
+    ClaimedUnderSecureMessaging card("SecondSuiteSmReader", scriptOf(measured));
+    ASSERT_TRUE(card.claim());
+
+    const auto pins = card.h.plugin->getPINList(*card.live.session);
+    const auto keys = card.h.plugin->readKeys(*card.live.session);
+
+    EXPECT_GT(countOfInstruction(card.script.log, 0, 0xB0), 0U) << "rig: the card was not read at all";
+    EXPECT_EQ(countOfInstruction(card.script.log, 0, 0xCB), 0U) << "an object was asked for under the channel";
+    EXPECT_EQ(countOfInstruction(card.script.log, 0, 0x20), 0U);
+
+    ASSERT_EQ(pins.size(), 3U);
+    for (const auto& pin : pins) {
+        SCOPED_TRACE(pin.label);
+        EXPECT_EQ(pin.state, LibreSCRS::Plugin::PinState::Operational);
+        EXPECT_FALSE(pin.retriesLeft.has_value());
+    }
+    ASSERT_EQ(keys.size(), 2U);
+    for (const auto& key : keys)
+        EXPECT_FALSE(key.activationPending);
+    EXPECT_TRUE(card.script.unexpected.empty())
+        << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+
+    // The same card with no channel on its session is asked, and says otherwise.
+    ClaimedScriptedCard<OpenscScriptedSdoCard> plain("SecondSuiteNoSmReader", scriptOf(measured));
+    ASSERT_TRUE(plain.claim(OpenscScriptedSdoCard::atr()));
+    const std::size_t claimed = plain.script.log.size();
+    expectPinsOf(measured, plain.h.plugin->getPINList(*plain.session));
+    EXPECT_GT(countOfInstruction(plain.script.log, claimed, 0xCB), 0U);
+}
+
+// The state read by a listing is published and kept nowhere else: the three
+// fields of every PIN object OpenSC holds for the card are after the
+// listings what the binding left there. The plugin's own state read runs
+// here, through the driver that bound the card.
+TEST_F(OpenscSecondSuiteScenarios, AfterAReadTheObjectsAreAsBound)
+{
+    const StateScenario& measured = secondSuiteStateScenarios().front();
+    BoundSecondSuiteCard card{cardOf(measured)};
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+
+    struct Held
+    {
+        int triesLeft;
+        int maxTries;
+        int loggedIn;
+        bool operator==(const Held&) const = default;
+    };
+    const auto heldNow = [&card] {
+        std::map<int, Held> held;
+        for (const sc_pkcs15_object_t* object : card.objectsOfType(SC_PKCS15_TYPE_AUTH_PIN)) {
+            const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(object->data);
+            held[info->attrs.pin.reference] = {info->tries_left, info->max_tries, info->logged_in};
+        }
+        return held;
+    };
+    const auto bound = heldNow();
+    ASSERT_EQ(bound.size(), 3U);
+
+    const auto sources = LibreSCRS::OpenSc::keyTableSourcesOf(card.s->p15card);
+    const std::size_t from = card.script.log.size();
+    card.s->stateReadAllowed = true;
+    const auto pins = LibreSCRS::OpenSc::pinListOf(*card.s, sources);
+    const auto keys = LibreSCRS::OpenSc::readKeysOf(*card.s, sources);
+    card.s->stateReadAllowed = false;
+
+    // The read happened and was published.
+    expectPinsOf(measured, pins);
+    expectKeysOf(measured, keys);
+    EXPECT_GT(expectOnlyReadsEachObjectInItsDf(card.script, from), 0U);
+
+    const auto after = heldNow();
+    ASSERT_EQ(after.size(), bound.size());
+    for (const auto& [reference, held] : bound) {
+        SCOPED_TRACE("PIN reference " + std::to_string(reference));
+        const auto now = after.find(reference);
+        ASSERT_NE(now, after.end());
+        EXPECT_EQ(now->second.triesLeft, held.triesLeft);
+        EXPECT_EQ(now->second.maxTries, held.maxTries);
+        EXPECT_EQ(now->second.loggedIn, held.loggedIn);
+    }
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// A change of a PIN under a secure channel is the last thing the card is sent
+// for it: no object is asked for afterwards, and the PIN is not asked how
+// many tries it has left. The same change with no channel on the session is
+// followed by the read of the PIN's object.
+TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingAChangeAsksTheCardNothing)
+{
+    using LibreSCRS::TestSupport::kScenarioUserPin;
+    using LibreSCRS::TestSupport::kUserPin;
+    const LibreSCRS::Secure::String oldPin{std::string{kUserPin}};
+    const auto changeAt = [](const std::vector<APDUCommand>& log) {
+        return static_cast<std::size_t>(
+            std::find_if(log.begin(), log.end(), [](const APDUCommand& cmd) { return cmd.ins == 0x24; }) - log.begin());
+    };
+
+    {
+        ClaimedUnderSecureMessaging card("SecondSuiteSmChangeReader",
+                                         OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
+        ASSERT_TRUE(card.claim());
+        const auto result = card.h.plugin->changePIN(*card.live.session, kScenarioUserPin, oldPin, kNewUserPin);
+        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
+
+        const auto& log = card.script.log;
+        const std::size_t change = changeAt(log);
+        ASSERT_LT(change, log.size()) << "the change was not sent";
+        EXPECT_EQ(countOfInstruction(log, 0, 0x24), 1U);
+        EXPECT_EQ(countOfInstruction(log, change + 1, 0xCB), 0U);
+        for (std::size_t i = change + 1; i < log.size(); ++i)
+            EXPECT_FALSE(log[i].ins == 0x20 && log[i].data.empty()) << OpenscScriptedSdoCard::hex(log[i]);
+        EXPECT_EQ(countOfInstruction(log, 0, 0xCB), 0U) << "an object was asked for under the channel";
+        EXPECT_TRUE(card.script.unexpected.empty())
+            << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+    }
+
+    {
+        ClaimedScriptedCard<OpenscScriptedSdoCard> card("SecondSuiteNoSmChangeReader",
+                                                        OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
+        ASSERT_TRUE(card.claim(OpenscScriptedSdoCard::atr()));
+        const auto result = card.h.plugin->changePIN(*card.session, kScenarioUserPin, oldPin, kNewUserPin);
+        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
+        EXPECT_EQ(result.retriesLeft, 3);
+
+        const auto& log = card.script.log;
+        const std::size_t change = changeAt(log);
+        ASSERT_LT(change, log.size()) << "the change was not sent";
+        EXPECT_GT(countOfInstruction(log, change + 1, 0xCB), 0U) << "the PIN's object was not read after the change";
+        for (std::size_t i = change + 1; i < log.size(); ++i)
+            EXPECT_FALSE(log[i].ins == 0x20 && log[i].data.empty()) << OpenscScriptedSdoCard::hex(log[i]);
+    }
+}
+
+// ── the DF a PIN is asked about in ──────────────────────────────────────────
+//
+// The object of a PIN is read from the DF that holds it, selected for that
+// PIN: the DF its directory record names, and for a record without a path
+// the place the PIN's scope names. Each case below reads its PIN after a PIN
+// of another DF, so a read that relied on the DF left selected would ask in
+// the wrong one, and the card would know no such object there.
+
+namespace {
+
+/// The four directory records of the measured card's PINs, each replaceable.
+struct PinDirectory
+{
+    using Bytes = std::vector<std::uint8_t>;
+    Bytes cardAccessNumber =
+        LibreSCRS::TestSupport::pinRecordWithProtector("PACE CAN", 0x02, 0x02, 0xB8, {0x3F, 0x00}, {}, {6, 6, 6});
+    Bytes user =
+        LibreSCRS::TestSupport::pinRecordWithProtector("User PIN", 0x06, 0x86, 0x08, {0x3F, 0x00}, {0x03}, {6, 6, 10});
+    Bytes signature = LibreSCRS::TestSupport::pinRecordWithProtector("Signature PIN", 0x22, 0x92, 0x48,
+                                                                     {0x3F, 0x00, 0x0D, 0xF5}, {0x03}, {6, 6, 10});
+    Bytes unblocking =
+        LibreSCRS::TestSupport::pinRecordWithProtector("Global PUK", 0x03, 0x93, 0x99, {0x3F, 0x00}, {}, {10, 10, 10});
+
+    [[nodiscard]] Bytes file() const
+    {
+        return LibreSCRS::TestSupport::joined({cardAccessNumber, user, signature, unblocking});
+    }
+};
+
+constexpr std::uint16_t kAuthenticationObjectDirectory = 0x4408;
+
+/// The records above are a copy of the measured card's: a case that replaces
+/// one of them changes nothing else only for as long as the copy is exact.
+void expectThePinDirectoryIsTheMeasuredOne()
+{
+    EXPECT_EQ(PinDirectory{}.file(), secondSuiteCardWithCertificates().files.at(kAuthenticationObjectDirectory))
+        << "the PIN records of these cases are no longer the measured card's";
+}
+
+/// The PIN object OpenSC holds under @p reference.
+const sc_pkcs15_auth_info_t* pinInfoOf(const BoundSecondSuiteCard& card, int reference)
+{
+    for (const sc_pkcs15_object_t* object : card.objectsOfType(SC_PKCS15_TYPE_AUTH_PIN)) {
+        const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(object->data);
+        if (info != nullptr && info->attrs.pin.reference == reference)
+            return info;
+    }
+    return nullptr;
+}
+
+/// The PIN list of @p card as a run that may read state gives it, with the
+/// plugin's own state reads.
+std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListReadingState(BoundSecondSuiteCard& card)
+{
+    card.s->stateReadAllowed = true;
+    auto pins = LibreSCRS::OpenSc::pinListOf(*card.s, LibreSCRS::OpenSc::keyTableSourcesOf(card.s->p15card));
+    card.s->stateReadAllowed = false;
+    return pins;
+}
+
+/// Every read of the control part of the object @p object among the commands
+/// of @p script from @p from on stands right after a SELECT that is
+/// @p select, and arrived while @p df was current.
+/// @return how many of those reads followed a query that was sent in another DF.
+std::size_t expectObjectSelectedThenRead(const OpenscScriptedSdoCard& script, std::size_t from, std::uint8_t object,
+                                         std::uint16_t df, const std::string& select)
+{
+    std::size_t reads = 0;
+    std::size_t afterAnotherDf = 0;
+    std::optional<std::uint16_t> dfOfLastQuery;
+    for (std::size_t i = from; i < script.log.size(); ++i) {
+        const auto& cmd = script.log[i];
+        if (cmd.ins != 0xCB)
+            continue;
+        const bool controlPartOfObject = cmd.data.size() == 10 && cmd.data[6] == object;
+        if (controlPartOfObject) {
+            ++reads;
+            EXPECT_EQ(script.currentDfAt[i], df) << OpenscScriptedSdoCard::hex(cmd);
+            if (i == from) {
+                ADD_FAILURE() << "no SELECT stands before the read";
+            } else {
+                EXPECT_EQ(OpenscScriptedSdoCard::hex(script.log[i - 1]), select);
+            }
+            if (dfOfLastQuery && *dfOfLastQuery != df)
+                ++afterAnotherDf;
+        }
+        dfOfLastQuery = script.currentDfAt[i];
+    }
+    EXPECT_GT(reads, 0U) << "the object was not asked for";
+    return afterAnotherDf;
+}
+
+const std::string kSelectMasterFile = "00A4000C 02 3F00";
+
+/// The entry of @p pins published under @p id; nullptr when there is none.
+const LibreSCRS::Plugin::PinStatusEntry* listedUnder(const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins,
+                                                     const PinId& id)
+{
+    const auto at = std::find_if(pins.begin(), pins.end(), [&](const auto& entry) { return entry.id == id; });
+    return at == pins.end() ? nullptr : &*at;
+}
+
+} // namespace
+
+TEST(OpenscSecondSuiteCard, AGlobalPinWithoutAPathIsReadInTheMasterFile)
+{
+    using LibreSCRS::Plugin::PinState;
+    expectThePinDirectoryIsTheMeasuredOne();
+    // The user PIN and the unblocking code, of the whole card, with no path in their records.
+    PinDirectory directory;
+    directory.user =
+        LibreSCRS::TestSupport::pinRecordWithProtector("User PIN", 0x06, 0x86, 0x08, {}, {0x03}, {6, 6, 10});
+    directory.unblocking =
+        LibreSCRS::TestSupport::pinRecordWithProtector("Global PUK", 0x03, 0x93, 0x99, {}, {}, {10, 10, 10});
+    auto state = secondSuiteCardWithCertificates();
+    state.files[kAuthenticationObjectDirectory] = directory.file();
+
+    BoundSecondSuiteCard card{std::move(state)};
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    for (const int reference : {0x86, 0x93}) {
+        const auto* info = pinInfoOf(card, reference);
+        ASSERT_NE(info, nullptr);
+        ASSERT_EQ(info->path.len, 0U) << "rig: the record carries a path";
+        ASSERT_EQ(info->path.aid.len, 0U);
+    }
+
+    const std::size_t from = card.script.log.size();
+    const auto pins = pinListReadingState(card);
+
+    const auto* user = listedUnder(pins, PinId{0x86, PinScope::Global, {}});
+    ASSERT_NE(user, nullptr);
+    EXPECT_EQ(user->state, PinState::Operational);
+    EXPECT_EQ(user->retriesLeft, 3);
+    const auto* unblocking = listedUnder(pins, PinId{0x93, PinScope::Global, {}});
+    ASSERT_NE(unblocking, nullptr);
+    EXPECT_EQ(unblocking->state, PinState::Operational);
+    EXPECT_EQ(unblocking->retriesLeft, 5);
+
+    (void)expectObjectSelectedThenRead(card.script, from, 0x06, 0x3F00, kSelectMasterFile);
+    EXPECT_GT(expectObjectSelectedThenRead(card.script, from, 0x13, 0x3F00, kSelectMasterFile), 0U)
+        << "the unblocking code was never read after a PIN of another DF";
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// A PIN of the application whose record carries no path is read in the DF of
+// the application. The signature PIN is that PIN here: its object is held by
+// the application's DF, and its record says "local" and names no place.
+TEST(OpenscSecondSuiteCard, AnApplicationPinWithoutAPathIsReadInTheApplicationDf)
+{
+    using LibreSCRS::Plugin::PinState;
+    constexpr std::uint16_t applicationDf = 0x5015, signatureDf = 0x0DF5;
+    constexpr std::uint8_t signaturePinObject = 0x12;
+    expectThePinDirectoryIsTheMeasuredOne();
+    PinDirectory directory;
+    directory.signature =
+        LibreSCRS::TestSupport::pinRecordWithProtector("Signature PIN", 0x22, 0x92, 0x48, {}, {0x03}, {6, 6, 10});
+    auto state = secondSuiteCardWithCertificates();
+    state.files[kAuthenticationObjectDirectory] = directory.file();
+    state.objects[applicationDf][signaturePinObject] = state.objects[signatureDf].at(signaturePinObject);
+    state.objects[signatureDf].erase(signaturePinObject);
+
+    BoundSecondSuiteCard card{std::move(state)};
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const auto* info = pinInfoOf(card, 0x92);
+    ASSERT_NE(info, nullptr);
+    // OpenSC's decoder gives a local PIN without a path the path of the
+    // application; the record itself named none.
+    ASSERT_EQ(std::vector<std::uint8_t>(info->path.value, info->path.value + info->path.len),
+              (std::vector<std::uint8_t>{0x3F, 0x00, 0x50, 0x15}));
+    ASSERT_EQ(info->path.aid.len, 0U);
+
+    const std::size_t from = card.script.log.size();
+    const auto pins = pinListReadingState(card);
+
+    const auto* signature = listedUnder(pins, PinId{0x92, PinScope::Application, {}});
+    ASSERT_NE(signature, nullptr);
+    EXPECT_EQ(signature->state, PinState::Transport);
+    EXPECT_EQ(signature->retriesLeft, 3);
+
+    EXPECT_GT(expectObjectSelectedThenRead(card.script, from, signaturePinObject, applicationDf, "00A4080C 02 5015"),
+              0U)
+        << "the signature PIN was never read after a PIN of another DF";
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// A PIN of another DF, whose record names that DF, is read there: the
+// signature PIN of the measured card.
+TEST(OpenscSecondSuiteCard, APinOfAnotherDfIsReadInThatDf)
+{
+    using LibreSCRS::Plugin::PinState;
+    BoundSecondSuiteCard card{secondSuiteCardWithCertificates()};
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const auto* info = pinInfoOf(card, 0x92);
+    ASSERT_NE(info, nullptr);
+    ASSERT_EQ(std::vector<std::uint8_t>(info->path.value, info->path.value + info->path.len),
+              (std::vector<std::uint8_t>{0x3F, 0x00, 0x0D, 0xF5}));
+
+    const std::size_t from = card.script.log.size();
+    const auto pins = pinListReadingState(card);
+
+    const auto* signature = listedUnder(pins, PinId{0x92, PinScope::Df, {0x0D, 0xF5}});
+    ASSERT_NE(signature, nullptr);
+    EXPECT_EQ(signature->state, PinState::Transport);
+    EXPECT_EQ(signature->retriesLeft, 3);
+
+    EXPECT_GT(expectObjectSelectedThenRead(card.script, from, 0x12, 0x0DF5, "00A4080C 02 0DF5"), 0U)
+        << "the signature PIN was never read after a PIN of another DF";
+    EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }

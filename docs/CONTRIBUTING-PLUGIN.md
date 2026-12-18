@@ -412,7 +412,7 @@ flow above — core library, adapter, manifest and export macro.
 | `eu-vrc` | EU Vehicle Registration (Directive 2003/127/EC) | `lib/eu-vrc/`, `lib/eu-vrc-plugin/` |
 | `rs-health` | Serbian health card | `lib/rs-health/`, `lib/rs-health-plugin/` |
 | `emrtd` | eMRTD / passport (ICAO 9303) | `lib/emrtd/`, `lib/emrtd-plugin/` |
-| `opensc` | OpenSC fallback (CardEdge PKI applet among others) | `lib/opensc-plugin/` |
+| `opensc` | OpenSC fallback (CardEdge PKI applet among others, and the second applet suite, whose PIN and key state it reads from the card) | `lib/opensc-plugin/` |
 | `pkcs15` | PKCS#15 generic applet | `lib/pkcs15/`, `lib/pkcs15-plugin/` |
 
 ### Write tests

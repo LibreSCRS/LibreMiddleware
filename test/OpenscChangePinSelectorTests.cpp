@@ -37,6 +37,9 @@
 #include <string>
 #include <vector>
 
+#include "opensc_session.h"
+#include "pin_lifecycle_derivation.h"
+
 // Internal seam defined in lib/opensc-plugin/src/opensc_card_plugin.cpp
 // (compiled into this test binary). Alias underlying types must match the
 // definition exactly — drift fails loudly at link time.
@@ -53,6 +56,11 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
                                                                      sc_pkcs15_object_t* const* pinObjs, int pinCount,
                                                                      const char* driverShortName,
                                                                      std::span<const LibreSCRS::Plugin::KeyData> keys);
+// The same seams for a row whose PIN state is read from the card -- the
+// change with a state read, the state read of every PIN, and the records --
+// are declared in opensc_session.h. The two alias types above are declared
+// there as well, so a drift in either one now fails at compile time, as a
+// conflicting redeclaration, and no longer waits for the link.
 } // namespace LibreSCRS::OpenSc
 
 using LibreSCRS::Plugin::PinId;
@@ -456,4 +464,227 @@ TEST(OpenscEmptySecret, ValuesThatAreNotEmptyReachTheDriverWithTheirBytes)
     EXPECT_EQ(driverLog.newLens[0], 5u);
     EXPECT_FALSE(driverLog.oldWasNull[0]);
     EXPECT_FALSE(driverLog.newWasNull[0]);
+}
+
+// ── the counter after a change, on a row that reads PIN state from the card ─
+//
+// On such a row the library's own refresh is never called: through the
+// card's driver it would send the state query, also where this run may not
+// ask the card. The counter is read by the plugin's own state read when the
+// run allows it, and published only when that read succeeded; otherwise the
+// result carries what the change itself left in the directory object.
+
+namespace {
+
+using LibreSCRS::Plugin::Internal::PinCardFacts;
+
+/// What the injected state read answers, and how often it was asked.
+struct StateReadLog
+{
+    int rc = SC_SUCCESS;
+    PinCardFacts facts;
+    std::vector<PinId> asked;
+};
+
+StateReadLog stateReadLog;
+
+int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts)
+{
+    stateReadLog.asked.push_back(id);
+    if (stateReadLog.rc == SC_SUCCESS)
+        *facts = stateReadLog.facts;
+    return stateReadLog.rc;
+}
+
+void scriptStateRead(int rc, std::optional<int> left = {}, std::optional<int> max = {})
+{
+    stateReadLog = {};
+    stateReadLog.rc = rc;
+    stateReadLog.facts.retriesLeft = left;
+    stateReadLog.facts.retriesMax = max;
+    stateReadLog.facts.blocked = left == 0;
+}
+
+/// What a refused change leaves in the directory object, as a driver does.
+int triesLeftAfterChange = -1;
+
+int fakeRefusedChangePin(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* pinObj, const unsigned char* /*oldPin*/,
+                         std::size_t /*oldLen*/, const unsigned char* /*newPin*/, std::size_t /*newLen*/)
+{
+    driverLog.changeTargets.push_back(pinObj);
+    static_cast<sc_pkcs15_auth_info_t*>(pinObj->data)->tries_left = triesLeftAfterChange;
+    return SC_ERROR_PIN_CODE_INCORRECT;
+}
+
+PINResult changeReadingState(TwoPinCard& card, bool allowed, LibreSCRS::OpenSc::ChangePinFn changeFn = &fakeChangePin,
+                             LibreSCRS::OpenSc::ReadPinStateFn readFn = &fakeReadPinState)
+{
+    const LibreSCRS::Secure::String oldPin{"1234"};
+    const LibreSCRS::Secure::String newPin{"56789"};
+    return LibreSCRS::OpenSc::changePinWithSelector(&card.p15card, card.objs, 2, kFirstPin, oldPin, newPin, changeFn,
+                                                    &fakeRefreshPinInfo, readFn, allowed);
+}
+
+} // namespace
+
+TEST(OpenscCardStateAfterChange, OnARowThatReadsStateTheRefreshIsNeverCalled)
+{
+    for (const bool allowed : {true, false}) {
+        SCOPED_TRACE(allowed);
+        TwoPinCard card;
+        driverLog = {};
+        scriptStateRead(SC_SUCCESS, 3, 3);
+        EXPECT_EQ(changeReadingState(card, allowed).outcome, PINResultOutcome::Ok);
+        ASSERT_EQ(driverLog.changeTargets.size(), 1u);
+        EXPECT_EQ(driverLog.changeTargets[0], &card.first);
+        EXPECT_EQ(driverLog.refreshCalls, 0);
+    }
+}
+
+// The state read is asked once, about the PIN the change named, and its
+// answer is the counter: not the one the directory object holds.
+TEST(OpenscCardStateAfterChange, AStateReadThatSucceedsIsTheCounter)
+{
+    TwoPinCard card; // the directory objects hold 3
+    driverLog = {};
+    scriptStateRead(SC_SUCCESS, 2, 3);
+    const PINResult result = changeReadingState(card, true);
+    EXPECT_EQ(stateReadLog.asked, (std::vector<PinId>{kFirstPin}));
+    EXPECT_EQ(result.retriesLeft, 2);
+    EXPECT_FALSE(result.blocked);
+    EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
+    EXPECT_EQ(card.firstInfo.tries_left, 3) << "the read leaves the directory object alone";
+
+    // A refused change after which the card says no tries are left.
+    driverLog = {};
+    scriptStateRead(SC_SUCCESS, 0, 3);
+    triesLeftAfterChange = 1;
+    const PINResult blocked = changeReadingState(card, true, &fakeRefusedChangePin);
+    EXPECT_EQ(blocked.retriesLeft, 0);
+    EXPECT_TRUE(blocked.blocked);
+    EXPECT_EQ(blocked.outcome, PINResultOutcome::Blocked);
+
+    // A card that keeps no counter: the read succeeded and gave none.
+    driverLog = {};
+    scriptStateRead(SC_SUCCESS);
+    triesLeftAfterChange = 1;
+    const PINResult uncounted = changeReadingState(card, true, &fakeRefusedChangePin);
+    EXPECT_FALSE(uncounted.retriesLeft.has_value());
+    EXPECT_FALSE(uncounted.blocked);
+}
+
+// A state read that fails publishes what the change itself left -- exactly
+// what the same call gives with no state read and a refresh that does
+// nothing -- and never the answer of a read that succeeded earlier, in a
+// listing or after another change.
+TEST(OpenscCardStateAfterChange, AStateReadThatFailsPublishesNothingOfAnEarlierOne)
+{
+    TwoPinCard card;
+    driverLog = {};
+
+    // An earlier listing that read the card: two tries left, and blocked for
+    // the second look.
+    scriptStateRead(SC_SUCCESS, 2, 3);
+    const auto states =
+        LibreSCRS::OpenSc::readPinStates(card.p15card, card.objs, 2, "srbeid2", true, &fakeReadPinState);
+    const auto listed = LibreSCRS::OpenSc::buildPinStatusEntries(card.p15card, card.objs, 2, "srbeid2", {}, states);
+    ASSERT_EQ(listed.size(), 2u);
+    EXPECT_EQ(stateReadLog.asked.size(), 2u);
+    EXPECT_EQ(listed[0].retriesLeft, 2);
+    EXPECT_EQ(card.firstInfo.tries_left, 3) << "the listing left the directory object alone";
+
+    // An earlier change whose read succeeded, with the same counter.
+    scriptStateRead(SC_SUCCESS, 2, 3);
+    EXPECT_EQ(changeReadingState(card, true).retriesLeft, 2);
+
+    // The change is refused and leaves one try; the read after it fails.
+    triesLeftAfterChange = 1;
+    scriptStateRead(SC_ERROR_CARD_CMD_FAILED, 2, 3);
+    const PINResult result = changeReadingState(card, true, &fakeRefusedChangePin);
+    EXPECT_EQ(stateReadLog.asked.size(), 1u);
+    EXPECT_EQ(driverLog.refreshCalls, 0);
+
+    // The same call through the form without a state read.
+    const LibreSCRS::Secure::String oldPin{"1234"};
+    const LibreSCRS::Secure::String newPin{"56789"};
+    const PINResult asToday = LibreSCRS::OpenSc::changePinWithSelector(
+        &card.p15card, card.objs, 2, kFirstPin, oldPin, newPin, &fakeRefusedChangePin, &fakeRefreshPinInfo);
+
+    EXPECT_EQ(result.retriesLeft, 1);
+    EXPECT_FALSE(result.blocked);
+    EXPECT_EQ(result.outcome, PINResultOutcome::InvalidPin);
+    EXPECT_EQ(result.retriesLeft, asToday.retriesLeft);
+    EXPECT_EQ(result.blocked, asToday.blocked);
+    EXPECT_EQ(result.outcome, asToday.outcome);
+}
+
+// Where this run may not ask the card, nobody asks it after the change:
+// neither the state read nor the library's refresh.
+TEST(OpenscCardStateAfterChange, WhenReadingIsNotAllowedTheCardIsNotAsked)
+{
+    TwoPinCard card;
+    driverLog = {};
+    scriptStateRead(SC_SUCCESS, 2, 3);
+    triesLeftAfterChange = 1;
+    const PINResult result = changeReadingState(card, false, &fakeRefusedChangePin);
+    EXPECT_TRUE(stateReadLog.asked.empty());
+    EXPECT_EQ(driverLog.refreshCalls, 0);
+    EXPECT_EQ(result.retriesLeft, 1) << "what the change left, not the read's 2";
+    EXPECT_FALSE(result.blocked);
+}
+
+// A local PIN without a path on a card that gave no application DF has no
+// place to be asked in: the state read is not called for it.
+TEST(OpenscCardStateAfterChange, WithoutAnApplicationDfThePinIsNotAsked)
+{
+    sc_pkcs15_card_t p15card{};
+    sc_pkcs15_auth_info info = makeAuthInfo(0x01, 3);
+    info.attrs.pin.flags |= SC_PKCS15_PIN_FLAG_LOCAL;
+    sc_pkcs15_object object = makeAuthObject("local", info);
+    sc_pkcs15_object* objs[] = {&object};
+
+    driverLog = {};
+    scriptStateRead(SC_SUCCESS, 2, 3);
+    const LibreSCRS::Secure::String oldPin{"1234"};
+    const LibreSCRS::Secure::String newPin{"56789"};
+    const PINResult result =
+        LibreSCRS::OpenSc::changePinWithSelector(&p15card, objs, 1, PinId{0x01, PinScope::Application, {}}, oldPin,
+                                                 newPin, &fakeChangePin, &fakeRefreshPinInfo, &fakeReadPinState, true);
+    EXPECT_EQ(driverLog.changeTargets.size(), 1u);
+    EXPECT_TRUE(stateReadLog.asked.empty());
+    EXPECT_EQ(driverLog.refreshCalls, 0);
+    EXPECT_EQ(result.retriesLeft, 3);
+}
+
+// Without a state read the form is the one every other row takes: the
+// refresh is called exactly once and the result is that of the form the
+// callers had before, whatever the run allows.
+TEST(OpenscCardStateAfterChange, WithoutAStateReaderTheRefreshIsCalledAsToday)
+{
+    for (const bool allowed : {true, false}) {
+        SCOPED_TRACE(allowed);
+        TwoPinCard card;
+        triesLeftAfterChange = 1;
+
+        driverLog = {};
+        scriptStateRead(SC_SUCCESS, 2, 3);
+        const PINResult result = changeReadingState(card, allowed, &fakeRefusedChangePin, nullptr);
+        EXPECT_EQ(driverLog.refreshCalls, 1);
+        EXPECT_TRUE(stateReadLog.asked.empty());
+
+        driverLog = {};
+        const LibreSCRS::Secure::String oldPin{"1234"};
+        const LibreSCRS::Secure::String newPin{"56789"};
+        const PINResult asToday = LibreSCRS::OpenSc::changePinWithSelector(
+            &card.p15card, card.objs, 2, kFirstPin, oldPin, newPin, &fakeRefusedChangePin, &fakeRefreshPinInfo);
+        EXPECT_EQ(driverLog.refreshCalls, 1);
+
+        // Recorded from the form the callers had before: one try left, a wrong PIN.
+        EXPECT_EQ(result.retriesLeft, 1);
+        EXPECT_FALSE(result.blocked);
+        EXPECT_EQ(result.outcome, PINResultOutcome::InvalidPin);
+        EXPECT_EQ(result.retriesLeft, asToday.retriesLeft);
+        EXPECT_EQ(result.blocked, asToday.blocked);
+        EXPECT_EQ(result.outcome, asToday.outcome);
+    }
 }

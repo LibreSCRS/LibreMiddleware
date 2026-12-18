@@ -405,6 +405,49 @@ TEST(OpenscKeyPairing, AKeyWhosePinCannotBeToldFromAnotherIsUnknown)
     }
 }
 
+// A key whose PIN the card says is not active has no PIN this plugin could
+// present: it is offered for nothing and names no PIN, as with a PIN the card
+// does not have. Only the PIN the key names counts, and with no PIN known to
+// be inactive the key is described as it always was.
+TEST(OpenscKeyPairing, AKeyWhosePinIsInactiveIsUnknown)
+{
+    ParsedCard card;
+    card.addPin(0x01, 0x92, kLocalPin, {0x3F, 0x00, 0x0D, 0xF5});
+    card.addPin(0x02, 0x86, 0, {});
+    const auto pins = LibreSCRS::OpenSc::pinTableOf(card.p15, card.pins.data(), static_cast<int>(card.pins.size()));
+    ASSERT_EQ(pins.size(), 2U);
+    constexpr unsigned int kEveryUse = SC_PKCS15_PRKEY_USAGE_SIGN | SC_PKCS15_PRKEY_USAGE_DECRYPT;
+    const auto* key = card.addKey(SC_PKCS15_TYPE_PRKEY_RSA, 0x11, 0x01, kEveryUse);
+    const auto policyWith = [&](const std::vector<PinId>& inactive) {
+        return LibreSCRS::OpenSc::keyPolicyOf(*key, pins, inactive, /*cardEcFlags=*/0, SC_ALGORITHM_RSA_RAW);
+    };
+    const auto asAlways = LibreSCRS::OpenSc::keyPolicyOf(*key, pins, /*cardEcFlags=*/0, SC_ALGORITHM_RSA_RAW);
+    ASSERT_EQ(asAlways.protection, KeyProtection::Pin);
+    ASSERT_EQ(asAlways.pin, std::optional<PinId>{pins[0].id});
+    ASSERT_TRUE(asAlways.canSign);
+
+    const auto inactive = policyWith({pins[0].id});
+    EXPECT_EQ(inactive.protection, KeyProtection::Unknown);
+    EXPECT_FALSE(inactive.pin.has_value());
+    EXPECT_FALSE(inactive.canSign);
+    EXPECT_FALSE(inactive.canDecipher);
+    EXPECT_FALSE(inactive.canDerive);
+    EXPECT_FALSE(inactive.canSignPss);
+    EXPECT_EQ(inactive.label, asAlways.label);
+    EXPECT_EQ(inactive.cardId, asAlways.cardId);
+    EXPECT_EQ(inactive.alwaysAuthenticate, asAlways.alwaysAuthenticate);
+
+    EXPECT_EQ(policyWith({}), asAlways);
+    EXPECT_EQ(policyWith({pins[1].id}), asAlways) << "another PIN of the card is inactive, not the key's";
+
+    // A key no PIN guards is not touched by any PIN's state.
+    const auto* open = card.addKey(SC_PKCS15_TYPE_PRKEY_RSA, 0x10, std::nullopt, kEveryUse);
+    EXPECT_EQ(
+        LibreSCRS::OpenSc::keyPolicyOf(*open, pins, std::vector<PinId>{pins[0].id, pins[1].id}, 0, SC_ALGORITHM_RSA_RAW)
+            .protection,
+        KeyProtection::None);
+}
+
 // The PinId a key is published with is the one its PIN is listed under: both
 // read the one PIN table.
 TEST(OpenscKeyPairing, TablePinIdIsTheDepositKey)

@@ -25,6 +25,7 @@
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS/Plugin/KeyData.h>
 #include <LibreSCRS/Plugin/KeyIdentity.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
 #include <LibreSCRS/Plugin/PluginTypes.h>
 #include <LibreSCRS/Plugin/ReadResult.h>
 #include <LibreSCRS/Secure/String.h>
@@ -157,6 +158,17 @@ struct OpenSCSession
     /// @ref runUnderChannel.
     bool bound = false;
 
+    /// Whether the operation body that is running may read the state of a PIN
+    /// or a key from the card's own objects. Written by @ref runUnderChannel alone:
+    /// set before the body, for a run on the raw branch of a card session on
+    /// which no secure-channel protocol is active, and back to false once the
+    /// body returned or threw. The body only reads it. False everywhere
+    /// else -- under a secure channel of any provider, and for a body run
+    /// past @ref runUnderChannel -- so those runs ask the card nothing they
+    /// did not ask before.
+    /// @guarded_by opMutex
+    bool stateReadAllowed = false;
+
     /// Serialises libopensc calls against THIS session. Non-recursive by
     /// design: a credential-provider callback must never synchronously invoke
     /// another plugin operation on the same session (see the debug assert in
@@ -174,9 +186,11 @@ struct OpenSCSession
     /// The keys of the bound card and its certificates, paired by public key
     /// (@ref keyTableOf): what readKeys and readCertificates answer from, and
     /// where the PIN list reads the keys each PIN protects. Engaged once a
-    /// build judged every object it read; a build that could not is handed to
-    /// its caller and not kept, so the next call reads the card again. Gone
-    /// with the binding it was read from (@ref resetCardState).
+    /// build judged every object it read and, where it asked about the state
+    /// of the PINs, got an answer for each; a build that could not is handed
+    /// to its caller and not kept, so the next call reads the card again.
+    /// The state of a key is never part of it. Gone with the binding it was
+    /// read from (@ref resetCardState).
     /// @guarded_by opMutex
     std::optional<LibreSCRS::Plugin::Internal::PairingTable> keyTable;
 
@@ -364,6 +378,15 @@ using CardFileRead = std::function<int(const sc_path_t& path, bool privateObject
 [[nodiscard]] LibreSCRS::Plugin::KeyData keyPolicyOf(const sc_pkcs15_object_t& key, std::span<const PinTableRow> pins,
                                                      unsigned long cardEcFlags, unsigned long cardRsaFlags);
 
+/// @copydoc keyPolicyOf(const sc_pkcs15_object_t&, std::span<const PinTableRow>, unsigned long, unsigned long)
+///
+/// A key whose row of @p pins carries an id of @p inactivePins is @c Unknown
+/// as well: the card says that PIN is not active, so it opens nothing.
+/// @param inactivePins  The ids of the PINs the card said are not active.
+[[nodiscard]] LibreSCRS::Plugin::KeyData keyPolicyOf(const sc_pkcs15_object_t& key, std::span<const PinTableRow> pins,
+                                                     std::span<const LibreSCRS::Plugin::PinId> inactivePins,
+                                                     unsigned long cardEcFlags, unsigned long cardRsaFlags);
+
 /// The parsed objects of a bound card the key table is built from.
 struct CardObjects
 {
@@ -373,15 +396,50 @@ struct CardObjects
     std::span<sc_pkcs15_object_t* const> pins;         ///< SC_PKCS15_TYPE_AUTH_PIN
 };
 
-/// The two card reads the key table makes. Each fills @c out for
-/// CardRead::Read; @c readCertificate also for CardRead::Undecodable, with
-/// the bytes the card holds when it holds any.
+/// @brief Signature of the read of one PIN's state from the card, without
+///        presenting the PIN, as consumed by the listing and change seams.
+///        The id is the one the PIN's table row carries; it names the DF.
+using ReadPinStateFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const LibreSCRS::Plugin::PinId&,
+                               LibreSCRS::Plugin::Internal::PinCardFacts*);
+
+/// @brief What asking the card about one PIN came to.
+struct PinStateOutcome
+{
+    enum class Kind : std::uint8_t {
+        NotAsked, ///< Nothing was asked: the PIN derives from its directory object alone.
+        Read,     ///< The card answered; @ref facts holds the answer.
+        Inactive, ///< The card says the PIN object is not active.
+        Failed,   ///< The read failed, or there was no place to ask in.
+    };
+    Kind kind = Kind::NotAsked;
+    LibreSCRS::Plugin::Internal::PinCardFacts facts; ///< Meaningful for Read only.
+};
+
+/// @brief Signature of the read of one key's life cycle status from the
+///        card, without using the key, as consumed by the listing of the
+///        keys.
+///
+/// @p df is the DF the card holds the key's object in, @p keyReference names
+/// the object there. On SC_SUCCESS @p lifeCycle holds the status byte as the
+/// card gives it, or -1 for a key that shows none; after any other code it
+/// holds nothing.
+using ReadKeyStateFn = int (*)(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle);
+
+/// The card reads the key table and the listings over it make. The first two
+/// fill @c out for CardRead::Read; @c readCertificate also for
+/// CardRead::Undecodable, with the bytes the card holds when it holds any.
+/// The two state reads are asked only on the row that reads state from the
+/// card's own objects, in a run that may (@ref OpenSCSession::stateReadAllowed).
 struct KeyTableSources
 {
     /// The public key of a public key object, as a DER SubjectPublicKeyInfo.
     std::function<CardRead(const sc_pkcs15_object_t& publicKey, std::vector<std::uint8_t>& out)> readPublicKey;
     /// A certificate object's certificate, DER.
     std::function<CardRead(const sc_pkcs15_object_t& certificate, std::vector<std::uint8_t>& out)> readCertificate;
+    /// The state of one PIN; nullptr asks about none.
+    ReadPinStateFn readPinState = nullptr;
+    /// The life cycle status of one key; nullptr asks about none.
+    ReadKeyStateFn readKeyState = nullptr;
 };
 
 /// A key table and whether it may be kept.
@@ -417,7 +475,8 @@ struct KeyTableBuild
                                           const KeyTableSources& sources);
 
 /// The reads of the bound card @p p15card: @ref readPublicKeySpki and
-/// @ref readCertificateDer over sc_pkcs15_read_file.
+/// @ref readCertificateDer over sc_pkcs15_read_file, and the two state reads
+/// through the card's driver.
 [[nodiscard]] KeyTableSources keyTableSourcesOf(sc_pkcs15_card_t* p15card);
 
 /// The key table of the bound session @p session, inside the caller's
@@ -428,11 +487,97 @@ struct KeyTableBuild
 /// files -- the card's public keys and certificates -- and presents no PIN:
 /// OpenSC's PIN cache is off (@ref bindWithoutPinCache), so a read never
 /// replays one.
+///
+/// On the row that reads state from the card's own objects, in a run that
+/// may, a newly built table then asks about the state of every PIN, after
+/// every other read. A key that names a PIN the card says is not active is
+/// described with an unknown protection (@ref keyPolicyOf). A table for
+/// which the card failed one of those reads is handed to the caller and not
+/// kept: it would go on saying that no PIN is inactive when not every PIN
+/// was asked about. A PIN the card cannot be asked about at all holds
+/// nothing back, and a table no state was read for is kept as before.
 [[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session);
 
 /// @copydoc keyTableOf(OpenSCSession&)
 /// @param sources  The card reads to build with.
 [[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session, const KeyTableSources& sources);
+
+/// What readKeys answers for the bound session @p session, inside the
+/// caller's runUnderChannel callback: the keys of @ref keyTableOf, each as
+/// its own object on the card stands right now.
+///
+/// On the row that reads state from the card's own objects, in a run that
+/// may, every key is asked about through @c sources.readKeyState, in the DF
+/// its directory record names: the record's path when it is the root and one
+/// DF below it -- it names the DF, and is passed whole -- and the application's
+/// DF for a record without a path. A record that names its place any other way, one
+/// without a path on a card that gave no application DF, and one whose
+/// reference is not a key reference of the card, is not asked about. A key
+/// the card says is deactivated waits for its activation step
+/// (KeyData::activationPending), which this plugin does not run; a key still
+/// being initialised, or terminated, is offered for nothing. Any other
+/// answer changes nothing, and the first read that fails ends the reads of
+/// that call. The answers go into the records that are returned: they are
+/// read again by every call and never kept with the table.
+[[nodiscard]] std::vector<LibreSCRS::Plugin::KeyData> readKeysOf(OpenSCSession& session,
+                                                                 const KeyTableSources& sources);
+
+/// What getPINList answers for the bound session @p session, inside the
+/// caller's runUnderChannel callback: one entry per PIN of the card, with
+/// the keys of @ref keyTableOf it protects. On the row that reads state from
+/// the card's own objects, in a run that may, every PIN is asked about
+/// through @c sources.readPinState by every call; a PIN the card says is not
+/// active is left out. No PIN is presented.
+[[nodiscard]] std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListOf(OpenSCSession& session,
+                                                                       const KeyTableSources& sources);
+
+/// @name The seams of the state reads
+/// Defined in opensc_card_plugin.cpp, which documents each in full, and
+/// declared here alone: the tests that drive them include this header.
+/// @{
+
+/// The production @ref ReadPinStateFn: the state of one PIN, read from the
+/// card without presenting it, in the DF of the PIN's object.
+int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, const LibreSCRS::Plugin::PinId& id,
+                         LibreSCRS::Plugin::Internal::PinCardFacts* facts);
+
+/// The production @ref ReadKeyStateFn: the life cycle status of one key,
+/// read through the driver without using the key.
+int readKeyStateFromCard(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle);
+
+/// One outcome per row of @ref pinTableOf over @p card, asked through
+/// @p readFn; empty unless the row of @p driverShortName reads state from
+/// the card's own objects and @p stateReadAllowed says this run may.
+std::vector<PinStateOutcome> readPinStates(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                           const char* driverShortName, bool stateReadAllowed, ReadPinStateFn readFn);
+
+/// The PIN entries of @p card, each derived from its directory object and
+/// from what the card said about it in @p states (@ref readPinStates).
+std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
+                                                                     sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                                                                     const char* driverShortName,
+                                                                     std::span<const LibreSCRS::Plugin::KeyData> keys,
+                                                                     std::span<const PinStateOutcome> states);
+
+/// Signature of the libopensc PIN-change entry point
+/// (@c sc_pkcs15_change_pin) as consumed by the change-dispatch seam.
+using ChangePinFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const unsigned char*, std::size_t,
+                            const unsigned char*, std::size_t);
+/// Signature of the post-change counter refresh
+/// (@c sc_pkcs15_get_pin_info) as consumed by the change-dispatch seam.
+using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
+
+/// The change of the PIN @p pin names, with the counter of the result from
+/// @p readStateFn when there is one and @p stateReadAllowed says this run
+/// may read, and from @p refreshFn only without a state read.
+LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* pinObjs,
+                                                   int pinCount, const LibreSCRS::Plugin::PinId& pin,
+                                                   const LibreSCRS::Secure::String& oldPin,
+                                                   const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
+                                                   RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn,
+                                                   bool stateReadAllowed);
+
+/// @}
 
 /// One key of a key table: its row and the key object the row was made from.
 struct TableKey
