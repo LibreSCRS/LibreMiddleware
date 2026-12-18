@@ -451,6 +451,14 @@ Notable user-visible changes per release. Format follows
 
 ### Changed
 
+- **The bundled OpenSC is built from the project's OpenSC branch, on a newer
+  upstream commit, and carries the driver for the second applet suite.** The
+  branch is upstream OpenSC plus two commits: two PACE helpers, and the
+  `srbeid2` driver, which reads PIN and key state from the card's own
+  objects without presenting a PIN. Everything else the project uses from
+  OpenSC is upstream. `thirdparty/README.md` names the branch, the upstream
+  base and the pin.
+
 - **An interrupted eMRTD read reports why it stopped.** When the link fails
   on a data group after COM, SOD, DG14 and DG15, the groups already read stay
   in the result (status `Ok`, no later group reported as an error), passive

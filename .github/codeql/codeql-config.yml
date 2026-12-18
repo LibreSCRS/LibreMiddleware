@@ -3,21 +3,11 @@
 #
 # CodeQL configuration for the LibreSCRS C++ analysis.
 #
-# We vendor the OpenSC source tree under `thirdparty/opensc-source/` so the
-# OpenSC card plugin can link a stable libopensc.a without a runtime
-# dependency on the host's libopensc. The
-# vendored tree carries the full upstream OpenSC code (drivers, tools,
-# pkcs15init helpers, scconf). CodeQL alerts inside that tree are not
-# LibreSCRS code-quality findings — they're upstream issues we cannot
-# fix downstream without diverging from the merge base. Path-injection
-# warnings in OpenSC's CLI tools (pkcs11-tool, opensc-explorer, etc.)
-# are by design — those tools take filenames from the operator.
-#
-# Exclude `thirdparty/` from the analysis surface so security-tab alerts
-# track only LibreSCRS-authored code. Upstream OpenSC has its own CodeQL
-# pipeline in `thirdparty/opensc-source/.github/workflows/codeql.yml`.
+# The analysis observes a build, and for C/C++ analysed with a build the
+# `paths-ignore` key of this file has no effect: every file the build compiles
+# is analysed and reported. That includes the vendored trees under
+# `thirdparty/`, and with them the vendored OpenSC — both the upstream code
+# and the driver the project carries on top of it. No exclusion is stated
+# here because none would apply.
 
 name: "LibreMiddleware CodeQL"
-
-paths-ignore:
-  - thirdparty

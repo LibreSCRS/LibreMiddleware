@@ -14,10 +14,14 @@
 # stands on. A checksum could not do it: this recipe travels inside the tree
 # the checksum would cover, and the tag does not exist until release day.
 #
-# makepkg's git source carries no submodules, so the two vendored upstream
+# makepkg's git source carries no submodules, so the two vendored
 # trees (thirdparty/opensc-source, thirdparty/curl-source) are fetched as
 # archives of their pinned commits and laid into place by prepare(). Those
-# commits never move under a tag, so their checksums are real and final.
+# commits never move under a tag, so a checksum of such an archive is real
+# and final once it is taken from the download. curl's is. The OpenSC one
+# was computed from the commit itself (git archive, gzip -n) before the
+# archive was available for download, and is to be compared against the
+# download when the commit is published.
 # The check-recipe gate (LibreSCRS/ci) refuses a pin that is not the gitlink,
 # and a fixed archive without a real checksum.
 
@@ -63,16 +67,17 @@ makedepends=(
 options=('!lto')   # LTO off, as the RPM spec does; not measured to be required
 source=(
     "git+https://github.com/LibreSCRS/LibreMiddleware.git#tag=$pkgver?signed"
-    # The pinned upstream trees, laid into the submodule paths by prepare().
+    # The pinned trees, laid into the submodule paths by prepare(): OpenSC
+    # from the project's OpenSC branch, curl from upstream.
     # Pins match `git -C thirdparty/<sub> rev-parse HEAD`.
-    "opensc-source-$pkgver.tar.gz::https://github.com/OpenSC/OpenSC/archive/d83210f70b40d6fb6eade261d2807c2a5d0da901.tar.gz"
+    "opensc-source-$pkgver.tar.gz::https://github.com/LibreSCRS/OpenSC/archive/72bb9650e87e8efb6be79fa6c34c83cf7830bea3.tar.gz"
     "curl-source-$pkgver.tar.gz::https://github.com/curl/curl/archive/01346829096c61b372692f6dc43ffa778c6caccd.tar.gz"
 )
 # The LibreSCRS release key's primary fingerprint, as published in KEYS.
 validpgpkeys=('6B05889AC9A6A7188DF639B06F27A989C2031D16')
 sha256sums=(
     'SKIP'
-    'ea020860c2f1c6d82bd3e5656a2f223348a9d66df45f119e340ea3073a944cb7'
+    '37593fa2a1dfc405253a2b0ca9424fcbaaf898f54523ffa4b45b7e0ff584eafb'
     '64cd4fdf196bce8bc381f4ae6f8d0e4e4c4f3b93b73b69deb8d78dab24f2d9ff'
 )
 
@@ -86,9 +91,9 @@ prepare() {
     # does nothing otherwise, which would leave cp -aT to merge the pinned tree
     # over a populated one: a file upstream deleted would survive in the
     # package with nothing to show it had.
-    if [ -d ../OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901 ]; then
+    if [ -d ../OpenSC-72bb9650e87e8efb6be79fa6c34c83cf7830bea3 ]; then
         rm -rf thirdparty/opensc-source
-        cp -aT ../OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901 thirdparty/opensc-source
+        cp -aT ../OpenSC-72bb9650e87e8efb6be79fa6c34c83cf7830bea3 thirdparty/opensc-source
     fi
     if [ -d ../curl-01346829096c61b372692f6dc43ffa778c6caccd ]; then
         rm -rf thirdparty/curl-source

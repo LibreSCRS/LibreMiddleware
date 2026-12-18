@@ -474,23 +474,25 @@ if [ "$unknowns" = 0 ]; then
         fi
     fi
 
-    # OpenSC: a commit pin, so age is the only signal. The submodule is read
-    # from git when it is checked out, and from the recorded SHA otherwise --
-    # a source tarball has the tree but not the gitlink.
+    # OpenSC: a commit pin, so age is the only signal. The bound commit belongs
+    # to the project's OpenSC branch, which upstream cannot date and whose own
+    # date says nothing about how far the tree is behind upstream. What is
+    # judged is the upstream commit that branch is built on, and one place
+    # states it: tools/check-opensc-pin.sh --print-upstream-base, which answers
+    # in a source tarball as well as in a checkout. The gitlink and the archive
+    # URL in the packaging recipe both name the branch commit and are not read:
+    # without the stated base the answer is "cannot tell", never a verdict on
+    # another commit.
     opensc_sha=""
-    if [ -e "$REPO/thirdparty/opensc-source/.git" ]; then
-        opensc_sha="$(git -C "$REPO/thirdparty/opensc-source" rev-parse HEAD 2>/dev/null)"
+    if [ -f "$REPO/tools/check-opensc-pin.sh" ]; then
+        opensc_sha="$(bash "$REPO/tools/check-opensc-pin.sh" --print-upstream-base 2>/dev/null)" || opensc_sha=""
     fi
-    if [ -z "$opensc_sha" ] && [ -f "$REPO/thirdparty/opensc-source/.pinned-sha" ]; then
-        opensc_sha="$(tr -d '[:space:]' < "$REPO/thirdparty/opensc-source/.pinned-sha")"
-    fi
-    if [ -z "$opensc_sha" ] && [ -f "$REPO/packaging/arch/PKGBUILD" ]; then
-        opensc_sha="$(grep -oE 'OpenSC/archive/[0-9a-f]{40}' "$REPO/packaging/arch/PKGBUILD" \
-                      | head -1 | grep -oE '[0-9a-f]{40}')"
-    fi
-    if [ -z "$opensc_sha" ]; then
-        cannot "opensc: no commit pin found in the submodule or the packaging recipe"
-        add_row opensc - cannot-measure "no commit pin"
+    case "$opensc_sha" in
+        *[!0-9a-f]* | '') opensc_sha="" ;;
+    esac
+    if [ "${#opensc_sha}" -ne 40 ]; then
+        cannot "opensc: tools/check-opensc-pin.sh does not state the upstream commit the pin is built on"
+        add_row opensc - cannot-measure "no upstream base"
     else
         judge_sha opensc "$opensc_sha" OpenSC/OpenSC
     fi

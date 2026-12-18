@@ -204,7 +204,8 @@ else()
 endif()
 
 # ──────────────────────────────────────────────────────────────────────────
-# Vendored OpenSC (upstream OpenSC/OpenSC, pinned commit d83210f70).
+# Vendored OpenSC (the project's OpenSC branch: upstream OpenSC/OpenSC commit
+# d83210f70 plus the driver for the second applet suite and its helpers).
 #
 # Built as a STATIC archive via ExternalProject_Add so the OpenSC card plugin
 # can link it without pulling a runtime dependency on the host distribution's
@@ -237,10 +238,15 @@ set(OPENSC_PLUGIN_STATIC_LIB  ${OPENSC_PLUGIN_INSTALL_DIR}/lib/libopensc.a)
 # libopensc/opensc.h + libopensc/pkcs15.h it is not required.
 set(OPENSC_INCLUDE_SRC   ${OPENSC_SOURCE_DIR}/src)
 
-# The vendored OpenSC tracks upstream directly (no downstream patches): the
-# srbeid CardEdge driver, its RSA-2048 raw signing/decryption, and the G&D SCE7
-# PIV support are all merged upstream. The stamp-invalidation guard below still
-# tracks the vendored sources by mtime so a submodule bump re-links libopensc.a.
+# The vendored OpenSC is the project's branch over an upstream commit. The
+# branch adds the driver for the second applet suite (card-srbeid2, its PKCS#15
+# emulation and its data-object reader) and two PACE helpers in sm-eac; the
+# CardEdge driver and the PIV support come from upstream. Nothing is patched at
+# build time. The stamp-invalidation guard below tracks, by mtime, the files
+# listed there: every file of the branch that is compiled into libopensc.a,
+# and the CardEdge driver. A submodule bump or an edit re-links libopensc.a
+# only when it changes one of those files; a bump that moves other upstream
+# sources needs a clean build tree.
 set(_opensc_any_patch_applied FALSE)
 
 # ExternalProject_Add tracks step completion via stamp files. Once
@@ -264,7 +270,18 @@ set(_opensc_any_patch_applied FALSE)
 # behaviour or the produced code (so it cannot regress sign / NAM / AET).
 set(_opensc_vendored_sources
     ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid.c
-    ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid.h)
+    ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid.h
+    ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid2.c
+    ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid2.h
+    ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-srbeid2.c
+    ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-sdo.c
+    ${OPENSC_SOURCE_DIR}/src/libopensc/cardctl.h
+    ${OPENSC_SOURCE_DIR}/src/libopensc/cards.h
+    ${OPENSC_SOURCE_DIR}/src/libopensc/ctx.c
+    ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-syn.c
+    ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-syn.h
+    ${OPENSC_SOURCE_DIR}/src/sm/sm-eac.c
+    ${OPENSC_SOURCE_DIR}/src/sm/sm-eac.h)
 
 # The build is guarded against its own build stamp: a stale archive would
 # hide an edit to the driver.

@@ -5,8 +5,8 @@ release tag (`git+https://github.com/LibreSCRS/LibreMiddleware.git#tag=$pkgver?s
 and makepkg verifies the tag's signature against `validpgpkeys`, the LibreSCRS
 release key published in `KEYS`. That signature is the integrity check for the
 project's own source, so its `sha256sums` entry is `SKIP`; the two pinned
-upstream trees (OpenSC, curl) are archives of fixed commits and carry real
-checksums. Nothing in the recipe changes at tag time.
+vendored trees (OpenSC from the project's OpenSC branch, curl from upstream)
+are archives of fixed commits and carry real checksums. Nothing in the recipe changes at tag time.
 
 ## Release build (after the `5.0.0` tag exists)
 
@@ -24,7 +24,7 @@ archive without a real checksum, on every push.
 ## Local dogfood build (no remote, no tag — build from this checkout)
 
 The release `PKGBUILD` fetches three tarballs (the project's own release
-asset + the two pinned upstream trees it lays over it). The dogfood recipe must
+asset + the two pinned vendored trees it lays over it). The dogfood recipe must
 mirror that **multi-source** structure, not collapse it into one: makepkg's
 `git+file://` VCS handler does **not** fetch git submodules (see
 `/usr/share/makepkg/source/git.sh` — it has no submodule handling at all), so a
@@ -33,9 +33,9 @@ single `git+file://` clone of this repo leaves `thirdparty/opensc-source/` and
 and configuration dies earlier still with `No download info given for
 'curl_external'`.
 
-So the dogfood recipe supplies each pinned upstream tree as its own **local git
+So the dogfood recipe supplies each pinned tree as its own **local git
 source**, named `OpenSC-<fullhash>` and `curl-<fullhash>` so their clones land
-at `$srcdir/OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901` and
+at `$srcdir/OpenSC-72bb9650e87e8efb6be79fa6c34c83cf7830bea3` and
 `$srcdir/curl-01346829096c61b372692f6dc43ffa778c6caccd` — exactly the
 directories the release `prepare()` already copies into
 `thirdparty/opensc-source` and `thirdparty/curl-source`. Because the source
@@ -43,10 +43,12 @@ dirs are named to match what `prepare()` and the four phase `cd` lines already
 expect, **neither `prepare()` nor any phase function needs editing** — only the
 `source`/`sha256sums` arrays are swapped for local git equivalents.
 
-This assumes upstream OpenSC (OpenSC/OpenSC) and curl (curl/curl) are cloned as
-**siblings** of this repo at `../OpenSC` and `../curl`, with the pinned commits
-reachable offline (verify with `git -C ../OpenSC cat-file -t
-d83210f70b40d6fb6eade261d2807c2a5d0da901` and `git -C ../curl cat-file -t
+This assumes the project's OpenSC branch (LibreSCRS/OpenSC — not upstream
+OpenSC/OpenSC, which does not have the pinned commit) and upstream curl
+(curl/curl) are cloned as **siblings** of this repo at `../OpenSC` and
+`../curl`, with the pinned commits reachable offline (verify with
+`git -C ../OpenSC cat-file -t
+72bb9650e87e8efb6be79fa6c34c83cf7830bea3` and `git -C ../curl cat-file -t
 01346829096c61b372692f6dc43ffa778c6caccd`). If your clones live elsewhere,
 adjust the `git+file://` paths accordingly.
 
@@ -66,23 +68,23 @@ cd /var/tmp/lm-arch
 # so the WHOLE array is replaced (a single-line s### would only touch the
 # first line and corrupt the array). Source 1 is this repo named
 # LibreMiddleware (matches the phase `cd` lines); sources 2 and 3 are
-# the sibling upstream OpenSC and curl pinned to the submodule commits and
+# the sibling OpenSC and curl clones pinned to the submodule commits and
 # named OpenSC-<hash> / curl-<hash> (matching prepare()'s copy dirs) so
 # prepare() is unchanged.
 sed -i \
-  -e "/^source=(/,/^)/c\\source=(\"LibreMiddleware::git+file://$REPO\"\n        \"OpenSC-d83210f70b40d6fb6eade261d2807c2a5d0da901::git+file://$REPO/../OpenSC#commit=d83210f70b40d6fb6eade261d2807c2a5d0da901\"\n        \"curl-01346829096c61b372692f6dc43ffa778c6caccd::git+file://$REPO/../curl#commit=01346829096c61b372692f6dc43ffa778c6caccd\")" \
+  -e "/^source=(/,/^)/c\\source=(\"LibreMiddleware::git+file://$REPO\"\n        \"OpenSC-72bb9650e87e8efb6be79fa6c34c83cf7830bea3::git+file://$REPO/../OpenSC#commit=72bb9650e87e8efb6be79fa6c34c83cf7830bea3\"\n        \"curl-01346829096c61b372692f6dc43ffa778c6caccd::git+file://$REPO/../curl#commit=01346829096c61b372692f6dc43ffa778c6caccd\")" \
   -e "/^sha256sums=(/,/^)/c\\sha256sums=('SKIP' 'SKIP' 'SKIP')" \
   PKGBUILD
 makepkg -si
 ```
 
 > Why this works: the PKGBUILD `cd`s into `$srcdir/LibreMiddleware`
-> in all four phase functions, and `prepare()` copies `../OpenSC-d83210f70…`
+> in all four phase functions, and `prepare()` copies `../OpenSC-72bb9650e…`
 > and `../curl-013468290…` into `thirdparty/opensc-source` and
 > `thirdparty/curl-source`. The first git source checks out to exactly
 > `$srcdir/LibreMiddleware`; the second and third, named
-> `OpenSC-d83210f70…` and `curl-013468290…`, check out to
-> `$srcdir/OpenSC-d83210f70…` and `$srcdir/curl-013468290…` — precisely where
+> `OpenSC-72bb9650e…` and `curl-013468290…`, check out to
+> `$srcdir/OpenSC-72bb9650e…` and `$srcdir/curl-013468290…` — precisely where
 > `prepare()` looks. makepkg does NOT carry submodules, so these explicit
 > extra sources are what make the vendored trees present for the static
 > builds. Both arrays stay three-element, so `sha256sums` is three `'SKIP'`s.
@@ -103,5 +105,6 @@ PKCS#11-aware applications reach a card through the card agent's provider,
 which the agent's own package registers.
 
 OpenSSL (libcrypto) is **statically bundled** (`thirdparty/openssl-3.5.8`) and
-is not a runtime dependency. The vendored upstream OpenSC is built as a static
-archive and linked in; there is no `system libopensc` dependency.
+is not a runtime dependency. The vendored OpenSC — the project's branch over an
+upstream commit — is built as a static archive and linked in; there is no
+`system libopensc` dependency.

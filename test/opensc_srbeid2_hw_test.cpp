@@ -13,8 +13,8 @@
 //   * a second-generation card on a contactless reader
 //   * LIBRESCRS_TEST_CAN  (the card's CAN; hidden by the emulator)
 //   * LIBRESCRS_TEST_PIN  (the user PIN, guarded)
-//   * the vendored libopensc carrying the srbeid2 driver (the local
-//     hardware-verification override; without it opensc declines the card)
+//   * the vendored libopensc carrying the srbeid2 driver (without it
+//     opensc declines the card)
 
 #include <gtest/gtest.h>
 
@@ -125,7 +125,7 @@ protected:
             }
         }
         GTEST_SKIP() << "no reader presented a PACE-gated second-generation card claimed by opensc "
-                        "(needs the srbeid2 driver override + the card on a contactless reader)";
+                        "(needs the card on a contactless reader)";
     }
 
     static int g_canPrompts;

@@ -28,6 +28,10 @@
 #   unowned_allowance         an exception nobody has taken (PENDING)    -> 1
 #   ownerless_allowance       an entry with no owner field at all        -> 1
 #   orphaned_allowance        an entry for a component that is current   -> 1
+#   opensc_branch_pin_judges_the_base   the bound OpenSC commit is the
+#                                       project's, the base is upstream  -> 0 (the base)
+#   opensc_no_pin_script      a tree that does not state the base        -> 2 (never 0)
+#   opensc_base_not_a_commit_id   the base comes out as something else   -> 2 (never 0)
 set -uo pipefail
 
 CHECK="$(cd "$(dirname "$0")" && pwd)/check-supply-freshness.sh"
@@ -63,9 +67,41 @@ tree() {
         printf '#define LIBCURL_VERSION_MINOR 22\n'
         printf '#define LIBCURL_VERSION_PATCH 0\n'
     } > "$root/thirdparty/curl-source/include/curl/curlver.h"
-    printf '07d0d40b0e4051f6fe11f3a92cec56d320670d85\n' > "$root/thirdparty/opensc-source/.pinned-sha"
+    opensc_base "$root" "$OPENSC_BASE"
     TREE="$root"
 }
+
+# The OpenSC pin is a commit of the project's own branch, which upstream cannot
+# date. What is judged is the upstream commit that branch is built on, and the
+# tree states it in one place: tools/check-opensc-pin.sh --print-upstream-base.
+OPENSC_BASE=d83210f70b40d6fb6eade261d2807c2a5d0da901
+
+# opensc_base <root> <text>: the tree's pin script, answering <text>.
+opensc_base() {
+    mkdir -p "$1/tools"
+    {
+        printf '#!/usr/bin/env bash\n'
+        printf 'case "${1:-}" in\n'
+        printf '    --print-upstream-base) printf "%%s\\n" "%s" ;;\n' "$2"
+        printf '    *) exit 2 ;;\n'
+        printf 'esac\n'
+    } > "$1/tools/check-opensc-pin.sh"
+}
+
+# opensc_branch_pin <root>: bind OpenSC the way a checkout does -- a git tree
+# at a commit of the project's branch -- and name that commit in the packaging
+# recipe as well. Sets BRANCH_PIN. Neither is a commit upstream has.
+opensc_branch_pin() {
+    local sub="$1/thirdparty/opensc-source"
+    git -C "$sub" init -q
+    git -C "$sub" -c user.name=selftest -c user.email=selftest@example.invalid \
+        commit -q --allow-empty -m 'the project branch'
+    BRANCH_PIN="$(git -C "$sub" rev-parse HEAD)"
+    mkdir -p "$1/packaging/arch"
+    printf 'source=("https://github.com/LibreSCRS/OpenSC/archive/%s.tar.gz")\n' "$BRANCH_PIN" \
+        > "$1/packaging/arch/PKGBUILD"
+}
+BRANCH_PIN=""
 
 # fixture <name>: canned upstream answers, everything current.
 fixture() {
@@ -107,6 +143,15 @@ expect() {
     fi
     local want_s
     for want_s in "$@"; do
+        # '!text': the output must NOT name it.
+        if [ "${want_s#!}" != "$want_s" ]; then
+            case "$out" in
+                *"${want_s#!}"*) echo "  case $name: FAIL -- the output names '${want_s#!}'"
+                   echo "$out" | sed 's/^/    /'
+                   fail=$((fail + 1)) ;;
+            esac
+            continue
+        fi
         case "$out" in
             *"$want_s"*) ;;
             *) echo "  case $name: FAIL -- the output does not name '$want_s'"
@@ -234,6 +279,30 @@ iso_days_ago 730 > "$FIX/miniz.published"
 printf 'miniz 2099-01-01 owner:release-owner reviewed and deliberately held at this version\n' \
     > "$TREE/ci/allowances.txt"
 expect all_allowances_approved 0 'allowed' 'decided by release-owner'
+
+# 14. The bound OpenSC commit belongs to the project's branch. Upstream cannot
+#     date it, and its own date says nothing about how far the tree is behind
+#     upstream: the commit judged is the upstream base the tree states. A
+#     check that read the bound commit would ask upstream about a commit it
+#     does not have.
+tree branch_pin; fixture branch_pin; green branch_pin
+opensc_branch_pin "$TREE"
+expect opensc_branch_pin_judges_the_base 0 "opensc: ${OPENSC_BASE:0:9} is" "!${BRANCH_PIN:0:9}"
+
+# 15. A tree that does not state the base. The bound commit and the recipe are
+#     both there to be read, and neither is an upstream commit: the answer is
+#     "cannot tell", never a verdict on one of them.
+tree no_script; fixture no_script; green no_script
+opensc_branch_pin "$TREE"
+rm "$TREE/tools/check-opensc-pin.sh"
+expect opensc_no_pin_script 2 'opensc' 'CANNOT MEASURE' "!${BRANCH_PIN:0:9}"
+
+# 16. The script is there and what it prints is not a commit id -- a skip
+#     message with exit 0 is the shape this has. Not a commit to judge.
+tree bad_base; fixture bad_base; green bad_base
+opensc_branch_pin "$TREE"
+opensc_base "$TREE" 'opensc-pin: skipped'
+expect opensc_base_not_a_commit_id 2 'opensc' 'CANNOT MEASURE' "!${BRANCH_PIN:0:9}"
 
 if [ "$baseline_broken" != 0 ]; then
     echo "selftest: $baseline_broken of $((baseline_green + baseline_broken)) baselines were not green -- nothing below was measured against a pass"

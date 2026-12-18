@@ -1,11 +1,12 @@
 [submodule "thirdparty/opensc-source"]
 	path = thirdparty/opensc-source
-	url = https://github.com/OpenSC/OpenSC.git
-	# Tracks upstream OpenSC directly: the Serbian eID (srbeid) CardEdge
-	# driver, its RSA-2048 raw signing/decryption, and the G&D SCE7 PIV
-	# support are all merged upstream, so no downstream patches or fork are
-	# needed. `ignore = dirty` keeps outer `git status` clean against the
-	# autotools bootstrap artifacts the vendored build writes into the tree.
+	url = https://github.com/LibreSCRS/OpenSC.git
+	# Tracks the project's OpenSC branch: an upstream OpenSC commit plus the
+	# driver for the second applet suite of the eID card and the
+	# helpers that driver needs. Everything else the project uses from OpenSC
+	# (the CardEdge driver, the PIV support) is upstream. `ignore = dirty`
+	# keeps outer `git status` clean against the autotools bootstrap
+	# artifacts the vendored build writes into the tree.
 	ignore = dirty
 [submodule "thirdparty/curl-source"]
 	path = thirdparty/curl-source

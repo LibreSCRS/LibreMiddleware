@@ -208,12 +208,11 @@ TEST(OpenscProbeGates, DriverWalkFindsVendoredDriverAndMissesAbsentOne)
 {
     sc_context_t* ctx = nullptr;
     ASSERT_EQ(sc_establish_context(&ctx, "librescrs-lifecycle-test"), 0);
-    // srbeid always ships in the vendored snapshot; a name no driver carries
-    // must miss; a null context must miss. srbeid2 is deliberately NOT
-    // asserted either way: it is absent until the snapshot bump and present
-    // under the local hardware-verification override — the probe-level
-    // branch test below adapts to whichever state the build is in.
+    // Both applet-suite drivers are part of the pinned OpenSC tree: srbeid,
+    // and srbeid2 for the second applet suite. A name no driver carries must
+    // miss; a null context must miss.
     EXPECT_TRUE(LibreSCRS::OpenSc::driverPresent(ctx, "srbeid"));
+    EXPECT_TRUE(LibreSCRS::OpenSc::driverPresent(ctx, "srbeid2"));
     EXPECT_FALSE(LibreSCRS::OpenSc::driverPresent(ctx, "no-such-driver"));
     EXPECT_FALSE(LibreSCRS::OpenSc::driverPresent(nullptr, "srbeid"));
     sc_release_context(ctx);
@@ -367,24 +366,15 @@ TEST(OpenscProbeLiveSm, SecurityStatusNotSatisfiedRequiresBothDeferredGates)
     PluginHandle h;
     LiveSmSession live;
 
-    // 6982 sends the probe to the deferred-claim gates, and the scripted
-    // card fails whichever gate applies: without the srbeid2 driver in the
-    // vendored snapshot gate 2a declines before EF.DIR is touched (exactly
-    // one wrapped APDU — the AID SELECT); under the local driver override
-    // gate 2b runs and the unreadable EF.DIR (every follow-up answers 6982)
-    // declines conservatively. Either way: no claim, no CAN announcement.
+    // 6982 sends the probe to the deferred-claim gates. The srbeid2 driver
+    // is in the pinned OpenSC tree, so the driver gate passes and the probe
+    // goes on to EF.DIR; the scripted card answers 6982 to every follow-up,
+    // the unreadable EF.DIR declines conservatively. No claim, no CAN
+    // announcement.
     live.channel->transmitHandler = [](const APDUCommand&) { return sw(0x69, 0x82); };
     EXPECT_FALSE(h.plugin->canHandleConnection(kTestAtr, *live.session));
 
-    sc_context_t* probeCtx = nullptr;
-    ASSERT_EQ(sc_establish_context(&probeCtx, "librescrs-lifecycle-test"), 0);
-    const bool driverShipped = LibreSCRS::OpenSc::driverPresent(probeCtx, "srbeid2");
-    sc_release_context(probeCtx);
-    if (driverShipped) {
-        EXPECT_GT(live.channel->transmits(), 1); // gate 2b walked EF.DIR
-    } else {
-        EXPECT_EQ(live.channel->transmits(), 1); // the AID SELECT only
-    }
+    EXPECT_GT(live.channel->transmits(), 1); // the EF.DIR gate was reached
     EXPECT_EQ(h.plugin->preReadAuth(*live.session), LibreSCRS::Auth::PreReadAuthMethod::None);
 }
 

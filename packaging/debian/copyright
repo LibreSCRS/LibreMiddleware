@@ -16,7 +16,12 @@ Copyright: 1998-2025 The OpenSSL Project Authors
 License: Apache-2.0
 
 Files: thirdparty/opensc-source/*
-Copyright: 2001-2025 OpenSC contributors
+Copyright: 2001-2026 OpenSC contributors
+License: LGPL-2.1-or-later
+
+Files: thirdparty/opensc-source/src/libopensc/*srbeid*
+ thirdparty/opensc-source/src/tests/unittests/srbeid2-sdo.c
+Copyright: 2026 LibreSCRS contributors
 License: LGPL-2.1-or-later
 
 Files: thirdparty/nlohmann/*

@@ -54,35 +54,60 @@ git add thirdparty/curl-source
 
 ## opensc-source
 
-**Upstream:** https://github.com/OpenSC/OpenSC (canonical upstream — tracked directly)
-**Pinned commit:** `d83210f70` (upstream `master`). NO downstream patches and NO fork:
-every contribution we need is merged upstream —
-  - Serbian CardEdge (srbeid) driver: `card-srbeid.c` / `pkcs15-srbeid.c`
-    (introduced `82d8fb895`, hardened `28ace0595`, ATR-whitelist match `7d5d10ef3`).
-  - srbeid RSA-2048 raw signing + decryption (`08b3debef`): advertise PKCS#1 *and* raw
-    RSA, pick the MSE algorithm byte from the requested flags, P2 carries only the first
-    cryptogram byte of a 256-byte block.
-  - Giesecke & Devrient SCE7 PIV support in `card-piv.c` (G&D Sm@rtCafe Expert v7.0).
+**Source:** https://github.com/LibreSCRS/OpenSC, branch `feature/srbeid2-opensc-driver` —
+the project's OpenSC branch.
+**Upstream base:** `d83210f70` (https://github.com/OpenSC/OpenSC, `master`). The branch is
+that commit plus two commits, and nothing else tells it apart from upstream:
+  - two PACE helpers in `src/sm/sm-eac.c` — read the configured card access number, and
+    establish PACE with it;
+  - the driver for the second applet suite of the eID card: `card-srbeid2.c`,
+    `pkcs15-srbeid2.c` and `srbeid2-sdo.c`, which reads PIN and key state from the card's
+    security data objects, with its unit tests.
+Everything else the project uses from OpenSC is upstream: the CardEdge driver
+(`card-srbeid.c` / `pkcs15-srbeid.c`), its RSA-2048 raw signing and decryption, and the
+PIV support in `card-piv.c`.
+**Pinned commit:** `72bb9650e` (the tip of the branch).
 **License:** LGPL-2.1
-**Vendored on:** 2026-12-18 (pin moved to a newer upstream `master` commit, 96 commits past
-the previous pin). Upstream has been tracked directly since 2026-06-29, when the pin was
-re-pointed from the LibreSCRS/OpenSC fork and both downstream patches — the PIV SCE7 and
-APDU-trace patches — were dropped as no longer needed.
+**Vendored on:** 2026-12-18 (the pin moved from upstream `master` to the project's branch).
+Upstream was tracked directly from 2026-06-29 until then.
 
 Why vendored: avoid a runtime dependency on the host OpenSC version; pin to a known
-upstream commit so the OpenSC card plugin always picks up rs-eid / PKS / RFZO
-via the upstream srbeid driver irrespective of the host distribution's OpenSC
-age. No patch/fork to maintain.
+commit so the OpenSC card plugin reads the same cards irrespective of the host
+distribution's OpenSC age, including the ones upstream has no driver for yet.
 
-Update procedure:
+Update procedure — the branch moves first, then the pin:
 ```
+# 1. In the OpenSC branch: rebase the two commits onto the new upstream commit
+#    (or amend the driver), and publish the branch.
+# 2. Here:
 cd thirdparty/opensc-source
 git fetch origin
 git checkout <new-sha>
 cd ../..
 git add thirdparty/opensc-source
+# 3. If the upstream commit under the branch changed, or the branch touches
+#    another file, state it in tools/check-opensc-pin.sh (UPSTREAM_BASE,
+#    EXPECTED_DELTA), and move the commit in packaging/arch/PKGBUILD,
+#    packaging/arch/README.md and packaging/README-bundling.md.
+# 4. The archive checksum in packaging/arch/PKGBUILD: take it from the
+#    download (`makepkg -g`), or, before the commit is published, compute it
+#    in the form the download has and compare once it is:
+git -C thirdparty/opensc-source -c tar.tar.gz.command='gzip -cn' archive \
+    --format=tar.gz --prefix=OpenSC-<new-sha>/ <new-sha> | sha256sum
 # rebuild + run regression suite
 ```
+
+An existing clone made while the submodule pointed at upstream OpenSC picks the new URL
+up once, with `git submodule sync thirdparty/opensc-source`; a fresh clone needs nothing.
+
+`tools/check-opensc-pin.sh` runs at every configure and holds the pin to that shape: the
+driver is in the bound commit, the upstream base is its ancestor, the files that differ
+from the base are exactly the stated set, and no source in the working tree is modified
+or untracked. The age of the pin is judged on the upstream base, not on the branch
+commit (`ci/scripts/check-supply-freshness.sh`).
+
+Back to upstream: when upstream OpenSC carries the driver, the submodule URL returns to
+https://github.com/OpenSC/OpenSC and the pin to an upstream commit.
 
 PCSC: the vendored OpenSC is built once, for the OpenSC card plugin, with
 `--disable-pcsc --enable-ctapi`: the plugin reaches the card only through the
