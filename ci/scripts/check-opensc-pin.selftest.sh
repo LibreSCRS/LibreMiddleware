@@ -7,11 +7,13 @@
 # Each case is a fixture OpenSC tree: a small git repository with one
 # "upstream" commit and one layer commit on top of it, handed to the gate
 # through OPENSC_PIN_TREE together with the base and the file set that fixture
-# should differ by. A tree without the driver, a layer that touches one file
-# too many or one too few, a source file edited or added in the working tree
-# and a base that is not an ancestor must each be red and name what is wrong;
-# build artefacts next to the sources and a tree that is no git checkout must
-# not be.
+# should differ by. The green case and the cases one file short of it are
+# judged by the file set the gate ships with instead, so the fixture there
+# carries exactly the files the bound branch differs by. A tree without the
+# driver, a layer that touches one file too many or one too few, a source file
+# edited or added in the working tree and a base that is not an ancestor must
+# each be red and name what is wrong; build artefacts next to the sources and
+# a tree that is no git checkout must not be.
 #
 # Needs bash and git only.
 set -uo pipefail
@@ -39,20 +41,48 @@ unset OPENSC_PIN_TREE OPENSC_PIN_UPSTREAM_BASE OPENSC_PIN_EXPECTED_DELTA
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=s GIT_AUTHOR_EMAIL=s@e GIT_COMMITTER_NAME=s GIT_COMMITTER_EMAIL=s@e
 
-# What the fixture layer is expected to differ from its base by: the three
-# driver files the gate looks for, one header and one build file.
+# What the fixture layer is expected to differ from its base by: the four
+# driver files the gate looks for, one header and one build file. It holds
+# every file of the gate's driver list, since a layer without one of them is
+# the case of a tree without the driver.
 delta='src/libopensc/Makefile.am
 src/libopensc/card-srbeid2.c
 src/libopensc/pkcs15-srbeid2.c
+src/libopensc/srbeid2-iface.c
 src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.h'
+
+# The files the bound branch differs from upstream by: the set the gate ships
+# with. A fixture layer of exactly these files passes on the shipped set alone.
+# This list and EXPECTED_DELTA in tools/check-opensc-pin.sh move together on
+# purpose: a pin bump that changes one and not the other turns this self-test
+# red.
+shipped_delta='.gitignore
+src/libopensc/Makefile.am
+src/libopensc/Makefile.mak
+src/libopensc/card-srbeid2.c
+src/libopensc/card-srbeid2.h
+src/libopensc/cardctl.h
+src/libopensc/cards.h
+src/libopensc/ctx.c
+src/libopensc/pkcs15-srbeid2.c
+src/libopensc/pkcs15-syn.c
+src/libopensc/pkcs15-syn.h
+src/libopensc/srbeid2-iface.c
+src/libopensc/srbeid2-sdo.c
+src/sm/sm-eac.c
+src/sm/sm-eac.h
+src/tests/unittests/Makefile.am
+src/tests/unittests/Makefile.mak
+src/tests/unittests/srbeid2-iface.c
+src/tests/unittests/srbeid2-sdo.c'
 
 fatal() { echo "FATAL: $*" >&2; exit 2; }
 
 # tree <dir> [without <path> | with <path>] -- a fixture repository: the
-# upstream commit, then the layer. `without` leaves one expected path out of
-# the layer, `with` makes the layer touch one upstream file more. Sets `base`
-# to the upstream commit.
+# upstream commit, then the layer of the files in `layer` (default: `delta`).
+# `without` leaves one expected path out of the layer, `with` makes the layer
+# touch one upstream file more. Sets `base` to the upstream commit.
 tree() {
     local dir="$1" mode="${2:-}" arg="${3:-}" p
     mkdir -p "$dir/src/libopensc" "$dir/src/sm" || fatal "cannot create $dir"
@@ -67,8 +97,13 @@ tree() {
     base="$(git -C "$dir" rev-parse HEAD)" || fatal "no upstream commit in $dir"
     while IFS= read -r p; do
         [[ "$mode" == without && "$p" == "$arg" ]] && continue
-        if [[ -f "$dir/$p" ]]; then sedi 's/upstream/layer/' "$dir/$p"; else printf 'layer\n' > "$dir/$p"; fi
-    done <<< "$delta"
+        mkdir -p "$(dirname -- "$dir/$p")" || fatal "cannot create the directory of $p"
+        if [[ -f "$dir/$p" ]] && grep -q upstream "$dir/$p"; then
+            sedi 's/upstream/layer/' "$dir/$p"
+        else
+            printf 'layer\n' >> "$dir/$p"
+        fi
+    done <<< "${layer:-$delta}"
     [[ "$mode" == with ]] && sedi 's/upstream/layer/' "$dir/$arg"
     git -C "$dir" add -A && git -C "$dir" commit -q -m layer || fatal "layer commit failed in $dir"
 }
@@ -85,6 +120,17 @@ run() {
     cases=$((cases + 1))
     OPENSC_PIN_TREE="$dir" OPENSC_PIN_UPSTREAM_BASE="$base" OPENSC_PIN_EXPECTED_DELTA="$delta" \
         bash "$subject" "$@" > "$work/out" 2>&1
+    got=$?
+    verdict "$name" "$want" "$needle" "$red" "$got"
+}
+
+# pinned <name> <expected-rc> <text the output must carry, or ''> <red|''> <tree>
+# The gate is given the fixture's base and judges it by the file set it ships
+# with.
+pinned() {
+    local name="$1" want="$2" needle="$3" red="$4" dir="$5" got
+    cases=$((cases + 1))
+    OPENSC_PIN_TREE="$dir" OPENSC_PIN_UPSTREAM_BASE="$base" bash "$subject" > "$work/out" 2>&1
     got=$?
     verdict "$name" "$want" "$needle" "$red" "$got"
 }
@@ -118,9 +164,20 @@ verdict() {
     fi
 }
 
-# case_1 -- the layer is exactly the expected set and the working tree is clean.
-tree "$work/case_1"
-run "case_1 the expected layer on a clean tree passes" 0 "" "" "$work/case_1"
+# case_1 -- the layer is exactly the shipped set and the working tree is clean.
+layer="$shipped_delta" tree "$work/case_1"
+pinned "case_1 the shipped layer on a clean tree passes" 0 "" "" "$work/case_1"
+
+# case_1a -- the shipped layer without the interface helpers of the driver,
+# which the driver cannot be linked without.
+layer="$shipped_delta" tree "$work/case_1a" without src/libopensc/srbeid2-iface.c
+pinned "case_1a a layer without src/libopensc/srbeid2-iface.c is reported" 1 \
+    "(b) src/libopensc/srbeid2-iface.c is an expected file" red "$work/case_1a"
+
+# case_1b -- the shipped layer without the unit test of those helpers.
+layer="$shipped_delta" tree "$work/case_1b" without src/tests/unittests/srbeid2-iface.c
+pinned "case_1b a layer without src/tests/unittests/srbeid2-iface.c is reported" 1 \
+    "(b) src/tests/unittests/srbeid2-iface.c is an expected file" red "$work/case_1b"
 
 # case_2 -- the bound commit does not carry the driver.
 tree "$work/case_2" without src/libopensc/card-srbeid2.c

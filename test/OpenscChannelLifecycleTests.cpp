@@ -24,7 +24,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -4696,29 +4698,25 @@ std::string statusText(const APDUResponse& answer)
 
 // A card of the second suite that answers to reset with the bare platform
 // string, and nothing configured: who takes it, what is sent to it, and what
-// the plugin publishes for it. Every value below was read from a run and is a
-// recording, not a rule.
+// the plugin publishes for it.
 //
-// The card driver of the first generation lists this ATR and takes the
-// card after one SELECT of the application. Nothing binds it: that
-// driver selects files by a single identifier only, so the files of the
-// application are never asked for, and its own layout is not on the card.
-// The plugin therefore declines the card and publishes nothing for it.
-//
-// The scripted card refuses what it does not hold; a card that answers one of
-// these commands otherwise is sent commands this recording does not show.
-TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecorded)
+// The first generation shares this ATR, so the driver of the second suite
+// lists it as one to confirm: it selects the application and reads EF.DIR,
+// and takes the card when EF.DIR lists both the application under its
+// four-byte path and the applet template of the suite. Those are the commands
+// its initialisation sends anyway; it does not send them a second time. The
+// card is bound, and the plugin claims it and lists its certificates.
+TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecognizedByContent)
 {
     using Sent = std::vector<std::string>;
     const std::string selectApplication = "00A4040C 0C A000000063504B43532D3135";
-    // Sent while OpenSC looks for a card layout it knows; the last is the one
-    // file the first-generation layout starts from.
-    const Sent recordedBinding{"00A4040C 0F E828BD080FA000000167455349474E", "00A4040C 07 D2760001448000",
-                               selectApplication, "00A40000 02 7000 0A"};
+    // SELECT of the application, SELECT of EF.DIR by its path from the root, READ BINARY of all of it.
+    const Sent recognition{selectApplication, "00A40800 02 2F00 00", "00B00000 25"};
 
     // Connected and bound directly, each answer of the card beside its command.
     {
         BoundScriptedCard<OpenscScriptedSdoCard> card(kBarePlatformAtr, false);
+        card.script = OpenscScriptedSdoCard::onContact(LibreSCRS::TestSupport::secondSuiteCardWithCertificates());
         Sent answers;
         card.conn.setDetachedRawResponder([&](std::span<const std::uint8_t> bytes) {
             const auto answer = card.script(parseShortApdu(bytes));
@@ -4729,46 +4727,204 @@ TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecorded)
         card.connectRc = sc_connect_card(&card.s->bridge->reader, &card.s->card);
         ASSERT_EQ(card.connectRc, SC_SUCCESS);
         ASSERT_NE(card.s->card, nullptr);
-        ASSERT_STREQ(card.s->card->driver->short_name, "srbeid");
-        // The family the driver would map to; nothing is bound.
+        ASSERT_STREQ(card.s->card->driver->short_name, "srbeid2");
         EXPECT_EQ(LibreSCRS::OpenSc::familyFromDriverShortName(card.s->card->driver->short_name),
-                  LibreSCRS::Plugin::Internal::FamilyId::CurrentLkCardEdge);
-        const std::size_t connected = card.script.log.size();
-        EXPECT_EQ(sentFrom(card.script.log, 0), Sent{selectApplication});
-        EXPECT_EQ(answers, Sent{"9000"});
+                  LibreSCRS::Plugin::Internal::FamilyId::AppletSuiteGen2);
+        EXPECT_EQ(sentFrom(card.script.log, 0), recognition);
+        EXPECT_EQ(answers, (Sent{"9000", "9000", "9000"}));
 
         card.bindRc = LibreSCRS::OpenSc::bindWithoutPinCache(card.s->card, &card.s->p15card);
-        EXPECT_EQ(card.bindRc, SC_ERROR_FILE_NOT_FOUND);
-        EXPECT_EQ(card.s->p15card, nullptr);
-        EXPECT_EQ(sentFrom(card.script.log, connected), recordedBinding);
-        EXPECT_EQ(answers, (Sent{"9000", "6A82", "6A82", "9000", "6A82"}));
+        EXPECT_EQ(card.bindRc, SC_SUCCESS);
+        EXPECT_NE(card.s->p15card, nullptr);
         EXPECT_TRUE(card.script.unexpected.empty()) << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
     }
 
-    // Through the plugin: the claim, then the PIN list and the keys.
+    // Through the plugin: the claim, then the certificates.
     {
-        ClaimedScriptedCard<OpenscScriptedSdoCard> card("BarePlatformAtrReader");
-        EXPECT_FALSE(card.claim(kBarePlatformAtr));
+        ClaimedScriptedCard<OpenscScriptedSdoCard> card(
+            "BarePlatformAtrReader",
+            OpenscScriptedSdoCard::onContact(LibreSCRS::TestSupport::secondSuiteCardWithCertificates()));
+        EXPECT_TRUE(card.claim(kBarePlatformAtr));
 
-        // The plugin's own SELECT of the application, then the connection and the binding as above.
-        Sent recordedClaim{selectApplication, selectApplication};
-        recordedClaim.insert(recordedClaim.end(), recordedBinding.begin(), recordedBinding.end());
-        EXPECT_EQ(sentFrom(card.script.log, 0), recordedClaim);
+        // The plugin's own SELECT of the application, the recognition as
+        // above, then the binding: TokenInfo (5032), the ODF (5031) and the
+        // two directory files the ODF names.
+        Sent claim{selectApplication};
+        claim.insert(claim.end(), recognition.begin(), recognition.end());
+        claim.insert(claim.end(), {"00A4080C 02 5015", "00A40800 04 50155032 00", "00B00000 18",
+                                   "00A40800 04 50155031 00", "00B00000 18", "00A40800 04 50154408 00", "00B00000 CF",
+                                   "00A40800 04 50154400 00", "00B00000 4C"});
+        EXPECT_EQ(sentFrom(card.script.log, 0), claim);
 
-        const std::size_t claimed = card.script.log.size();
-        const auto pins = card.h.plugin->getPINList(*card.session);
-        const auto keys = card.h.plugin->readKeys(*card.session);
-        EXPECT_TRUE(pins.empty());
-        EXPECT_TRUE(keys.empty());
-        EXPECT_EQ(sentFrom(card.script.log, claimed), Sent{}) << "a card nobody bound is not listed";
-
-        // The listing was not reached: the declined card has no session to
-        // list from, so this records no command of a listing, clean or not.
-        // What did reach the card, in the claim, is SELECT alone.
-        for (const auto& cmd : card.script.log)
-            EXPECT_EQ(cmd.ins, 0xA4) << OpenscScriptedSdoCard::hex(cmd);
+        const auto certificates = card.h.plugin->readCertificates(*card.session);
+        EXPECT_FALSE(certificates.empty());
         EXPECT_TRUE(card.script.unexpected.empty()) << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
     }
+}
+
+// ── recognition on the contact interface ────────────────────────────────────
+//
+// The bare platform ATR is shared by both generations, so the driver of the
+// second suite confirms it by what EF.DIR lists. A first-generation card with
+// any ATR of its driver's table must reach its driver as before.
+
+namespace {
+
+/// The answers to reset of the first-generation driver's table, as OpenSC
+/// writes them.
+const std::vector<std::string_view> kFirstGenerationAtrs{
+    "3B:FF:94:00:00:81:31:80:43:80:31:80:65:B0:85:02:01:F3:12:0F:FF:82:90:00:79",
+    "3B:F8:13:00:00:81:31:FE:45:4A:43:4F:50:76:32:34:31:B7",
+    "3B:FA:13:00:00:81:31:FE:45:4A:43:4F:50:32:31:56:32:33:31:91",
+    "3B:F4:13:00:00:81:31:FE:45:52:46:5A:4F:ED",
+    "3B:7A:96:00:00:80:65:A2:01:01:02:3D:72:D6:43",
+    "3B:F9:96:00:00:80:31:FE:45:53:43:45:37:20:47:43:4E:33:5E",
+    "3B:FD:94:00:00:81:31:80:43:80:31:80:65:B1:F3:01:07:0F:83:01:90:00:17",
+    "3B:89:80:01:53:43:45:2E:37:20:20:20:20:44",
+    "3B:F9:96:00:00:80:31:FE:45:53:43:45:37:20:20:00:20:20:07",
+    "3B:DE:97:00:80:31:FE:45:53:43:45:20:38:2E:30:2D:43:31:56:30:0D:0A:2E",
+    "3B:9E:96:80:31:FE:45:53:43:45:20:38:2E:30:2D:43:31:56:30:0D:0A:6F",
+    "3B:9E:96:80:31:FE:45:53:43:45:20:38:2E:30:2D:43:32:56:30:0D:0A:6C",
+    "3B:D5:18:FF:81:91:FE:1F:C3:80:73:C8:21:10:0A",
+    "3B:DE:97:00:80:31:FE:45:53:43:45:20:38:2E:30:2D:43:32:56:30:0D:0A:2D",
+    "3B:9E:97:80:31:FE:45:53:43:45:20:38:2E:30:2D:43:31:56:30:0D:0A:6E",
+};
+
+std::vector<std::uint8_t> atrFromText(std::string_view text)
+{
+    std::vector<std::uint8_t> bytes;
+    for (std::size_t at = 0; at + 1 < text.size(); at += 3)
+        bytes.push_back(static_cast<std::uint8_t>(std::stoul(std::string{text.substr(at, 2)}, nullptr, 16)));
+    return bytes;
+}
+
+std::string bytesText(std::span<const std::uint8_t> bytes)
+{
+    std::string out;
+    for (const std::uint8_t byte : bytes)
+        out += std::format("{}{:02X}", out.empty() ? "" : " ", byte);
+    return out;
+}
+
+/// Who takes a scripted first-generation card under @p atr, and every
+/// command the bridge carries to it inside sc_connect_card, each beside the
+/// card's status word.
+std::string connectTraceOfFirstGeneration(const std::vector<std::uint8_t>& atr)
+{
+    BoundScriptedCard<CardEdgeScript> card(atr, false);
+    std::string commands;
+    card.conn.setDetachedRawResponder([&](std::span<const std::uint8_t> bytes) {
+        const auto answer = card.script(parseShortApdu(bytes));
+        commands += "  " + bytesText(bytes) + " -> " + statusText(answer) + "\n";
+        return answer;
+    });
+    const int rc = sc_connect_card(&card.s->bridge->reader, &card.s->card);
+    const char* driver = rc == SC_SUCCESS && card.s->card != nullptr ? card.s->card->driver->short_name : "-";
+    return std::format("driver {} rc {}\n", driver, rc) + commands;
+}
+
+/// The traces recorded on the driver tree before the contact interface was
+/// recognized, by ATR.
+const std::map<std::string_view, std::string_view>& firstGenerationConnectTraces()
+{
+    static const std::map<std::string_view, std::string_view> kRecorded = {
+#include "fixtures/opensc_gen1_connect_trace.inc"
+    };
+    return kRecorded;
+}
+
+} // namespace
+
+// What connecting sends a first-generation card, for every ATR of its
+// driver's table, against what it sent before the second suite's driver
+// learned the contact interface. Every ATR but one is sent exactly that. The
+// bare platform ATR, which the contact interface of the second suite shares,
+// is sent two commands first: the second suite's driver selects the
+// application and asks for EF.DIR, which the card does not have, and lets the
+// card go. A run with LIBRESCRS_RECORD_GOLDEN=<dir> writes
+// <dir>/opensc_gen1_connect_trace.inc instead of comparing, and fails:
+// recording is never a passing run.
+TEST(OpenscGen1Recognition, ConnectingSendsWhatItDid)
+{
+    const std::string confirmation = "  00 A4 04 0C 0C A0 00 00 00 63 50 4B 43 53 2D 31 35 -> 9000\n"
+                                     "  00 A4 08 00 02 2F 00 00 -> 6A82\n";
+    std::string recording;
+    for (const std::string_view atrText : kFirstGenerationAtrs) {
+        SCOPED_TRACE(std::string{atrText});
+        const std::string trace = connectTraceOfFirstGeneration(atrFromText(atrText));
+        EXPECT_TRUE(trace.starts_with("driver srbeid rc 0\n")) << trace;
+        recording += std::format("{{\"{}\", R\"golden({})golden\"}},\n", atrText, trace);
+
+        const auto recorded = firstGenerationConnectTraces().find(atrText);
+        if (recorded == firstGenerationConnectTraces().end()) {
+            ADD_FAILURE() << "no recorded trace";
+            continue;
+        }
+        std::string expected{recorded->second};
+        if (atrFromText(atrText) == kBarePlatformAtr)
+            expected.insert(expected.find('\n') + 1, confirmation);
+        EXPECT_EQ(trace, expected);
+    }
+    if (const char* dir = std::getenv("LIBRESCRS_RECORD_GOLDEN"); dir != nullptr && *dir != '\0') {
+        std::ofstream file(std::filesystem::path(dir) / "opensc_gen1_connect_trace.inc",
+                           std::ios::binary | std::ios::trunc);
+        file << recording;
+        file.close();
+        EXPECT_TRUE(file.good()) << "could not write the recording";
+        FAIL() << "recording run";
+    }
+}
+
+namespace {
+
+/// What connecting a card of the second suite under the bare platform ATR,
+/// with EF.DIR listing one mark alone, came to.
+const std::string kSelectPkcs15Application = "00A4040C 0C A000000063504B43532D3135";
+
+struct OneMarkOnly
+{
+    std::string driver = "-";
+    std::vector<std::string> sent;
+};
+
+OneMarkOnly connectWithOneMarkOnly(OpenscScriptedSdoCard::EfDirListing listing)
+{
+    BoundScriptedCard<OpenscScriptedSdoCard> card(kBarePlatformAtr, false);
+    card.script = OpenscScriptedSdoCard::onContact(LibreSCRS::TestSupport::secondSuiteCardWithCertificates());
+    card.script.listInEfDir(listing);
+    card.conn.setDetachedRawResponder(
+        [&card](std::span<const std::uint8_t> bytes) { return card.script(parseShortApdu(bytes)); });
+    card.connectRc = sc_connect_card(&card.s->bridge->reader, &card.s->card);
+    OneMarkOnly result;
+    result.sent = sentFrom(card.script.log, 0);
+    if (card.connectRc == SC_SUCCESS && card.s->card != nullptr)
+        result.driver = card.s->card->driver->short_name;
+    return result;
+}
+
+} // namespace
+
+// One of the two marks is not the card of the second suite: its driver
+// selects the application and reads EF.DIR, declines, and the card goes on to
+// the driver of the first generation, whose own SELECT follows. What the
+// declining driver read from EF.DIR is freed; the leak check of the sanitizer
+// build holds that.
+TEST(OpenscSecondSuiteRecognition, TheApplicationAloneIsNotEnough)
+{
+    const auto result = connectWithOneMarkOnly(OpenscScriptedSdoCard::EfDirListing::Pkcs15Application);
+    EXPECT_EQ(result.driver, "srbeid");
+    // SELECT of the application, SELECT and READ BINARY of EF.DIR, then the
+    // first-generation driver's own SELECT.
+    EXPECT_EQ(result.sent, (std::vector<std::string>{kSelectPkcs15Application, "00A40800 02 2F00 00", "00B00000 16",
+                                                     kSelectPkcs15Application}));
+}
+
+TEST(OpenscSecondSuiteRecognition, TheAppletTemplateAloneIsNotEnough)
+{
+    const auto result = connectWithOneMarkOnly(OpenscScriptedSdoCard::EfDirListing::AppletTemplate);
+    EXPECT_EQ(result.driver, "srbeid");
+    EXPECT_EQ(result.sent, (std::vector<std::string>{kSelectPkcs15Application, "00A40800 02 2F00 00", "00B00000 0F",
+                                                     kSelectPkcs15Application}));
 }
 
 // ── whether a run may read PIN state from the card ──────────────────────────

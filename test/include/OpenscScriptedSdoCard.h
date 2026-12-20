@@ -58,12 +58,8 @@ struct OpenscScriptedSdoCard
     /// Both are files of the card from then on, read like any other.
     explicit OpenscScriptedSdoCard(ScriptedSdoCard state = measuredShapeBCard()) : card(std::move(state))
     {
-        const std::uint16_t df = card.applicationDf;
         card.parentOf[kEfDir] = ScriptedSdoCard::kMf;
-        card.files[kEfDir] = derTlv(
-            0x61,
-            joined({derTlv(0x4F, card.applicationAid),
-                    derTlv(0x51, {0x3F, 0x00, static_cast<std::uint8_t>(df >> 8), static_cast<std::uint8_t>(df)})}));
+        listInEfDir(EfDirListing::Pkcs15Application);
 
         // SEQUENCE in the short length form, as tokenInfoWithLabel writes it; any other file is left as it is.
         const auto tokenInfo = card.files.find(kEfTokenInfo);
@@ -75,6 +71,51 @@ struct OpenscScriptedSdoCard
                 tokenInfo->second = derTlv(0x30, fields);
             }
         }
+    }
+
+    /// The card on its contact interface, whose answer to reset the first
+    /// generation shares: EF.DIR lists the applet template beside the
+    /// application, the two marks the driver of the second suite confirms the
+    /// card by there.
+    static OpenscScriptedSdoCard onContact(ScriptedSdoCard state = measuredShapeBCard())
+    {
+        OpenscScriptedSdoCard contact{std::move(state)};
+        contact.listInEfDir(EfDirListing::Both);
+        return contact;
+    }
+
+    /// The AID of the application template of the second suite. The first
+    /// five bytes are the prefix the driver matches; the rest is filler.
+    static const std::vector<std::uint8_t>& appletTemplateAid()
+    {
+        static const std::vector<std::uint8_t> bytes{0xF3, 0x81, 0x00, 0x00, 0x02, 0x01, 0x02, 0x03, 0x04, 0x05, 0x01};
+        return bytes;
+    }
+
+    /// What the application directory lists, one record each: the card's
+    /// application by its AID and by its path from the root, the applet
+    /// template by its AID alone.
+    enum class EfDirListing {
+        Pkcs15Application,
+        AppletTemplate,
+        Both,
+    };
+
+    /// Writes the application directory anew with @p listing.
+    void listInEfDir(EfDirListing listing)
+    {
+        const std::uint16_t df = card.applicationDf;
+        std::vector<std::vector<std::uint8_t>> records;
+        if (listing != EfDirListing::AppletTemplate)
+            records.push_back(derTlv(0x61, joined({derTlv(0x4F, card.applicationAid),
+                                                   derTlv(0x51, {0x3F, 0x00, static_cast<std::uint8_t>(df >> 8),
+                                                                 static_cast<std::uint8_t>(df)})})));
+        if (listing != EfDirListing::Pkcs15Application)
+            records.push_back(derTlv(0x61, derTlv(0x4F, appletTemplateAid())));
+        std::vector<std::uint8_t> file;
+        for (const auto& record : records)
+            file.insert(file.end(), record.begin(), record.end());
+        card.files[kEfDir] = std::move(file);
     }
 
     /// The card. After construction only a test changes its fields; the

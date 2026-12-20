@@ -74,7 +74,7 @@ OpenScBridgeTests 21
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
 OpenscChangePinSelectorTests 18
-OpenscChannelLifecycleTests 153
+OpenscChannelLifecycleTests 156
 OpenscKeyPairingTests 31
 OpenscPinLifecycleTests 23
 OpenscRoutingTests 2

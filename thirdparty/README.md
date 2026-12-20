@@ -57,19 +57,25 @@ git add thirdparty/curl-source
 **Source:** https://github.com/LibreSCRS/OpenSC, branch `feature/srbeid2-opensc-driver` —
 the project's OpenSC branch.
 **Upstream base:** `d83210f70` (https://github.com/OpenSC/OpenSC, `master`). The branch is
-that commit plus two commits, and nothing else tells it apart from upstream:
+that commit plus four commits, and nothing else tells it apart from upstream:
   - two PACE helpers in `src/sm/sm-eac.c` — read the configured card access number, and
     establish PACE with it;
   - the driver for the second applet suite of the eID card: `card-srbeid2.c`,
     `pkcs15-srbeid2.c` and `srbeid2-sdo.c`, which reads PIN and key state from the card's
-    security data objects, with its unit tests.
+    security data objects, with its unit tests;
+  - recognition of the card on the contact interface, whose ATR first-generation cards
+    share: the driver confirms it by the applications EF.DIR lists (`srbeid2-iface.c`,
+    with its unit test);
+  - READ BINARY with extended length on the contact interface, falling back to short
+    APDUs for the rest of the card session when the extended form is refused.
 Everything else the project uses from OpenSC is upstream: the CardEdge driver
 (`card-srbeid.c` / `pkcs15-srbeid.c`), its RSA-2048 raw signing and decryption, and the
 PIV support in `card-piv.c`.
-**Pinned commit:** `72bb9650e` (the tip of the branch).
+**Pinned commit:** `c4ffb5fcf` (`0.27.1-243-gc4ffb5fcf`, the tip of the branch).
 **License:** LGPL-2.1
-**Vendored on:** 2026-12-18 (the pin moved from upstream `master` to the project's branch).
-Upstream was tracked directly from 2026-06-29 until then.
+**Vendored on:** 2026-12-20 (the pin moved to the tip of the branch, two commits past the
+previous pin). The pin moved from upstream `master` to the project's branch on 2026-12-18;
+upstream was tracked directly from 2026-06-29 until then.
 
 Why vendored: avoid a runtime dependency on the host OpenSC version; pin to a known
 commit so the OpenSC card plugin reads the same cards irrespective of the host
@@ -77,7 +83,7 @@ distribution's OpenSC age, including the ones upstream has no driver for yet.
 
 Update procedure — the branch moves first, then the pin:
 ```
-# 1. In the OpenSC branch: rebase the two commits onto the new upstream commit
+# 1. In the OpenSC branch: rebase its commits onto the new upstream commit
 #    (or amend the driver), and publish the branch.
 # 2. Here:
 cd thirdparty/opensc-source

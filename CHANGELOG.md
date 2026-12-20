@@ -134,20 +134,20 @@ Notable user-visible changes per release. Format follows
   What the plugin does not publish for this suite stays empty or unknown:
   `usesLeft`, `usesMax`, `unblocksLeft`, `unblockedBy` and `recovery`.
 
-  Where this applies: the driver recognises a card by its contactless ATR, and
-  a contactless session runs under secure messaging, where nothing is read.
-  The card these objects were measured on gives, on contact, an ATR the driver
-  does not list. Without an OpenSC configuration entry that assigns that ATR
-  to the driver, the plugin declines the card on contact and publishes nothing
-  for it; the PKCS#15 plugin is the one that reads it there. The reads through
-  the driver have run against a scripted card, and against the test card on
-  contact through an OpenSC configuration entry that assigns its ATR to the
-  driver and is not shipped. For every other card the plugin is unchanged: a
-  scripted characterization of those rows holds the commands the plugin sends
-  and the records it publishes as they were before this change. The bundled
-  OpenSC under them moved to a newer upstream commit in this release (see
-  "Changed"), and those cards have not been read on real hardware since that
-  move.
+  Where this applies: the driver recognises a card by its contactless ATR,
+  and on contact by its ATR together with the applications its EF.DIR lists
+  (see "Changed"). A contactless session runs under secure messaging, where
+  nothing is read. On contact the card is bound without it and its state is
+  read, and the OpenSC plugin, which ranks above the PKCS#15 plugin, is the
+  one that now serves the card there. On a real card on contact, with no
+  OpenSC configuration, the driver recognised the card and the OpenSC plugin
+  listed its certificates and keys with extended reads; the fallback to
+  short reads has run against a scripted card only. For
+  every other card the plugin is unchanged: a scripted characterization of
+  those rows holds the commands the plugin sends and the records it publishes
+  as they were before this change. The bundled OpenSC under them moved to a
+  newer upstream commit in this release (see "Changed"), and those cards have
+  not been read on real hardware since that move.
 
 - **`ParsedCertificate::isQualifiedESignature()`.** True when the certificate
   is a qualified certificate for electronic signatures in the sense of ETSI EN
@@ -494,11 +494,21 @@ Notable user-visible changes per release. Format follows
 
 - **The bundled OpenSC is built from the project's OpenSC branch, on a newer
   upstream commit, and carries the driver for the second applet suite.** The
-  branch is upstream OpenSC plus two commits: two PACE helpers, and the
-  `srbeid2` driver, which reads PIN and key state from the card's own
-  objects without presenting a PIN. Everything else the project uses from
-  OpenSC is upstream. `thirdparty/README.md` names the branch, the upstream
-  base and the pin.
+  branch is upstream OpenSC plus four commits:
+  - two PACE helpers;
+  - the `srbeid2` driver, which reads PIN and key state from the card's own
+    objects without presenting a PIN;
+  - recognition of the card on its contact interface, whose ATR cards of the
+    first generation share: the driver takes the card when EF.DIR lists both
+    the PKCS#15 application under its four-byte path and the applet template
+    of the suite. A first-generation card goes on to its own driver as
+    before; the one ATR both generations share costs it two commands more;
+  - READ BINARY with extended length where the driver runs without PACE,
+    falling back to short APDUs for the rest of the card session when the
+    extended form is refused.
+
+  Everything else the project uses from OpenSC is upstream.
+  `thirdparty/README.md` names the branch, the upstream base and the pin.
 
 - **An interrupted eMRTD read reports why it stopped.** When the link fails
   on a data group after COM, SOD, DG14 and DG15, the groups already read stay

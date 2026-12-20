@@ -11,7 +11,7 @@ reader does not have to reconstruct it from build files.
 |---|---|---|
 | OpenSSL 3.5.8 | pre-compiled static archives committed to the tree | `thirdparty/openssl-3.5.8/` |
 | curl 8.22.0 | submodule, built statically against the bundled OpenSSL | `01346829096c61b372692f6dc43ffa778c6caccd` |
-| OpenSC | submodule of the project's OpenSC branch (upstream plus the second applet suite's driver), built statically | `72bb9650e87e8efb6be79fa6c34c83cf7830bea3` |
+| OpenSC | submodule of the project's OpenSC branch (upstream plus the second applet suite's driver), built statically | `c4ffb5fcf5570459133d3533bc515293917a30c0` |
 | miniz 3.1.2 | source drop-in, two local patches | `thirdparty/miniz/VERSION.txt` |
 | nlohmann/json 3.11.3 | source drop-in | in tree, `thirdparty/nlohmann/` |
 | QCBOR | FetchContent by commit, absorbed into the agent client library | pinned in LibreAgent |
