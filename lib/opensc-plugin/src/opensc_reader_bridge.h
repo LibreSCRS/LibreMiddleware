@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -91,5 +92,19 @@ private:
 /// populated. After this returns, bind a connection (@ref ConnectionBinding)
 /// and call @c sc_connect_card(&bridge.reader, &card).
 void initBridgeReader(sc_context_t* ctx, OpenScBridge& bridge, std::span<const std::uint8_t> atr);
+
+/// The longest answer the bridge reader takes once it receives extended
+/// reads (@ref receiveExtendedReads).
+inline constexpr std::size_t kExtendedRecvSize = 65536;
+
+/// Puts @p bridge back to the short-APDU sizes @ref initBridgeReader gives it:
+/// 255 bytes sent, 256 received.
+void useShortApdus(OpenScBridge& bridge) noexcept;
+
+/// Lets @p bridge receive answers of up to @ref kExtendedRecvSize bytes. What
+/// it sends stays at 255 bytes: a longer send limit would change how every
+/// command with more than 255 bytes of data is encoded, and reading is all
+/// that needs the longer answer.
+void receiveExtendedReads(OpenScBridge& bridge) noexcept;
 
 } // namespace LibreSCRS::OpenSc::Bridge

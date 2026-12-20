@@ -135,6 +135,11 @@ struct OpenscScriptedSdoCard
     /// For a status word alone -- no data, and nothing changed on the card.
     /// The command is in `log` like any other and never reaches the card.
     std::function<std::optional<APDUResponse>(const APDUCommand&)> answerInstead;
+    /// When set, every READ BINARY with an extended Le (longer than 256) is
+    /// answered with this status word alone, as a reader or a connection that
+    /// does not take the extended form answers it. The command is in `log`
+    /// and never reaches the card; a read with a short Le is answered as ever.
+    std::optional<std::uint16_t> refuseExtendedRead;
 
     /// Answers @p cmd: the card's answer to it, or to what it was rewritten
     /// into. A SELECT that asks for control parameters gets them added to the
@@ -143,6 +148,10 @@ struct OpenscScriptedSdoCard
     {
         log.push_back(cmd);
         currentDfAt.push_back(card.currentDf());
+        if (refuseExtendedRead && cmd.ins == 0xB0 && cmd.le > 256)
+            return {{},
+                    static_cast<std::uint8_t>(*refuseExtendedRead >> 8),
+                    static_cast<std::uint8_t>(*refuseExtendedRead)};
         if (answerInstead) {
             if (auto answer = answerInstead(cmd)) {
                 if (!answer->data.empty())
@@ -167,7 +176,8 @@ struct OpenscScriptedSdoCard
         return refuse(cmd);
     }
 
-    /// @p cmd as hexadecimal text: header, then the data, then Le when it has one.
+    /// @p cmd as hexadecimal text: header, then the data, then Le when it has
+    /// one -- two digits, or four for an Le longer than one byte holds.
     static std::string hex(const APDUCommand& cmd)
     {
         static constexpr char digits[] = "0123456789ABCDEF";
@@ -187,6 +197,8 @@ struct OpenscScriptedSdoCard
         }
         if (cmd.hasLe) {
             out.push_back(' ');
+            if (cmd.le > 0xFF)
+                put(static_cast<std::uint8_t>(cmd.le >> 8));
             put(static_cast<std::uint8_t>(cmd.le));
         }
         return out;

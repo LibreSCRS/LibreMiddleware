@@ -159,14 +159,16 @@ struct OpenSCSession
     bool bound = false;
 
     /// Whether the operation body that is running may read the state of a PIN
-    /// or a key from the card's own objects. Written by @ref runUnderChannel alone:
-    /// set before the body, for a run on the raw branch of a card session on
-    /// which no secure-channel protocol is active, and back to false once the
-    /// body returned or threw. The body only reads it. False everywhere
-    /// else -- under a secure channel of any provider, and for a body run
-    /// past @ref runUnderChannel -- so those runs ask the card nothing they
-    /// did not ask before.
-    /// @guarded_by opMutex
+    /// or a key from the card's own objects, and whether a binding may let the
+    /// bridge receive extended reads (@ref connectAndBind). Written by
+    /// @ref ruleStateRead alone, which @ref runUnderChannel calls before the
+    /// body and the probe around its binding: set for a run on the raw branch
+    /// of a card session on which no secure-channel protocol is active, and
+    /// back to false once the body or the binding returned or threw. Everything
+    /// else only reads it. False everywhere else -- under a secure channel of
+    /// any provider, and for a body run past @ref runUnderChannel -- so those
+    /// runs ask the card nothing they did not ask before.
+    /// @guarded_by opMutex (the probe writes it while the session is its own)
     bool stateReadAllowed = false;
 
     /// Serialises libopensc calls against THIS session. Non-recursive by
@@ -1059,6 +1061,48 @@ struct ChannelRunReport
     /// @c fn was invoked (activation and bind both succeeded).
     bool ran = false;
 };
+
+/// The ruling of @ref ruleStateRead, held for as long as it applies: on
+/// destruction @ref OpenSCSession::stateReadAllowed is false again, whichever
+/// way the scope ends.
+class StateReadRuling
+{
+public:
+    explicit StateReadRuling(OpenSCSession& session) noexcept : session(session) {}
+    ~StateReadRuling()
+    {
+        session.stateReadAllowed = false;
+    }
+    StateReadRuling(const StateReadRuling&) = delete;
+    StateReadRuling& operator=(const StateReadRuling&) = delete;
+
+private:
+    OpenSCSession& session;
+};
+
+/// The one place that rules on reading the state of a PIN or a key from the
+/// card's objects, for @p s on @p cardSession: yes on the raw branch of a
+/// card session with no secure-channel protocol active on it. Under a secure
+/// channel -- this session's own or one another provider activated -- those
+/// objects are not asked for. Sets @ref OpenSCSession::stateReadAllowed for
+/// the life of the returned ruling.
+[[nodiscard]] StateReadRuling ruleStateRead(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s) noexcept;
+
+/// Whether a binding lets the bridge and @p card take extended reads: the
+/// connected driver is srbeid2, it set SC_CARD_CAP_APDU_EXT, and
+/// @p stateReadAllowed (@ref ruleStateRead) says the run may read the card's
+/// state. False for every other driver, whether or not it set the
+/// capability.
+[[nodiscard]] bool takesExtendedReads(const sc_card_t& card, bool stateReadAllowed) noexcept;
+
+/// Connects the card on @p s's bridge and binds it, the one binding of the
+/// probe and of the deferred bind. The bridge starts at short-APDU sizes, so
+/// a limit an earlier binding raised never outlives it. Between the two, the
+/// bridge and the card take extended reads when @ref takesExtendedReads says
+/// so for the running ruling: only the receive limit grows, the send limit
+/// stays 255. A refused extended read is the driver's to fall back from.
+/// @return the result of the connect when it failed, else of the bind.
+[[nodiscard]] int connectAndBind(OpenSCSession& s) noexcept;
 
 /// Run @p fn with the session's bridge routed through the channel this
 /// session requires (live/PACE secure channel when @ref

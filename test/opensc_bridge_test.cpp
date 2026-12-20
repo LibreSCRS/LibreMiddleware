@@ -543,3 +543,65 @@ TEST_F(OpenScBridgeTunnel, LeavesReaderSizesUntouched)
     EXPECT_EQ(bridge.reader.max_send_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_SEND_SIZE));
     EXPECT_EQ(bridge.reader.max_recv_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_RECV_SIZE));
 }
+
+// ── Reader sizes ───────────────────────────────────────────────────────────
+// The reader starts at short-APDU sizes. A binding that may read with
+// extended length raises what it receives and nothing else, and a binding
+// that starts puts it back to short.
+
+TEST(OpenScBridgeSizes, ExtendedReadsRaiseTheReceiveLimitOnly)
+{
+    OpenScBridge bridge;
+    bridge.readerName = "FakeReaderSizes";
+    sc_context_t* ctx = nullptr;
+    ASSERT_EQ(sc_establish_context(&ctx, "librescrs-bridge-test"), 0);
+    initBridgeReader(ctx, bridge, std::vector<uint8_t>{0x3B, 0x00});
+    EXPECT_EQ(bridge.reader.max_send_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_SEND_SIZE));
+    EXPECT_EQ(bridge.reader.max_recv_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_RECV_SIZE));
+
+    receiveExtendedReads(bridge);
+    EXPECT_EQ(bridge.reader.max_send_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_SEND_SIZE));
+    EXPECT_EQ(bridge.reader.max_recv_size, 65536U);
+    EXPECT_EQ(kExtendedRecvSize, 65536U);
+
+    useShortApdus(bridge);
+    EXPECT_EQ(bridge.reader.max_send_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_SEND_SIZE));
+    EXPECT_EQ(bridge.reader.max_recv_size, static_cast<size_t>(SC_READER_SHORT_APDU_MAX_RECV_SIZE));
+    sc_release_context(ctx);
+}
+
+// On the raw branch the bridge carries an extended READ BINARY in the form
+// OpenSC encodes it, Le in two bytes, and the whole answer back.
+TEST(OpenScBridgeTransmit, CarriesAnExtendedReadOnTheRawBranch)
+{
+    using LibreSCRS::SmartCard::TransportError;
+    PCSCConnection conn(PCSCConnection::DetachedTag{}, "FakeReaderExtended");
+    std::vector<uint8_t> sent;
+    conn.setDetachedRawResponder(
+        [&sent](std::span<const std::uint8_t> bytes) -> std::expected<APDUResponse, TransportError> {
+            sent.assign(bytes.begin(), bytes.end());
+            return APDUResponse{std::vector<uint8_t>(1000, 0x5A), 0x90, 0x00};
+        });
+    OpenScBridge bridge;
+    bridge.data.conn = &conn;
+    bridge.readerName = "FakeReaderExtended";
+    sc_context_t* ctx = nullptr;
+    ASSERT_EQ(sc_establish_context(&ctx, "librescrs-bridge-test"), 0);
+    initBridgeReader(ctx, bridge, std::vector<uint8_t>{0x3B, 0x00});
+    receiveExtendedReads(bridge);
+
+    std::vector<uint8_t> answer(1000);
+    sc_apdu_t a{};
+    a.cse = SC_APDU_CASE_2_EXT;
+    a.cla = 0x00;
+    a.ins = 0xB0;
+    a.le = answer.size();
+    a.resp = answer.data();
+    a.resplen = answer.size();
+    ASSERT_EQ(bridge.reader.ops->transmit(&bridge.reader, &a), SC_SUCCESS);
+    EXPECT_EQ(sent, (std::vector<uint8_t>{0x00, 0xB0, 0x00, 0x00, 0x00, 0x03, 0xE8}));
+    EXPECT_EQ(a.resplen, answer.size());
+    EXPECT_EQ(a.sw1, 0x90);
+    EXPECT_EQ(answer, std::vector<uint8_t>(1000, 0x5A));
+    sc_release_context(ctx);
+}

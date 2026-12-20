@@ -22,15 +22,19 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -2998,10 +3002,27 @@ bool isSecurityOperation(const APDUCommand& cmd)
     return cmd.ins == 0x2A;
 }
 
-/// ISO 7816-4 short APDU (cases 1-4) back into the typed command the script reads.
+/// ISO 7816-4 APDU (cases 1-4, short or extended) back into the typed
+/// command the script reads. An extended Le of 65536 (00 00) comes out as 0,
+/// which the scripts read as 256: no command of these tests asks for that much.
 APDUCommand parseShortApdu(std::span<const std::uint8_t> b)
 {
     APDUCommand cmd{b[0], b[1], b[2], b[3], {}, 0, false};
+    if (b.size() >= 7 && b[4] == 0x00) {
+        const auto twoBytes = [&b](std::size_t at) { return static_cast<std::uint16_t>((b[at] << 8) | b[at + 1]); };
+        if (b.size() == 7) { // case 2E: Le alone
+            cmd.le = twoBytes(5);
+            cmd.hasLe = true;
+            return cmd;
+        }
+        const std::size_t lc = twoBytes(5);
+        cmd.data.assign(b.begin() + 7, b.begin() + 7 + static_cast<std::ptrdiff_t>(lc));
+        if (b.size() == 7 + lc + 2) { // case 4E
+            cmd.le = twoBytes(7 + lc);
+            cmd.hasLe = true;
+        }
+        return cmd;
+    }
     if (b.size() == 5) {
         cmd.le = b[4];
         cmd.hasLe = true;
@@ -4929,10 +4950,11 @@ TEST(OpenscSecondSuiteRecognition, TheAppletTemplateAloneIsNotEnough)
 
 // ── whether a run may read PIN state from the card ──────────────────────────
 //
-// One place rules on it, before the body of an operation runs, and the body
-// only reads the ruling: yes on the raw branch of a session on which no
-// protocol of a secure channel is active, no everywhere else. Under a secure
-// channel the state objects of the card are not asked for.
+// One place rules on it, before the body of an operation runs and around the
+// probe's binding, and the rest only reads the ruling: yes on the raw branch
+// of a session on which no protocol of a secure channel is active, no
+// everywhere else. Under a secure channel the state objects of the card are
+// not asked for.
 
 TEST(OpenscCardStateUnderSm, ASessionThatDefersToPaceMayNotRead)
 {
@@ -6241,4 +6263,654 @@ TEST(OpenscSecondSuiteCard, APinOfAnotherDfIsReadInThatDf)
     EXPECT_GT(expectObjectSelectedThenRead(card.script, from, 0x12, 0x0DF5, "00A4080C 02 0DF5"), 0U)
         << "the signature PIN was never read after a PIN of another DF";
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
+}
+
+// ── extended reads on the contact interface ─────────────────────────────────
+//
+// The driver of the second suite reads with extended length where it runs
+// without PACE. The bridge takes the longer answer only from a binding the
+// ruling lets read the card's state, and only for that driver. A refused
+// extended read is the driver's to fall back from, to short reads for the
+// rest of the card session.
+
+namespace {
+
+using TransportKind = LibreSCRS::SmartCard::TransportError::Kind;
+
+/// Whether @p bytes are a READ BINARY with an extended Le.
+bool isExtendedReadBinary(std::span<const std::uint8_t> bytes)
+{
+    return bytes.size() == 7 && bytes[1] == 0xB0 && bytes[4] == 0x00;
+}
+
+/// Whether @p bytes are a READ BINARY with a short Le.
+bool isShortReadBinary(std::span<const std::uint8_t> bytes)
+{
+    return bytes.size() == 5 && bytes[1] == 0xB0;
+}
+
+/// Whether @p bytes are a command in the extended form.
+bool isExtendedForm(std::span<const std::uint8_t> bytes)
+{
+    return bytes.size() >= 7 && bytes[4] == 0x00;
+}
+
+/// What the wire carried to a scripted card, and how it fails an extended
+/// READ BINARY in transport when a test asks it to.
+struct Wire
+{
+    /// Every command as the bridge sent it.
+    std::vector<std::vector<std::uint8_t>> sent;
+    /// When set, every extended READ BINARY fails in transport with this
+    /// kind and never reaches the card.
+    std::optional<TransportKind> failExtendedRead;
+    /// The reader whose receive limit is recorded at each command; none
+    /// records nothing.
+    const sc_reader_t* reader = nullptr;
+    /// That limit, one entry per command of @ref sent once a reader is set.
+    std::vector<std::size_t> receiveLimitAt;
+
+    /// How many commands from @p from on @p matches.
+    [[nodiscard]] std::size_t count(bool (*matches)(std::span<const std::uint8_t>), std::size_t from = 0) const
+    {
+        std::size_t n = 0;
+        for (std::size_t i = from; i < sent.size(); ++i)
+            n += matches(sent[i]) ? 1 : 0;
+        return n;
+    }
+
+    /// The first command from @p from on that @p matches; sent.size() for none.
+    [[nodiscard]] std::size_t first(bool (*matches)(std::span<const std::uint8_t>), std::size_t from = 0) const
+    {
+        for (std::size_t i = from; i < sent.size(); ++i)
+            if (matches(sent[i]))
+                return i;
+        return sent.size();
+    }
+};
+
+/// The one answer of the connection for every harness below: @p script's
+/// answer to the command, or the transport failure @p wire asks for in its
+/// place.
+template <class Script>
+PCSCConnection::RawResponder wireResponder(Script& script, Wire& wire)
+{
+    return [&script, &wire](std::span<const std::uint8_t> bytes)
+               -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+        wire.sent.emplace_back(bytes.begin(), bytes.end());
+        if (wire.reader != nullptr)
+            wire.receiveLimitAt.push_back(wire.reader->max_recv_size);
+        if (wire.failExtendedRead && isExtendedReadBinary(bytes))
+            return std::unexpected(LibreSCRS::SmartCard::TransportError{*wire.failExtendedRead, "scripted failure"});
+        return script(parseShortApdu(bytes));
+    };
+}
+
+/// The contact card of the second suite with its certificates.
+OpenscScriptedSdoCard contactCard()
+{
+    return OpenscScriptedSdoCard::onContact(LibreSCRS::TestSupport::secondSuiteCardWithCertificates());
+}
+
+/// The contact card claimed through the plugin's probe, every command
+/// recorded as the wire carried it.
+struct ClaimedContactCard : ClaimedScriptedCard<OpenscScriptedSdoCard>
+{
+    explicit ClaimedContactCard(const char* reader) : ClaimedScriptedCard<OpenscScriptedSdoCard>(reader, contactCard())
+    {
+        LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(wireResponder(script, wire));
+    }
+
+    /// The DER of every certificate the plugin lists, in order.
+    std::vector<std::vector<std::uint8_t>> certificateDers()
+    {
+        std::vector<std::vector<std::uint8_t>> ders;
+        for (const auto& certificate : h.plugin->readCertificates(*session))
+            ders.push_back(certificate.derBytes);
+        return ders;
+    }
+
+    Wire wire;
+};
+
+/// The certificates of the contact card as the plugin lists them when no
+/// read is refused, and how many READ BINARY commands the claim and the
+/// listing sent.
+struct UnrefusedListing
+{
+    std::vector<std::vector<std::uint8_t>> ders;
+    std::size_t reads = 0;
+};
+
+const UnrefusedListing& unrefusedListing()
+{
+    static const UnrefusedListing listing = [] {
+        UnrefusedListing out;
+        ClaimedContactCard card("UnrefusedContactReader");
+        if (card.claim(kBarePlatformAtr))
+            out.ders = card.certificateDers();
+        out.reads = countOfInstruction(card.script.log, 0, 0xB0);
+        return out;
+    }();
+    return listing;
+}
+
+/// An OpenSC session over a scripted card, not bound yet, for the deferred
+/// bind of runUnderChannel and runWithChannelPtr: the fixture of the raw
+/// branch with @p atr on its bridge and @p initial on the card session's
+/// connection, as ClaimedScriptedCard answers it.
+template <class Script = OpenscScriptedSdoCard>
+struct UnboundSession : RawSessionFixture
+{
+    explicit UnboundSession(Script initial = contactCard(), const std::vector<std::uint8_t>& atr = kBarePlatformAtr)
+        : script(std::move(initial))
+    {
+        LibreSCRS::OpenSc::Bridge::initBridgeReader(owner.context(), *s->bridge, atr);
+        s->bound = false;
+        wire.reader = &s->bridge->reader;
+        conn.setDetachedRawResponder(wireResponder(script, wire));
+    }
+
+    Script script;
+    Wire wire;
+};
+
+/// What a binding left on the bridge reader and the card.
+struct Limits
+{
+    std::size_t readerReceive = 0;
+    std::size_t readerSend = 0;
+    std::size_t cardReceive = 0;
+    std::size_t cardSend = 0;
+    bool extended = false;
+    std::string driver = "-";
+};
+
+Limits limitsOf(const OpenSCSession& session)
+{
+    Limits limits;
+    limits.readerReceive = session.bridge->reader.max_recv_size;
+    limits.readerSend = session.bridge->reader.max_send_size;
+    if (session.card != nullptr) {
+        limits.cardReceive = session.card->max_recv_size;
+        limits.cardSend = session.card->max_send_size;
+        limits.extended = (session.card->caps & SC_CARD_CAP_APDU_EXT) != 0;
+        limits.driver = session.card->driver->short_name;
+    }
+    return limits;
+}
+
+/// A certificate file of the bound card: its path and its size.
+struct CertificateFile
+{
+    sc_path_t path{};
+    std::size_t size = 0;
+};
+
+/// The first certificate file of @p session's binding, selected.
+std::optional<CertificateFile> selectFirstCertificate(OpenSCSession& session)
+{
+    sc_pkcs15_object_t* objects[4]{};
+    if (session.p15card == nullptr ||
+        sc_pkcs15_get_objects(session.p15card, SC_PKCS15_TYPE_CERT_X509, objects, std::size(objects)) < 1)
+        return std::nullopt;
+    CertificateFile certificate;
+    certificate.path = static_cast<const sc_pkcs15_cert_info_t*>(objects[0]->data)->path;
+    sc_file_t* file = nullptr;
+    if (sc_select_file(session.card, &certificate.path, &file) != SC_SUCCESS || file == nullptr)
+        return std::nullopt;
+    certificate.size = file->size;
+    sc_file_free(file);
+    return certificate;
+}
+
+/// What OpenSC logs on @p ctx while this lives.
+class OpenscLog
+{
+public:
+    explicit OpenscLog(sc_context_t* ctx) : ctx(ctx), file(std::tmpfile()), debug(ctx->debug), before(ctx->debug_file)
+    {
+        if (file != nullptr) {
+            ctx->debug = SC_LOG_DEBUG_NORMAL;
+            ctx->debug_file = file;
+        }
+    }
+    ~OpenscLog()
+    {
+        ctx->debug = debug;
+        ctx->debug_file = before;
+        if (file != nullptr)
+            std::fclose(file);
+    }
+    OpenscLog(const OpenscLog&) = delete;
+    OpenscLog& operator=(const OpenscLog&) = delete;
+
+    /// How many lines logged so far carry @p text.
+    [[nodiscard]] std::size_t linesWith(std::string_view text)
+    {
+        if (file == nullptr)
+            return 0;
+        std::fflush(file);
+        std::rewind(file);
+        std::size_t lines = 0;
+        std::string line;
+        for (int c = std::fgetc(file); c != EOF; c = std::fgetc(file)) {
+            if (c != '\n') {
+                line.push_back(static_cast<char>(c));
+                continue;
+            }
+            lines += line.find(text) != std::string::npos ? 1 : 0;
+            line.clear();
+        }
+        std::fseek(file, 0, SEEK_END);
+        return lines;
+    }
+
+private:
+    sc_context_t* ctx;
+    std::FILE* file;
+    int debug;
+    std::FILE* before;
+};
+
+/// What the driver logs when it gives extended reads up for the session.
+constexpr std::string_view kShortFromNowOn = "Extended length refused, using short APDUs";
+
+/// One way an extended READ BINARY is refused: a status word of the card,
+/// or a failure of the transport.
+struct Refusal
+{
+    std::string name;
+    std::optional<std::uint16_t> statusWord;
+    std::optional<TransportKind> transport;
+
+    void armOn(OpenscScriptedSdoCard& script, Wire& wire) const
+    {
+        script.refuseExtendedRead = statusWord;
+        wire.failExtendedRead = transport;
+    }
+};
+
+std::vector<Refusal> refusals()
+{
+    std::vector<Refusal> all{
+        {"WrongLength6700", 0x6700, std::nullopt},
+        {"ParameterInData6A87", 0x6A87, std::nullopt},
+        {"WrongParameters6B00", 0x6B00, std::nullopt},
+        {"IncorrectParameters6A86", 0x6A86, std::nullopt},
+    };
+    // Every failure of the transport but a reset of the card, which the
+    // bridge reports as a reset and the driver does not retry.
+    for (const auto& [kind, name] : std::initializer_list<std::pair<TransportKind, const char*>>{
+             {TransportKind::ReaderUnavailable, "ReaderUnavailable"},
+             {TransportKind::NoCardPresent, "NoCardPresent"},
+             {TransportKind::ProtocolError, "ProtocolError"},
+             {TransportKind::SessionRefused, "SessionRefused"},
+             {TransportKind::ChannelUnusable, "ChannelUnusable"},
+             {TransportKind::IntegrityFailure, "IntegrityFailure"},
+             {TransportKind::SecureChannelActive, "SecureChannelActive"},
+             {TransportKind::Cancelled, "Cancelled"},
+             {TransportKind::InvalidCommand, "InvalidCommand"},
+         })
+        all.push_back({std::string{"Transport"} + name, std::nullopt, kind});
+    return all;
+}
+
+void PrintTo(const Refusal& refusal, std::ostream* out)
+{
+    *out << refusal.name;
+}
+
+class OpenscExtendedReadRefused : public testing::TestWithParam<Refusal>
+{};
+
+} // namespace
+
+// The probe binds the contact card with extended reads: certificates longer
+// than a short answer come in extended READ BINARY commands, and no command
+// is sent in the extended form otherwise -- the send limit stays short.
+TEST(OpenscExtendedRead, TheProbeBindsTheContactCardForExtendedReads)
+{
+    ClaimedContactCard card("ExtendedContactReader");
+    ASSERT_TRUE(card.claim(kBarePlatformAtr));
+    const auto ders = card.certificateDers();
+    ASSERT_FALSE(ders.empty());
+    EXPECT_EQ(ders, unrefusedListing().ders);
+
+    EXPECT_GT(card.wire.count(isExtendedReadBinary), 0U) << "no extended READ BINARY was sent";
+    // The listing as measured on the scripted card: eight READ BINARY, two of
+    // them extended. A change in either is a change in how fast the card is
+    // read.
+    EXPECT_EQ(countOfInstruction(card.script.log, 0, 0xB0), 8U);
+    EXPECT_EQ(card.wire.count(isExtendedReadBinary), 2U);
+    EXPECT_EQ(unrefusedListing().reads, 8U);
+    for (const auto& bytes : card.wire.sent) {
+        if (!isExtendedForm(bytes))
+            continue;
+        EXPECT_TRUE(isExtendedReadBinary(bytes)) << bytesText(bytes);
+        EXPECT_GT((bytes[5] << 8) | bytes[6], 256) << bytesText(bytes);
+    }
+    EXPECT_TRUE(card.script.unexpected.empty()) << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+}
+
+// A refused extended read costs the refused command and a short read of the
+// same offset; from then on the session reads short, and the plugin lists
+// the same certificates as when nothing is refused.
+TEST_P(OpenscExtendedReadRefused, ThePluginListsTheSameCertificates)
+{
+    ClaimedContactCard card("RefusedContactReader");
+    GetParam().armOn(card.script, card.wire);
+    ASSERT_TRUE(card.claim(kBarePlatformAtr));
+    EXPECT_EQ(card.certificateDers(), unrefusedListing().ders);
+
+    const auto& sent = card.wire.sent;
+    const std::size_t refused = card.wire.first(isExtendedReadBinary);
+    ASSERT_LT(refused, sent.size()) << "no extended READ BINARY was sent";
+    EXPECT_EQ(card.wire.count(isExtendedReadBinary), 1U) << "extended reads went on after the refusal";
+    ASSERT_LT(refused + 1, sent.size());
+    const auto& retry = sent[refused + 1];
+    EXPECT_TRUE(isShortReadBinary(retry)) << bytesText(retry);
+    EXPECT_EQ(retry[2], sent[refused][2]) << "the short read is not of the same offset";
+    EXPECT_EQ(retry[3], sent[refused][3]) << "the short read is not of the same offset";
+    EXPECT_EQ(retry[4], 0x00) << "the short read does not ask for a whole short answer";
+    // The extended listing needs fewer reads than this one.
+    EXPECT_LT(unrefusedListing().reads, countOfInstruction(card.script.log, 0, 0xB0));
+    // On the wire, whatever refused the read: the refused one, then eleven
+    // READ BINARY in all against the eight of the extended listing.
+    EXPECT_EQ(card.wire.count(+[](std::span<const std::uint8_t> bytes) {
+        return isExtendedReadBinary(bytes) || isShortReadBinary(bytes);
+    }),
+              11U);
+}
+
+// The same through the deferred bind of an operation, where the driver is in
+// reach: the read returns the whole file, the card is back to short sizes
+// for the session, the driver says so once, and the next read is short.
+TEST_P(OpenscExtendedReadRefused, TheDriverFallsBackForTheSession)
+{
+    UnboundSession<> f;
+    OpenscLog log(f.owner.context());
+    GetParam().armOn(f.script, f.wire);
+
+    int rc = SC_ERROR_INTERNAL;
+    std::vector<std::uint8_t> bytes;
+    Limits after;
+    std::size_t again = 0;
+    std::size_t extendedBefore = 0;
+    std::size_t logged = 0;
+    const ChannelRunReport report =
+        LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+            const auto certificate = selectFirstCertificate(session);
+            ASSERT_TRUE(certificate.has_value());
+            ASSERT_GT(certificate->size, 256U);
+            bytes.resize(certificate->size);
+            extendedBefore = f.wire.count(isExtendedReadBinary);
+            rc = sc_read_binary(session.card, 0, bytes.data(), bytes.size(), 0);
+            after = limitsOf(session);
+            logged = log.linesWith(kShortFromNowOn);
+            again = f.wire.sent.size();
+            std::vector<std::uint8_t> second(certificate->size);
+            EXPECT_EQ(sc_read_binary(session.card, 0, second.data(), second.size(), 0),
+                      static_cast<int>(second.size()));
+            EXPECT_EQ(second, bytes);
+        });
+    ASSERT_TRUE(report.ran);
+    EXPECT_EQ(rc, static_cast<int>(bytes.size()));
+    bytes.resize(rc > 0 ? static_cast<std::size_t>(rc) : 0);
+    EXPECT_FALSE(bytes.empty());
+    EXPECT_EQ(extendedBefore, 0U) << "the bind already met the refusal";
+    EXPECT_EQ(f.wire.count(isExtendedReadBinary), 1U);
+    EXPECT_FALSE(after.extended);
+    EXPECT_EQ(after.cardReceive, 256U);
+    EXPECT_EQ(after.cardSend, 255U);
+    EXPECT_EQ(logged, 1U);
+    EXPECT_EQ(f.wire.count(isExtendedReadBinary, again), 0U) << "the next read was extended again";
+    EXPECT_GT(f.wire.count(isShortReadBinary, again), 0U);
+}
+
+INSTANTIATE_TEST_SUITE_P(, OpenscExtendedReadRefused, testing::ValuesIn(refusals()),
+                         [](const testing::TestParamInfo<Refusal>& info) { return info.param.name; });
+
+// A reset of the card on an extended read is not retried short: the caller
+// gets the reset as it is, and the extended mode stays.
+TEST(OpenscExtendedRead, AResetOnAnExtendedReadReachesTheCaller)
+{
+    UnboundSession<> f;
+    int rc = SC_SUCCESS;
+    std::size_t from = 0;
+    Limits after;
+    const ChannelRunReport report =
+        LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+            const auto certificate = selectFirstCertificate(session);
+            ASSERT_TRUE(certificate.has_value());
+            ASSERT_GT(certificate->size, 256U);
+            std::vector<std::uint8_t> bytes(certificate->size);
+            f.wire.failExtendedRead = TransportKind::CardReset;
+            from = f.wire.sent.size();
+            rc = sc_read_binary(session.card, 0, bytes.data(), bytes.size(), 0);
+            after = limitsOf(session);
+        });
+    ASSERT_TRUE(report.ran);
+    EXPECT_EQ(rc, SC_ERROR_CARD_RESET);
+    const std::size_t reset = f.wire.first(isExtendedReadBinary, from);
+    ASSERT_LT(reset, f.wire.sent.size());
+    EXPECT_EQ(f.wire.count(isShortReadBinary, reset), 0U) << "the reset read was retried short";
+    EXPECT_TRUE(after.extended);
+    EXPECT_EQ(after.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+}
+
+// The end of a file is not a refusal: an extended read there gives nothing,
+// so does the short read the driver tries once, and the extended mode stays.
+TEST(OpenscExtendedRead, TheEndOfAFileKeepsExtendedReads)
+{
+    UnboundSession<> f;
+    OpenscLog log(f.owner.context());
+    std::size_t from = 0;
+    Limits after;
+    std::size_t logged = 0;
+    const ChannelRunReport report =
+        LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+            const auto certificate = selectFirstCertificate(session);
+            ASSERT_TRUE(certificate.has_value());
+            std::vector<std::uint8_t> bytes(300);
+            from = f.wire.sent.size();
+            (void)sc_read_binary(session.card, static_cast<unsigned int>(certificate->size), bytes.data(), bytes.size(),
+                                 0);
+            after = limitsOf(session);
+            logged = log.linesWith(kShortFromNowOn);
+        });
+    ASSERT_TRUE(report.ran);
+    const std::size_t extended = f.wire.first(isExtendedReadBinary, from);
+    ASSERT_LT(extended, f.wire.sent.size());
+    ASSERT_LT(extended + 1, f.wire.sent.size());
+    EXPECT_TRUE(isShortReadBinary(f.wire.sent[extended + 1])) << bytesText(f.wire.sent[extended + 1]);
+    EXPECT_TRUE(after.extended);
+    EXPECT_EQ(after.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(logged, 0U);
+}
+
+// The deferred bind of an operation takes extended reads as the probe does,
+// and only the receive limit grows. A reset of the card state drops the
+// binding, not the raised limit; the next binding starts from the short one
+// again and decides anew.
+TEST(OpenscExtendedRead, TheDeferredBindDecidesAgainAfterAReset)
+{
+    UnboundSession<> f;
+    Limits first;
+    ASSERT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+                    first = limitsOf(session);
+                }).ran);
+    EXPECT_EQ(first.driver, "srbeid2");
+    EXPECT_TRUE(first.extended);
+    EXPECT_EQ(first.readerReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(first.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(first.readerSend, 255U);
+    EXPECT_EQ(first.cardSend, 255U);
+    ASSERT_FALSE(f.wire.receiveLimitAt.empty());
+    EXPECT_EQ(f.wire.receiveLimitAt.front(), 256U) << "the binding did not start from the short limit";
+
+    f.s->resetCardState();
+    EXPECT_FALSE(f.s->bound);
+    const std::size_t rebind = f.wire.sent.size();
+    Limits second;
+    ASSERT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+                    second = limitsOf(session);
+                }).ran);
+    ASSERT_LT(rebind, f.wire.receiveLimitAt.size());
+    EXPECT_EQ(f.wire.receiveLimitAt[rebind], 256U) << "the raised limit outlived the binding";
+    EXPECT_EQ(second.driver, "srbeid2");
+    EXPECT_EQ(second.readerReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(second.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(second.readerSend, 255U);
+}
+
+// The same bind run past the ruling has no permission, so the bridge stays
+// short: no extended read leaves it, and the card keeps the short limit the
+// driver took from the reader.
+TEST(OpenscExtendedRead, ABindPastTheRulingStaysShort)
+{
+    UnboundSession<> f;
+    Limits limits;
+    int rc = SC_ERROR_INTERNAL;
+    const ChannelRunReport report = LibreSCRS::OpenSc::runWithChannelPtr(
+        *f.s, nullptr, CancelToken{},
+        [&](OpenSCSession& session) {
+            limits = limitsOf(session);
+            const auto certificate = selectFirstCertificate(session);
+            ASSERT_TRUE(certificate.has_value());
+            std::vector<std::uint8_t> bytes(certificate->size);
+            rc = sc_read_binary(session.card, 0, bytes.data(), bytes.size(), 0);
+        },
+        kNoHolderRelease);
+    ASSERT_TRUE(report.ran);
+    EXPECT_EQ(limits.driver, "srbeid2");
+    EXPECT_TRUE(limits.extended) << "the driver did not take the extended mode: the case shows nothing";
+    EXPECT_EQ(limits.readerReceive, 256U);
+    EXPECT_EQ(limits.cardReceive, 256U);
+    EXPECT_GT(rc, 256);
+    EXPECT_EQ(f.wire.count(isExtendedForm), 0U);
+}
+
+// Under PACE the bind rides the channel, which carries short APDUs only, and
+// the ruling says no: the bridge stays short, though the driver -- whose
+// SELECT went through -- takes the extended mode, and no extended read
+// leaves.
+TEST(OpenscExtendedRead, UnderPaceTheBridgeStaysShort)
+{
+    LiveSmSession live;
+    DeferredSessionFixture f;
+    LibreSCRS::OpenSc::Bridge::initBridgeReader(f.owner.context(), *f.s->bridge, kBarePlatformAtr);
+    OpenscScriptedSdoCard script = contactCard();
+    live.channel->transmitHandler = [&script](const APDUCommand& cmd) { return script(cmd); };
+
+    Limits limits;
+    int rc = SC_ERROR_INTERNAL;
+    const ChannelRunReport report =
+        LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+            limits = limitsOf(session);
+            const auto certificate = selectFirstCertificate(session);
+            ASSERT_TRUE(certificate.has_value());
+            std::vector<std::uint8_t> bytes(certificate->size);
+            rc = sc_read_binary(session.card, 0, bytes.data(), bytes.size(), 0);
+        });
+    ASSERT_TRUE(report.ran);
+    EXPECT_EQ(limits.driver, "srbeid2");
+    EXPECT_EQ(limits.readerReceive, 256U);
+    EXPECT_EQ(limits.cardReceive, 256U);
+    EXPECT_GT(rc, 256);
+    for (const auto& cmd : script.log)
+        EXPECT_LE(cmd.le, 256) << OpenscScriptedSdoCard::hex(cmd);
+}
+
+// A protocol another provider activated on the card session: the raw bind is
+// refused under that channel altogether, so nothing reaches the decision to
+// raise the bridge, and the bridge stays short. What the ruling says under
+// such a protocol rests on the OpenscCardStateUnderSm tests.
+TEST(OpenscExtendedRead, AProtocolActivatedOnTheSessionRefusesTheRawBind)
+{
+    LiveSmSession live;
+    UnboundSession<> f;
+    const ChannelRunReport report =
+        LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [](OpenSCSession&) {});
+    EXPECT_FALSE(report.ran);
+    EXPECT_EQ(f.s->bridge->reader.max_recv_size, 256U);
+    EXPECT_EQ(f.s->bridge->reader.max_send_size, 255U);
+}
+
+// A first-generation card binds as before: its driver takes no extended
+// mode, and the bridge and the card keep the short limits.
+TEST(OpenscExtendedRead, AFirstGenerationCardStaysShort)
+{
+    UnboundSession<CardEdgeScript> f(CardEdgeScript{}, BoundCardEdge::atr());
+    Limits limits;
+    ASSERT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+                    limits = limitsOf(session);
+                }).ran);
+    EXPECT_EQ(limits.driver, "srbeid");
+    EXPECT_FALSE(limits.extended);
+    EXPECT_EQ(limits.readerReceive, 256U);
+    EXPECT_EQ(limits.cardReceive, 256U);
+    EXPECT_EQ(limits.readerSend, 255U);
+    EXPECT_EQ(f.wire.count(isExtendedForm), 0U);
+}
+
+// Which bound card takes extended reads, over the card's own fields: the
+// driver of the second suite with the capability, on a run the ruling lets
+// read the card's state, and no other. Drivers of other cards that declare
+// the capability keep the short sizes, so what they send is unchanged.
+namespace {
+
+struct FakeBoundCard
+{
+    explicit FakeBoundCard(const char* shortName, bool extended)
+    {
+        driver.short_name = shortName;
+        card.driver = shortName == nullptr ? nullptr : &driver;
+        card.caps = extended ? SC_CARD_CAP_APDU_EXT : 0;
+    }
+    sc_card_driver driver{};
+    sc_card_t card{};
+};
+
+bool takes(const char* shortName, bool extended, bool stateReadAllowed)
+{
+    const FakeBoundCard fake(shortName, extended);
+    return LibreSCRS::OpenSc::takesExtendedReads(fake.card, stateReadAllowed);
+}
+
+} // namespace
+
+TEST(OpenscExtendedReadDecision, TheSecondSuiteWithTheCapabilityOnARunThatMayReadState)
+{
+    EXPECT_TRUE(takes("srbeid2", true, true));
+}
+
+TEST(OpenscExtendedReadDecision, APivCardStaysShortWithOrWithoutTheCapability)
+{
+    EXPECT_FALSE(takes("PIV-II", true, true));
+    EXPECT_FALSE(takes("PIV-II", false, true));
+}
+
+TEST(OpenscExtendedReadDecision, AnotherDriverWithTheCapabilityStaysShort)
+{
+    EXPECT_FALSE(takes("cardos", true, true));
+    EXPECT_FALSE(takes("srbeid", true, true));
+}
+
+TEST(OpenscExtendedReadDecision, TheSecondSuiteWithoutTheCapabilityStaysShort)
+{
+    EXPECT_FALSE(takes("srbeid2", false, true));
+}
+
+TEST(OpenscExtendedReadDecision, TheSecondSuiteOnARunThatMayNotReadStateStaysShort)
+{
+    EXPECT_FALSE(takes("srbeid2", true, false));
+}
+
+TEST(OpenscExtendedReadDecision, ACardWithoutADriverNameStaysShort)
+{
+    EXPECT_FALSE(takes(nullptr, true, true));
+    FakeBoundCard unnamed("srbeid2", true);
+    unnamed.driver.short_name = nullptr;
+    EXPECT_FALSE(LibreSCRS::OpenSc::takesExtendedReads(unnamed.card, true));
 }

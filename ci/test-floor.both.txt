@@ -70,11 +70,12 @@ NativeUtilsTests 55
 OidDatabaseTests 9
 OpenSCFallbackIntegrationTest 7
 OpenSCPluginTests 10
-OpenScBridgeTests 21
+OpenScBridgeTests 23
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
 OpenscChangePinSelectorTests 18
-OpenscChannelLifecycleTests 156
+OpenscChannelLifecycleTests 196
+OpenscFirstListingBudgetTests 1
 OpenscKeyPairingTests 31
 OpenscPinLifecycleTests 23
 OpenscRoutingTests 2

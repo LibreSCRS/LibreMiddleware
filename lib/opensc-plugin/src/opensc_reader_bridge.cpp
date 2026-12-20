@@ -74,8 +74,10 @@ int tunnelTransmit(BridgeData& d, sc_apdu_t* apdu)
         cmd.le = apdu->le == 256 ? 0 : static_cast<uint16_t>(apdu->le);
         break;
     default:
-        // Extended APDUs cannot occur: initBridgeReader caps the reader at
-        // short-APDU sizes (255/256) and the tunnel keeps those caps.
+        // Extended APDUs cannot occur: the reader takes extended reads only
+        // on a run the ruling lets read the card's state, which no run under
+        // a secure channel is (connectAndBind), so the tunnel keeps the
+        // short-APDU sizes (255/256).
         return SC_ERROR_NOT_SUPPORTED;
     }
 
@@ -264,13 +266,24 @@ void initBridgeReader(sc_context_t* ctx, OpenScBridge& bridge, std::span<const s
     reader.flags = SC_READER_CARD_PRESENT;
     reader.active_protocol = SC_PROTO_T1;
     reader.supported_protocols = SC_PROTO_T1 | SC_PROTO_T0;
-    reader.max_send_size = SC_READER_SHORT_APDU_MAX_SEND_SIZE; // 255
-    reader.max_recv_size = SC_READER_SHORT_APDU_MAX_RECV_SIZE; // 256
+    useShortApdus(bridge);
 
     const std::size_t n = std::min(atr.size(), sizeof(reader.atr.value));
     if (n > 0)
         std::memcpy(reader.atr.value, atr.data(), n);
     reader.atr.len = n;
+}
+
+void useShortApdus(OpenScBridge& bridge) noexcept
+{
+    bridge.reader.max_send_size = SC_READER_SHORT_APDU_MAX_SEND_SIZE; // 255
+    bridge.reader.max_recv_size = SC_READER_SHORT_APDU_MAX_RECV_SIZE; // 256
+}
+
+void receiveExtendedReads(OpenScBridge& bridge) noexcept
+{
+    bridge.reader.max_send_size = SC_READER_SHORT_APDU_MAX_SEND_SIZE;
+    bridge.reader.max_recv_size = kExtendedRecvSize;
 }
 
 } // namespace LibreSCRS::OpenSc::Bridge

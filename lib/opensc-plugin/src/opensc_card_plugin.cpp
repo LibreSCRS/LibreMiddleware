@@ -1110,6 +1110,36 @@ bool efDirAdvertisesAppletSuiteGen2(const std::function<std::expected<LibreSCRS:
     return false;
 }
 
+StateReadRuling ruleStateRead(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s) noexcept
+{
+    s.stateReadAllowed = !s.requiresPace && !cardSession.activatedProtocol().has_value();
+    return StateReadRuling{s};
+}
+
+bool takesExtendedReads(const sc_card_t& card, bool stateReadAllowed) noexcept
+{
+    // The driver of the second suite reads with extended length where it
+    // runs without PACE; the bridge then has to take the longer answer.
+    // Under a secure channel the ruling says no, and the tunnel carries short
+    // APDUs only. Every other driver keeps the short sizes, whatever it
+    // declares, so the bytes it sends stay as they were.
+    return stateReadAllowed && (card.caps & SC_CARD_CAP_APDU_EXT) != 0 && card.driver != nullptr &&
+           card.driver->short_name != nullptr && std::string_view{card.driver->short_name} == "srbeid2";
+}
+
+int connectAndBind(OpenSCSession& s) noexcept
+{
+    LibreSCRS::OpenSc::Bridge::useShortApdus(*s.bridge);
+    const int r = sc_connect_card(&s.bridge->reader, &s.card);
+    if (r != SC_SUCCESS)
+        return r;
+    if (takesExtendedReads(*s.card, s.stateReadAllowed)) {
+        LibreSCRS::OpenSc::Bridge::receiveExtendedReads(*s.bridge);
+        s.card->max_recv_size = LibreSCRS::OpenSc::Bridge::kExtendedRecvSize;
+    }
+    return bindWithoutPinCache(s.card, &s.p15card);
+}
+
 ChannelRunReport runWithChannelPtr(OpenSCSession& s, LibreSCRS::SecureChannel::ISecureChannel* channel,
                                    LibreSCRS::CancelToken token, const std::function<void(OpenSCSession&)>& fn,
                                    const std::function<void()>& releaseChannel)
@@ -1128,9 +1158,7 @@ ChannelRunReport runWithChannelPtr(OpenSCSession& s, LibreSCRS::SecureChannel::I
     int r = SC_SUCCESS;
     bool fnThrew = false;
     if (!s.bound) {
-        r = sc_connect_card(&s.bridge->reader, &s.card);
-        if (r == SC_SUCCESS)
-            r = bindWithoutPinCache(s.card, &s.p15card);
+        r = connectAndBind(s);
         s.bound = (r == SC_SUCCESS);
     }
     if (r == SC_SUCCESS) {
@@ -1253,20 +1281,8 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
             rawTxn.emplace(std::move(*began));
         }
     }
-    // The one place that rules on reading the state of a PIN or a key from
-    // the card's objects: yes on the raw branch of a card session with no
-    // secure-channel protocol active on it, for this body alone. Under a
-    // secure channel -- this session's own or one another provider activated
-    // -- those objects are not asked for.
-    struct StateReadRuling
-    {
-        ~StateReadRuling()
-        {
-            session.stateReadAllowed = false;
-        }
-        OpenSCSession& session;
-    } ruling{s};
-    s.stateReadAllowed = !s.requiresPace && !cardSession.activatedProtocol().has_value();
+    // For this body alone (ruleStateRead).
+    const StateReadRuling ruling = ruleStateRead(cardSession, s);
     return runWithChannelPtr(s, channel, token, fn, [&holder, &rawTxn]() {
         holder.reset();
         rawTxn.reset();
@@ -1980,15 +1996,17 @@ public:
                 return publishClaim();
             }
 
-            int rc = sc_connect_card(&session->bridge->reader, &session->card);
+            // The binding rules as an operation does, for itself alone: the
+            // ruling ends before the session is published.
+            int rc = SC_SUCCESS;
+            {
+                const auto ruling = LibreSCRS::OpenSc::ruleStateRead(cardSession, *session);
+                rc = LibreSCRS::OpenSc::connectAndBind(*session);
+            }
             if (rc < 0) {
                 // ~OpenSCSession runs on scope exit and releases the bridge.
                 return false;
             }
-
-            rc = LibreSCRS::OpenSc::bindWithoutPinCache(session->card, &session->p15card);
-            if (rc < 0)
-                return false;
             session->bound = true;
 
             // Detect PKI presence (PIN + private-key objects, any key

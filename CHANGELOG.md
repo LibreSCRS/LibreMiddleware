@@ -510,6 +510,19 @@ Notable user-visible changes per release. Format follows
   Everything else the project uses from OpenSC is upstream.
   `thirdparty/README.md` names the branch, the upstream base and the pin.
 
+- **The OpenSC plugin reads a contact card of the second applet suite with
+  extended length.** Where the `srbeid2` driver takes the card without PACE,
+  the plugin's reader now receives answers of up to 65536 bytes, so a
+  certificate comes in one READ BINARY instead of 256-byte pieces. What the
+  reader sends stays at 255 bytes, so no command is encoded differently.
+  Under secure messaging -- this plugin's own or a protocol another plugin
+  activated on the session -- the reader keeps short sizes, as it does for
+  every other card. A card that refuses the extended form is read with short
+  APDUs for the rest of its session; the certificates are the same either
+  way. On a real card on contact, with no OpenSC configuration, the
+  certificates were read with extended reads through the OpenSC plugin; the
+  fallback to short reads has run against a scripted card only.
+
 - **An interrupted eMRTD read reports why it stopped.** When the link fails
   on a data group after COM, SOD, DG14 and DG15, the groups already read stay
   in the result (status `Ok`, no later group reported as an error), passive

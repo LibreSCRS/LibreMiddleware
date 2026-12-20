@@ -1906,6 +1906,36 @@ if(LIBRESCRS_VENDOR_OPENSC)
     gtest_discover_tests(OpenscRoutingTests)
 endif()
 
+# The first certificate listing of a contact card of the second applet suite
+# (no hardware): every shipped plugin, loaded from the build tree, meets one
+# scripted card through a detached session; the commands of recognition and
+# of the listing are counted per step and per plugin, against upper bounds.
+if(LIBRESCRS_VENDOR_OPENSC)
+    add_executable(OpenscFirstListingBudgetTests
+        OpenscFirstListingBudgetTests.cpp
+    )
+    target_include_directories(OpenscFirstListingBudgetTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/lib/smartcard/src
+        ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
+    )
+    target_link_libraries(OpenscFirstListingBudgetTests PRIVATE
+        GTest::gtest_main
+        CardPlugin_Impl
+        SmartCard_Impl
+        LibreSCRS_SmartCard_TestHelpers
+        LibreSCRS_SmartCard_RawDiagnostic
+        OpenSSL_Crypto
+    )
+    target_compile_definitions(OpenscFirstListingBudgetTests PRIVATE
+        PLUGIN_DIR="${LIBREMIDDLEWARE_PLUGIN_OUTPUT_DIR}"
+        LIBRESCRS_INTERNAL_BUILD
+    )
+    add_dependencies(OpenscFirstListingBudgetTests
+        rs-health-plugin eu-vrc-plugin rs-eid-plugin emrtd-plugin pkcs15-plugin opensc-plugin)
+    gtest_discover_tests(OpenscFirstListingBudgetTests)
+endif()
+
 # Opensc-plugin channel lifecycle + probe-gate tests (no hardware).
 # Same TU-compilation harness as OpenscPinLifecycleTests, plus the
 # SmartCard test-helpers archive for the FakeChannel double and the
