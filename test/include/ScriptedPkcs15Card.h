@@ -223,16 +223,15 @@ inline const std::vector<std::uint8_t> kKeyUsageSign = {0x05, 0x20};
 inline const std::vector<std::uint8_t> kKeyUsageNonRepudiationOnly = {0x06, 0x00, 0x40};
 
 /// One [0] privateECKey record with no field size: object id @p id, addressed
-/// by @p keyReference inside DF 3F00/@p df, protected by the PIN whose object
-/// id is @p authId (none when empty), with @p usage as its KeyUsageFlags
-/// content. With @p userConsent the card wants the PIN for every operation
-/// (userConsent INTEGER 1).
-inline std::vector<std::uint8_t> ecPrivateKeyRecordWithUsage(std::uint8_t id, std::uint8_t keyReference,
-                                                             const std::vector<std::uint8_t>& authId, std::uint16_t df,
-                                                             bool userConsent, const std::vector<std::uint8_t>& usage)
+/// by @p keyReference inside the DF at @p path (whole, from the root),
+/// protected by the PIN whose object id is @p authId (none when empty), with
+/// @p usage as its KeyUsageFlags content. With @p userConsent the card wants
+/// the PIN for every operation (userConsent INTEGER 1).
+inline std::vector<std::uint8_t> ecPrivateKeyRecordAt(std::uint8_t id, std::uint8_t keyReference,
+                                                      const std::vector<std::uint8_t>& authId,
+                                                      const std::vector<std::uint8_t>& path, bool userConsent,
+                                                      const std::vector<std::uint8_t>& usage)
 {
-    const std::vector<std::uint8_t> path = {0x3F, 0x00, static_cast<std::uint8_t>(df >> 8),
-                                            static_cast<std::uint8_t>(df & 0xFF)};
     std::vector<std::uint8_t> common = {0x0C, 0x03, 0x4B, 0x45, 0x59}; // "KEY"
     if (!authId.empty()) {
         const auto encoded = derTlv(0x04, authId);
@@ -244,6 +243,16 @@ inline std::vector<std::uint8_t> ecPrivateKeyRecordWithUsage(std::uint8_t id, st
                   joined({derTlv(0x30, common),
                           derTlv(0x30, joined({derTlv(0x04, {id}), derTlv(0x03, usage), derTlv(0x02, {keyReference})})),
                           derTlv(0xA1, derTlv(0x30, derTlv(0x30, derTlv(0x04, path))))}));
+}
+
+/// @ref ecPrivateKeyRecordAt for a key inside DF 3F00/@p df.
+inline std::vector<std::uint8_t> ecPrivateKeyRecordWithUsage(std::uint8_t id, std::uint8_t keyReference,
+                                                             const std::vector<std::uint8_t>& authId, std::uint16_t df,
+                                                             bool userConsent, const std::vector<std::uint8_t>& usage)
+{
+    return ecPrivateKeyRecordAt(id, keyReference, authId,
+                                {0x3F, 0x00, static_cast<std::uint8_t>(df >> 8), static_cast<std::uint8_t>(df & 0xFF)},
+                                userConsent, usage);
 }
 
 /// @ref ecPrivateKeyRecordWithUsage with usage decrypt|sign|unwrap and -- with

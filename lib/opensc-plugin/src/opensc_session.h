@@ -36,11 +36,13 @@
 #include <libopensc/opensc.h>
 #include <libopensc/pkcs15.h>
 
+#include "auth_state_search.h"
 #include "key_pairing.h"
 #include "opensc_pin_classification.h"
 #include "opensc_reader_bridge.h"
 #include "opensc_user_consent.h"
 #include "pin_family_quirks.h" // FamilyId
+#include "pkcs15_types.h"
 #include "sign_mechanism_rules.h"
 
 namespace LibreSCRS::SmartCard {
@@ -401,8 +403,14 @@ struct CardObjects
 /// @brief Signature of the read of one PIN's state from the card, without
 ///        presenting the PIN, as consumed by the listing and change seams.
 ///        The id is the one the PIN's table row carries; it names the DF.
+///
+///        The last parameter, which may be nullptr, receives the PIN's object as
+///        the card holds it -- its control part, and its usage part where that
+///        was read -- whenever the card gave it, also for a PIN that is not
+///        active. A read that does not fill it gives nothing to ask the card
+///        about the PIN's conditions.
 using ReadPinStateFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const LibreSCRS::Plugin::PinId&,
-                               LibreSCRS::Plugin::Internal::PinCardFacts*);
+                               LibreSCRS::Plugin::Internal::PinCardFacts*, ::pkcs15::SdoObject*);
 
 /// @brief What asking the card about one PIN came to.
 struct PinStateOutcome
@@ -415,6 +423,8 @@ struct PinStateOutcome
     };
     Kind kind = Kind::NotAsked;
     LibreSCRS::Plugin::Internal::PinCardFacts facts; ///< Meaningful for Read only.
+    /// The PIN's object as the read gave it; empty when the read gave none.
+    std::optional<::pkcs15::SdoObject> object;
 };
 
 /// @brief Signature of the read of one key's life cycle status from the
@@ -422,10 +432,24 @@ struct PinStateOutcome
 ///        keys.
 ///
 /// @p df is the DF the card holds the key's object in, @p keyReference names
-/// the object there. On SC_SUCCESS @p lifeCycle holds the status byte as the
-/// card gives it, or -1 for a key that shows none; after any other code it
+/// the object there; the object is placed in the form of @p df below the
+/// root that @ref dfBelowRoot gives over @p p15card. On SC_SUCCESS
+/// @p lifeCycle holds the status byte as the card gives it, or -1 for a key
+/// that shows none; after any other code it holds nothing. @p object, which
+/// may be nullptr, receives the key's object as the card holds it whenever
+/// the card gave it.
+using ReadKeyStateFn = int (*)(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigned int keyReference,
+                               int* lifeCycle, ::pkcs15::SdoObject* object);
+
+/// @brief Signature of one question for an authentication state: the control
+///        part of the object @p number of the DF that is current, without a
+///        selection of its own.
+///
+/// On SC_SUCCESS @p answer holds what the card said, judged by
+/// LibreSCRS::pkcs15::sdoAnswer: the object, "no such object", or a refusal.
+/// Any other code is a command that did not reach the card, and @p answer
 /// holds nothing.
-using ReadKeyStateFn = int (*)(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle);
+using AskAuthStateFn = int (*)(sc_card_t* card, std::uint8_t number, LibreSCRS::pkcs15::OwnNumberAnswer* answer);
 
 /// The card reads the key table and the listings over it make. The first two
 /// fill @c out for CardRead::Read; @c readCertificate also for
@@ -442,6 +466,9 @@ struct KeyTableSources
     ReadPinStateFn readPinState = nullptr;
     /// The life cycle status of one key; nullptr asks about none.
     ReadKeyStateFn readKeyState = nullptr;
+    /// One question for an authentication state; nullptr asks none, and the
+    /// conditions are then not resolved.
+    AskAuthStateFn askAuthState = nullptr;
 };
 
 /// A key table and whether it may be kept.
@@ -504,6 +531,33 @@ struct KeyTableBuild
 /// @param sources  The card reads to build with.
 [[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session, const KeyTableSources& sources);
 
+/// What a listing of the keys found: the keys, and for each the entry of the
+/// PIN that protects it where that PIN was read for it.
+struct KeyListing
+{
+    std::vector<LibreSCRS::Plugin::KeyData> keys;
+    /// Per key, in the order of @c keys: its PIN's entry, derived from that
+    /// read by the rule of the PIN list (@ref buildPinStatusEntries); empty
+    /// where its PIN was not read.
+    std::vector<std::optional<LibreSCRS::Plugin::PinStatusEntry>> pinEntries;
+};
+
+/// @ref readKeysOf, with what it read of each key's PIN.
+[[nodiscard]] KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources);
+
+/// What a listing of the PINs found: the entries, the rows of
+/// @ref pinTableOf and the outcome of each row's read, in that order; the
+/// outcomes are empty where nothing was read.
+struct PinListing
+{
+    std::vector<LibreSCRS::Plugin::PinStatusEntry> entries;
+    std::vector<PinTableRow> rows;
+    std::vector<PinStateOutcome> states;
+};
+
+/// @ref pinListOf, with the rows and what their reads came to.
+[[nodiscard]] PinListing pinListingOf(OpenSCSession& session, const KeyTableSources& sources);
+
 /// What readKeys answers for the bound session @p session, inside the
 /// caller's runUnderChannel callback: the keys of @ref keyTableOf, each as
 /// its own object on the card stands right now.
@@ -516,11 +570,14 @@ struct KeyTableBuild
 /// without a path on a card that gave no application DF, and one whose
 /// reference is not a key reference of the card, is not asked about. A key
 /// the card says is deactivated waits for its activation step
-/// (KeyData::activationPending), which this plugin does not run; a key still
-/// being initialised, or terminated, is offered for nothing. Any other
-/// answer changes nothing, and the first read that fails ends the reads of
-/// that call. The answers go into the records that are returned: they are
-/// read again by every call and never kept with the table.
+/// (KeyData::activationPending); the PIN its record names is then read, and
+/// the number its activation condition names asked in the key's DF, and the
+/// key can be activated (KeyData::activatable) when the card grants that
+/// to the PIN in its normal mode. A key still being initialised, or
+/// terminated, is offered for nothing. Any other answer changes nothing,
+/// and the first read of a key or a PIN that fails ends the reads of that
+/// call. The answers go into the records that are returned: they are read
+/// again by every call and never kept with the table.
 [[nodiscard]] std::vector<LibreSCRS::Plugin::KeyData> readKeysOf(OpenSCSession& session,
                                                                  const KeyTableSources& sources);
 
@@ -528,8 +585,10 @@ struct KeyTableBuild
 /// caller's runUnderChannel callback: one entry per PIN of the card, with
 /// the keys of @ref keyTableOf it protects. On the row that reads state from
 /// the card's own objects, in a run that may, every PIN is asked about
-/// through @c sources.readPinState by every call; a PIN the card says is not
-/// active is left out. No PIN is presented.
+/// through @c sources.readPinState by every call, then the key of each PIN
+/// in transport mode, then each number the PINs' and those keys' conditions
+/// name, once in the DF of its object; the offers follow from the answers.
+/// A PIN the card says is not active is left out. No PIN is presented.
 [[nodiscard]] std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListOf(OpenSCSession& session,
                                                                        const KeyTableSources& sources);
 
@@ -541,12 +600,16 @@ struct KeyTableBuild
 /// The production @ref ReadPinStateFn: the state of one PIN, read from the
 /// card without presenting it, in the DF of the PIN's object.
 int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, const LibreSCRS::Plugin::PinId& id,
-                         LibreSCRS::Plugin::Internal::PinCardFacts* facts);
+                         LibreSCRS::Plugin::Internal::PinCardFacts* facts, ::pkcs15::SdoObject* object);
 
 /// The production @ref ReadKeyStateFn: the life cycle status of one key,
 /// read through the driver without using the key; the driver hands back the
 /// card's answer, and the library's rules read it.
-int readKeyStateFromCard(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle);
+int readKeyStateFromCard(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle,
+                         ::pkcs15::SdoObject* object);
+
+/// The production @ref AskAuthStateFn, through the driver's control call.
+int askAuthStateOfCard(sc_card_t* card, std::uint8_t number, LibreSCRS::pkcs15::OwnNumberAnswer* answer);
 
 /// One outcome per row of @ref pinTableOf over @p card, asked through
 /// @p readFn; empty unless the row of @p driverShortName reads state from
@@ -579,6 +642,65 @@ LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
                                                    RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn,
                                                    bool stateReadAllowed);
+
+/// @name The life cycle steps on the row that reads state from the card
+/// Each runs inside the caller's runUnderChannel callback, and only on that
+/// row in a run that may read state: anywhere else it is @c Unsupported
+/// before any command. In that order then: an empty value is refused
+/// (@ref LibreSCRS::Plugin::Internal::refuseEmptySecret); a fresh listing
+/// reads the card; a step that listing does not offer is @c Unsupported, and
+/// one whose PIN or key it does not name once is @c PluginError, both before
+/// any command of the step. Every step is one card lock: the DF of its
+/// object, its commands, and the clearing of what they granted
+/// (@c sc_logout); the outcome is the step's last command, and a failed
+/// clearing after it is only logged. A value whose directory record asks
+/// for padding is filled as the record says, the directory being read
+/// before the DF is selected; a record that does not let it be filled is
+/// @c PluginError before any PIN command.
+/// @{
+
+/// The change of a PIN: VERIFY of @p oldPin, then CHANGE REFERENCE DATA with
+/// @p newPin. The fresh read must give the PIN's object whole (its control
+/// and usage parts), or the change is @c PluginError; the counter of the
+/// result is read after it, as @ref changePinWithSelector does. After an
+/// accepted VERIFY, what the card answers is no verdict on @p oldPin: an
+/// error, without a counter.
+[[nodiscard]] LibreSCRS::Plugin::PINResult changePinOnTheCard(OpenSCSession& session, const KeyTableSources& sources,
+                                                              const LibreSCRS::Plugin::PinId& pin,
+                                                              const LibreSCRS::Secure::String& oldPin,
+                                                              const LibreSCRS::Secure::String& newPin);
+
+/// Leaving transport mode: the commands of @ref changePinOnTheCard, for a
+/// PIN the fresh read finds in transport mode and offers to leave it.
+[[nodiscard]] LibreSCRS::Plugin::PINResult
+activateTransportPinOnTheCard(OpenSCSession& session, const KeyTableSources& sources,
+                              const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Secure::String& transportValue,
+                              const LibreSCRS::Secure::String& newPin);
+
+/// The unblock of @p pin with the unblocking PIN @p puk: VERIFY of
+/// @p pukValue, then RESET RETRY COUNTER, with @p newPin when it is not
+/// empty. Refused as LibreSCRS::Plugin::Internal::unblockRequestRefusal
+/// says when the request does not fit the unblock the PIN's entry offers.
+[[nodiscard]] LibreSCRS::Plugin::PINResult unblockPinOnTheCard(OpenSCSession& session, const KeyTableSources& sources,
+                                                               const LibreSCRS::Plugin::PinId& pin,
+                                                               const LibreSCRS::Plugin::PinId& puk,
+                                                               const LibreSCRS::Secure::String& pukValue,
+                                                               const LibreSCRS::Secure::String& newPin);
+
+/// The activation of a key that waits for it, while the PIN its record names
+/// is operational (in transport mode, or blocked, it is @c Unsupported, as
+/// through the pkcs15 plugin): the key's control part, which
+/// must still say so and gives the identifier the activation names (or
+/// @c KeyActivationFailed, with nothing presented); VERIFY of @p signPin, the
+/// PIN its record names, in its normal mode; then the activation and the
+/// key's control part again, which must say it is active (or
+/// @c KeyActivationFailed, without a counter).
+[[nodiscard]] LibreSCRS::Plugin::PINResult activateSigningKeyOnTheCard(OpenSCSession& session,
+                                                                       const KeyTableSources& sources,
+                                                                       const LibreSCRS::Plugin::KeyId& key,
+                                                                       const LibreSCRS::Secure::String& signPin);
+
+/// @}
 
 /// @}
 
@@ -1159,5 +1281,15 @@ mapActivationErrorToSignOutcome(LibreSCRS::SecureChannel::ChannelActivationError
 /// everything else → PluginError.
 [[nodiscard]] LibreSCRS::Plugin::DecipherResultOutcome
 mapActivationErrorToDecipherOutcome(LibreSCRS::SecureChannel::ChannelActivationError err) noexcept;
+
+/// @brief The DF @p path names, absolute and without the leading 3F00 (empty:
+///        the master file), in the form the PKCS#15 plugin writes a DF in: a
+///        path from the root without its 3F00, a path from the application
+///        (3FFF) and an application identifier alone (the form OpenSC gives
+///        a local PIN without a path) as the application's DF, and any other
+///        path as it is written. Nothing for an identifier of another
+///        application, and for a path from the application on a card that
+///        gave no application DF.
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> dfBelowRoot(const sc_pkcs15_card_t& card, const sc_path_t& path);
 
 } // namespace LibreSCRS::OpenSc

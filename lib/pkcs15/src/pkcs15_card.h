@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "auth_state_search.h"
 #include "ecdsa_signature.h"
 #include "pkcs15_types.h"
 
@@ -157,17 +158,19 @@ public:
     ///        RESET RETRY COUNTER on @p target carrying the new value alone or nothing, as one sequence.
     ///
     /// The application is selected, then @p targetDf from the root (in the form of `objectDf` in
-    /// @ref readPinObject) -- the DF @p target lives in, not the one of @p unblockingPin: what the presentation
-    /// grants counts for the condition of the reset only in the DF it was made in. From there to the end nothing
-    /// is selected. A caller that needs anything the presentation grants after this call presents again.
+    /// @ref readPinObject) -- the DF @p target lives in, where the card counts what the presentation grants for
+    /// the condition of the reset. @p unblockingPin is presented there under the reference that reaches it from
+    /// that DF (@ref LibreSCRS::pkcs15::presentedReference): its record's, where it lives in @p targetDf, and
+    /// the global one where it lives in the root. From there to the end nothing is selected. A caller that
+    /// needs anything the presentation grants after this call presents again.
     ///
     /// Each value is encoded the way the directory record of the PIN it belongs to declares
     /// (see @ref changeAfterVerify): @p unblockingValue under @p unblockingPin, @p newValue under @p target.
-    /// Each goes out only under the reference its record carries.
     ///
     /// @param target          The PIN whose tries are reset.
     /// @param targetDf        The DF the object of @p target lives in.
     /// @param unblockingPin   The PIN that is presented.
+    /// @param unblockingDf    The DF the object of @p unblockingPin lives in, in the same form.
     /// @param unblockingValue Its value. Never empty.
     /// @param newValue        The value @p target is set to; empty: the command carries no data and the value
     ///                        stays.
@@ -177,16 +180,16 @@ public:
     ///         @p unblockingPin, or blocked), and nothing was reset then. Once it accepted it: success exactly
     ///         when it took the reset. Any refusal of the reset is a failure that carries no tries, whatever its
     ///         status word reads like, and so is a DF that does not select, where nothing is presented.
-    /// @throws std::invalid_argument before anything is sent: for an empty @p unblockingValue, and for a value
-    ///         its record does not let encode (see @ref changeAfterVerify).
+    /// @throws std::invalid_argument before anything is sent: for an empty @p unblockingValue, for a value
+    ///         its record does not let encode (see @ref changeAfterVerify), and for an @p unblockingPin that no
+    ///         reference reaches from @p targetDf.
     /// @throws std::runtime_error when the reader or the channel fails.
     /// @note [HW-VERIFY]: the sequence has not been sent to a real card. Missing: a run of the consent-gated
     ///       hardware steps `reset-signature-pin-counter` (no new value) and `unblock-user-pin` (with a new
-    ///       value) of `CardStateConsentHw`. A PIN of another DF presented in the target's DF is shown on its own
-    ///       only by the diagnostic step `verify-puk-from-signature-df`, which does not go through this method.
+    ///       value) of `CardStateConsentHw`.
     PinResult unblockAfterVerify(const PinInfo& target, std::span<const std::uint8_t> targetDf,
-                                 const PinInfo& unblockingPin, std::string_view unblockingValue,
-                                 std::string_view newValue, std::uint8_t p1);
+                                 const PinInfo& unblockingPin, std::span<const std::uint8_t> unblockingDf,
+                                 std::string_view unblockingValue, std::string_view newValue, std::uint8_t p1);
     /// @brief ISO ACTIVATE (INS 0x44) for the deactivated SIGN key.
     ///
     /// Mirrors changeReferenceData's select/path/transmit shape: selects the applet then navigates to @p signPin's own
@@ -304,7 +307,7 @@ public:
     readKeyObject(std::uint8_t keyReference, std::span<const std::uint8_t> objectDf, CurrentDf* current = nullptr);
     /// One question of @ref authStatesFor: a DF, in the form of `objectDf` in @ref readPinObject, and the
     /// identifier whose defining object is looked for there.
-    using AuthStateQuestion = std::pair<std::vector<std::uint8_t>, std::uint8_t>;
+    using AuthStateQuestion = LibreSCRS::pkcs15::AuthStateQuestion;
     /// The object numbers the caller knows a PIN or a key of the given DF holds.
     using HeldNumbers = std::function<std::vector<std::uint8_t>(std::span<const std::uint8_t> df)>;
 
@@ -365,6 +368,12 @@ public:
         return lastPinRefusal;
     }
 
+    // A PIN value as the PIN's directory record declares it goes to the card, for the sequences of a card whose
+    // state is read from its own objects: filled up to storedLength with padChar when the record sets
+    // needs-padding, as given otherwise. Throws std::invalid_argument when the record sets the flag and carries
+    // no padChar or no storedLength, or the value is longer than storedLength: nothing is guessed or cut.
+    static LibreSCRS::SmartCard::Internal::SecureBuffer encodeDeclaredPIN(std::string_view pin, const PinInfo& pinInfo);
+
 private:
     struct KeyRefInfo
     {
@@ -382,11 +391,6 @@ private:
     std::vector<uint8_t> tryMsePsoOid(std::span<const uint8_t> algoOid, const KeyRefInfo& keyRef,
                                       const std::vector<uint8_t>& psoData, uint16_t expectedSigLen, uint16_t& lastSW);
     static LibreSCRS::SmartCard::Internal::SecureBuffer encodePIN(std::string_view pin, const PinInfo& pinInfo);
-    // A PIN value as the PIN's directory record declares it goes to the card, for the sequences of a card whose
-    // state is read from its own objects: filled up to storedLength with padChar when the record sets
-    // needs-padding, as given otherwise. Throws std::invalid_argument when the record sets the flag and carries
-    // no padChar or no storedLength, or the value is longer than storedLength: nothing is guessed or cut.
-    static LibreSCRS::SmartCard::Internal::SecureBuffer encodeDeclaredPIN(std::string_view pin, const PinInfo& pinInfo);
     // Fold one inline VERIFY answer into lastPinRefusal: a refusal (wrong or blocked PIN) sets it, success clears
     // it, an answer that is no verdict on the PIN leaves it.
     void recordPinRefusal(const LibreSCRS::SmartCard::Internal::APDUResponse& resp);

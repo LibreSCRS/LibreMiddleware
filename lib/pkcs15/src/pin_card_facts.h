@@ -16,15 +16,16 @@
 #include <cstddef>
 #include <span>
 
-namespace LibreSCRS::Pkcs15Plugin {
+namespace LibreSCRS::pkcs15 {
 
 /// What the card says about @p target, from the objects read and the conditions resolved.
 /// @p pins: every PIN object read, in the caller's order; @p ids: their published ids, same order.
 /// @p change / @p unblock: the target's two conditions, already resolved (resolveCondition) against @p pins.
 ///
-/// Sends nothing. The target's usage part must have been read: a caller that has only its control part does
-/// not call this, since the mode of the PIN is then not known. A target outside @p pins yields facts that say
-/// nothing.
+/// Sends nothing. The counters are the card's as read, and the PIN is blocked when no tries or no uses are left.
+/// Without the target's usage part the mode of the PIN is not known: a caller that has only its control part
+/// passes both conditions unresolved, and the facts then say no more than the counters and whether it is
+/// blocked. A target outside @p pins yields facts that say nothing.
 ///
 /// Change is proven possible when anybody may change, or the target satisfies the condition in the mode it is
 /// in; proven impossible when nobody may, or the condition resolved without the target and without a user
@@ -43,4 +44,4 @@ pinCardFacts(std::size_t target, std::span<const ::pkcs15::SdoObject> pins,
              std::span<const LibreSCRS::Plugin::PinId> ids, const LibreSCRS::pkcs15::ResolvedCondition& change,
              const LibreSCRS::pkcs15::ResolvedCondition& unblock);
 
-} // namespace LibreSCRS::Pkcs15Plugin
+} // namespace LibreSCRS::pkcs15

@@ -139,6 +139,55 @@ ResolvedCondition resolveCondition(std::uint8_t condition, std::span<const std::
     return result;
 }
 
+std::vector<AuthStateQuestion> authStateQuestions(std::span<const ::pkcs15::SdoObject* const> pins,
+                                                  std::span<const ::pkcs15::SdoObject* const> keys)
+{
+    std::vector<AuthStateQuestion> questions;
+    const auto add = [&](const ::pkcs15::SdoObject& object, std::size_t index) {
+        if (index < object.acl.size() && namesIdentifier(object.acl[index]))
+            questions.emplace_back(object.df, static_cast<std::uint8_t>(object.acl[index] & 0x7F));
+    };
+    for (const auto* pin : pins) {
+        if (pin == nullptr || !pin->usage)
+            continue;
+        for (const auto index : {kPinChangeCondition, kPinUnblockCondition})
+            add(*pin, index);
+    }
+    for (const auto* key : keys) {
+        if (key != nullptr)
+            add(*key, kKeyActivationCondition);
+    }
+    return questions;
+}
+
+ResolvedCondition resolveFromSearch(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
+                                    std::span<const ::pkcs15::SdoObject> pins,
+                                    const ::pkcs15::SdoSearchOutcome* outcome)
+{
+    if (!namesIdentifier(condition))
+        return resolveCondition(condition, objectDf, pins, {});
+    if (outcome == nullptr)
+        return {};
+    switch (outcome->kind) {
+    case ::pkcs15::SdoSearchOutcome::Kind::Found:
+        if (outcome->object)
+            return resolveCondition(condition, objectDf, pins, std::span{&*outcome->object, 1});
+        break;
+    case ::pkcs15::SdoSearchOutcome::Kind::Absent:
+        return resolveCondition(condition, objectDf, pins, {});
+    case ::pkcs15::SdoSearchOutcome::Kind::OwnNumberOnly: {
+        // What the PINs grant directly still holds; that nobody else does is not known.
+        auto resolved = resolveCondition(condition, objectDf, pins, {});
+        if (resolved.kind == ConditionKind::Resolved)
+            resolved.unreadReference = true;
+        return resolved;
+    }
+    case ::pkcs15::SdoSearchOutcome::Kind::Unresolved:
+        break;
+    }
+    return {};
+}
+
 SdoAnswer sdoAnswer(std::uint16_t sw, std::span<const std::uint8_t> response, std::uint8_t orf)
 {
     if (sw != kSwSuccess)

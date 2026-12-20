@@ -11,8 +11,8 @@
 #include <vector>
 
 using LibreSCRS::pkcs15::ConditionKind;
+using LibreSCRS::pkcs15::pinCardFacts;
 using LibreSCRS::pkcs15::ResolvedCondition;
-using LibreSCRS::Pkcs15Plugin::pinCardFacts;
 using LibreSCRS::Plugin::PinId;
 using LibreSCRS::Plugin::PinRecovery;
 using LibreSCRS::Plugin::PinScope;

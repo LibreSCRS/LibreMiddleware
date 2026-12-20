@@ -259,9 +259,12 @@ inline constexpr std::uint8_t kSdoLifeCycleTerminated = 0x0F;
 struct SdoSearchOutcome
 {
     enum class Kind : std::uint8_t {
-        Found,     ///< `object` is the one.
-        Absent,    ///< Every number a search asks for was asked, and none holds it.
-        Unresolved ///< Not known: the search was cut short, or did not run. Never a sign that there is none.
+        Found,      ///< `object` is the one.
+        Absent,     ///< Every number a search asks for was asked, and none holds it.
+        Unresolved, ///< Not known: the search was cut short, or did not run. Never a sign that there is none.
+        /// Only the question's own number was asked, and it did not hold the object; nothing is known of the
+        /// rest of the DF. A search that goes on through the DF never comes to this.
+        OwnNumberOnly
     };
     Kind kind = Kind::Unresolved;
     std::optional<SdoObject> object; ///< Set exactly when `kind` is `Found`.

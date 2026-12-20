@@ -531,3 +531,124 @@ TEST(SdoAnswer, KeyTypesArePrivateKeysAndKeyPairsOfEitherFamily)
         EXPECT_FALSE(LibreSCRS::pkcs15::isSdoKeyType(type)) << type;
     static_assert(LibreSCRS::pkcs15::isSdoKeyType(0x1051));
 }
+
+// ---------------------------------------------------------------------------
+// The questions the conditions bring, and a condition read with what the search came to
+// ---------------------------------------------------------------------------
+
+namespace {
+
+using LibreSCRS::pkcs15::AuthStateQuestion;
+using LibreSCRS::pkcs15::resolveFromSearch;
+using Outcome = ::pkcs15::SdoSearchOutcome;
+
+Outcome outcome(Outcome::Kind kind, std::optional<SdoObject> object = std::nullopt)
+{
+    return Outcome{.kind = kind, .object = std::move(object)};
+}
+
+void expectSame(const ResolvedCondition& a, const ResolvedCondition& b)
+{
+    EXPECT_EQ(a.kind, b.kind);
+    EXPECT_EQ(grants(a), grants(b));
+    EXPECT_EQ(a.otherAuthentication, b.otherAuthentication);
+    EXPECT_EQ(a.unreadReference, b.unreadReference);
+}
+
+} // namespace
+
+TEST(SdoQuestions, EachPinReadWholeAsksForItsChangeAndUnblockConditionsAndEachKeyForItsActivation)
+{
+    SdoObject user = pin(kMf, 0x06);
+    user.acl = {0x00, 0x13, 0x13, 0x00, 0x0C};
+    SdoObject signature = pin(kSignatureDf, 0x22, 0x2C);
+    signature.acl = {0x00, 0xA9, 0xFF};
+    SdoObject controlOnly = pin(kMf, 0x03);
+    controlOnly.usage.reset();
+    controlOnly.acl = {0x00, 0x05, 0x05};
+    SdoObject key;
+    key.df = kSignatureDf;
+    key.type = 0x105B;
+    key.acl = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x22};
+    SdoObject shortKey = key;
+    shortKey.acl.resize(11);
+
+    const std::vector<const SdoObject*> pins = {&user, &controlOnly, &signature};
+    const std::vector<const SdoObject*> keys = {&shortKey, &key};
+    const auto questions = LibreSCRS::pkcs15::authStateQuestions(pins, keys);
+    // In order, the same question as often as a condition names it; bit 7 is not part of the identifier; always,
+    // never and a rule too short ask nothing; a PIN read without its usage part brings no question.
+    EXPECT_EQ(questions,
+              (std::vector<AuthStateQuestion>{{kMf, 0x13}, {kMf, 0x13}, {kSignatureDf, 0x29}, {kSignatureDf, 0x22}}));
+}
+
+TEST(SdoQuestions, OnlyIdentifiersAreNamed)
+{
+    for (const std::uint8_t c : {0x00, 0x80, 0xFF, 0x7D, 0x7E, 0x7F, 0xFD})
+        EXPECT_FALSE(LibreSCRS::pkcs15::namesIdentifier(c)) << int{c};
+    for (const std::uint8_t c : {0x01, 0x13, 0x7C, 0x81, 0xA9, 0xFC})
+        EXPECT_TRUE(LibreSCRS::pkcs15::namesIdentifier(c)) << int{c};
+}
+
+TEST(SdoQuestions, AnAuthStateObjectDefinesItsOwnIdentifierOnly)
+{
+    const auto state = anyOf(0x2C, {0x22});
+    EXPECT_TRUE(LibreSCRS::pkcs15::definesAuthState(state, 0x2C));
+    EXPECT_FALSE(LibreSCRS::pkcs15::definesAuthState(state, 0x29));
+    EXPECT_FALSE(LibreSCRS::pkcs15::definesAuthState(pin(kSignatureDf, 0x2C), 0x2C));
+}
+
+TEST(SdoFromSearch, AConditionThatNamesNoIdentifierNeedsNoSearch)
+{
+    const Card k = card();
+    EXPECT_EQ(resolveFromSearch(0x00, kSignatureDf, k.pins, nullptr).kind, ConditionKind::Always);
+    EXPECT_EQ(resolveFromSearch(0xFF, kSignatureDf, k.pins, nullptr).kind, ConditionKind::Never);
+    const auto unresolved = outcome(Outcome::Kind::Unresolved);
+    EXPECT_EQ(resolveFromSearch(0x00, kSignatureDf, k.pins, &unresolved).kind, ConditionKind::Always);
+}
+
+TEST(SdoFromSearch, FoundAndAbsentResolveAsTheyDid)
+{
+    const Card k = card();
+    const auto found = outcome(Outcome::Kind::Found, k.authStates[0]);
+    expectSame(resolveFromSearch(0x2C, kSignatureDf, k.pins, &found),
+               resolveCondition(0x2C, kSignatureDf, k.pins, std::span{&k.authStates[0], 1}));
+    EXPECT_EQ(resolveFromSearch(0x2C, kSignatureDf, k.pins, &found).kind, ConditionKind::Resolved);
+
+    const auto absent = outcome(Outcome::Kind::Absent);
+    for (const std::uint8_t c : {0x22, 0x2C, 0x30}) {
+        SCOPED_TRACE(int{c});
+        expectSame(resolveFromSearch(c, kSignatureDf, k.pins, &absent), resolveCondition(c, kSignatureDf, k.pins, {}));
+    }
+    EXPECT_FALSE(resolveFromSearch(0x22, kSignatureDf, k.pins, &absent).unreadReference);
+}
+
+TEST(SdoFromSearch, ASearchThatSaysNothingLeavesTheConditionUnresolved)
+{
+    const Card k = card();
+    const auto unresolved = outcome(Outcome::Kind::Unresolved);
+    const auto foundWithoutObject = outcome(Outcome::Kind::Found);
+    expectUnresolved(resolveFromSearch(0x22, kSignatureDf, k.pins, nullptr));
+    expectUnresolved(resolveFromSearch(0x22, kSignatureDf, k.pins, &unresolved));
+    expectUnresolved(resolveFromSearch(0x22, kSignatureDf, k.pins, &foundWithoutObject));
+}
+
+// Only the own number was asked: a direct grant still resolves, and says that other authentications may satisfy
+// the condition too.
+TEST(SdoFromSearch, OnlyTheOwnNumberAskedResolvesWithAnUnreadReference)
+{
+    const Card k = card();
+    const auto ownNumberOnly = outcome(Outcome::Kind::OwnNumberOnly);
+    const auto r = resolveFromSearch(0x22, kSignatureDf, k.pins, &ownNumberOnly);
+    EXPECT_EQ(r.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(r), (Grants{{kSignaturePin, kNormal}}));
+    EXPECT_FALSE(r.otherAuthentication);
+    EXPECT_TRUE(r.unreadReference);
+    // The transport identifier of the signature PIN, granted directly in transport mode.
+    const auto transport = resolveFromSearch(0x2C, kSignatureDf, k.pins, &ownNumberOnly);
+    EXPECT_EQ(transport.kind, ConditionKind::Resolved);
+    EXPECT_EQ(grants(transport), (Grants{{kSignaturePin, kTransport}}));
+    EXPECT_TRUE(transport.unreadReference);
+    // Nobody read grants it: unresolved as without any object, with no flag.
+    expectUnresolved(resolveFromSearch(0x30, kSignatureDf, k.pins, &ownNumberOnly));
+}

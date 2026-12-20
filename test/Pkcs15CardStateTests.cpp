@@ -3630,6 +3630,222 @@ TEST(Pkcs15CurrentDf, SearchSelectsOnlyWhenTheDfChanges)
     EXPECT_EQ(memory.authStates.size(), plainMemory.authStates.size());
 }
 
+namespace {
+
+// Every command of @p log as it went on the wire, in upper-case hex.
+std::vector<std::string> wireOf(const Log& log)
+{
+    static constexpr char digits[] = "0123456789ABCDEF";
+    std::vector<std::string> out;
+    for (const auto& cmd : log) {
+        std::string hex;
+        for (const auto byte : cmd.toBytes()) {
+            hex.push_back(digits[byte >> 4]);
+            hex.push_back(digits[byte & 0x0F]);
+        }
+        out.push_back(std::move(hex));
+    }
+    return out;
+}
+
+// What one question of a search came to, as the test records it.
+struct RecordedOutcome
+{
+    Kind kind;
+    std::optional<std::uint8_t> definedBy; ///< Found only: the identifier the object defines.
+
+    bool operator==(const RecordedOutcome&) const = default;
+};
+
+std::vector<RecordedOutcome> outcomesOf(std::span<const pkcs15::SdoSearchOutcome> answers)
+{
+    std::vector<RecordedOutcome> out;
+    for (const auto& answer : answers)
+        out.push_back({answer.kind, answer.object ? answer.object->authId : std::nullopt});
+    return out;
+}
+
+// The questions of one listing and the key of the measured card, the root's named twice.
+const std::vector<Question> kRecordedQuestions = {
+    {kInMf, 0x13}, {kInMf, 0x13}, {kInSignatureDf, 0x2C}, {kInSignatureDf, 0x29}, {kInSignatureDf, 0x22}};
+
+// Recorded from a run of the search before its first phase was taken out of PKCS15Card into functions of its own,
+// over the same card and clock: every command in order, the outcome of each question and the time charged. They
+// are the record, not derived from a rule, and are not to be edited to make the search pass.
+// The questions of the listing and the key of the measured card, at its pace.
+const std::vector<std::string> kRecordedSearchListing = {
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00CB3FFF0A4D087006BF801302628000",
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00A40000020DF500",
+    "00CB3FFF0A4D087006BF802C02628000",
+    "00CB3FFF0A4D087006BF802902628000",
+    "00CB3FFF0A4D087006BF802202628000",
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00A40000020DF500",
+    "00CB3FFF0A4D087006BF800102628000",
+    "00CB3FFF0A4D087006BF800202628000",
+    "00CB3FFF0A4D087006BF800302628000",
+    "00CB3FFF0A4D087006BF800402628000",
+    "00CB3FFF0A4D087006BF800502628000",
+    "00CB3FFF0A4D087006BF800602628000",
+    "00CB3FFF0A4D087006BF800702628000",
+    "00CB3FFF0A4D087006BF800802628000",
+    "00CB3FFF0A4D087006BF800902628000",
+    "00CB3FFF0A4D087006BF800A02628000",
+    "00CB3FFF0A4D087006BF800B02628000",
+    "00CB3FFF0A4D087006BF800C02628000",
+    "00CB3FFF0A4D087006BF800D02628000",
+    "00CB3FFF0A4D087006BF800E02628000",
+    "00CB3FFF0A4D087006BF800F02628000",
+    "00CB3FFF0A4D087006BF801002628000",
+    "00CB3FFF0A4D087006BF801102628000",
+    "00CB3FFF0A4D087006BF801302628000",
+    "00CB3FFF0A4D087006BF801402628000",
+    "00CB3FFF0A4D087006BF801502628000",
+    "00CB3FFF0A4D087006BF801602628000",
+    "00CB3FFF0A4D087006BF801702628000",
+    "00CB3FFF0A4D087006BF801802628000",
+    "00CB3FFF0A4D087006BF801902628000",
+    "00CB3FFF0A4D087006BF801A02628000",
+    "00CB3FFF0A4D087006BF801B02628000",
+    "00CB3FFF0A4D087006BF801C02628000",
+    "00CB3FFF0A4D087006BF801D02628000",
+    "00CB3FFF0A4D087006BF801E02628000",
+    "00CB3FFF0A4D087006BF801F02628000",
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00CB3FFF0A4D087006BF800102628000",
+};
+const std::vector<RecordedOutcome> kRecordedOutcomesListing = {{Kind::Unresolved, std::nullopt},
+                                                               {Kind::Unresolved, std::nullopt},
+                                                               {Kind::Found, 0x2C},
+                                                               {Kind::Found, 0x29},
+                                                               {Kind::Absent, std::nullopt}};
+constexpr std::chrono::milliseconds kRecordedSpentListing{2975};
+
+// The same, with the signature DF refusing its number 29 (6982).
+const std::vector<std::string> kRecordedSearchRefused = {
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00CB3FFF0A4D087006BF801302628000",
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00A40000020DF500",
+    "00CB3FFF0A4D087006BF802C02628000",
+    "00CB3FFF0A4D087006BF802902628000",
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00CB3FFF0A4D087006BF800102628000",
+};
+const std::vector<RecordedOutcome> kRecordedOutcomesRefused = {{Kind::Unresolved, std::nullopt},
+                                                               {Kind::Unresolved, std::nullopt},
+                                                               {Kind::Unresolved, std::nullopt},
+                                                               {Kind::Unresolved, std::nullopt},
+                                                               {Kind::Unresolved, std::nullopt}};
+constexpr std::chrono::milliseconds kRecordedSpentRefused{340};
+
+// The questions of the current-DF search, after the user PIN was read in the root, which stays current.
+const std::vector<std::string> kRecordedSearchFromCurrentDf = {
+    "00A4040C0CA000000063504B43532D3135",
+    "00A40000023F0000",
+    "00CB3FFF0A4D087006BF800602628000",
+    "00CB3FFF0A4D087006BF801302628000",
+    "00A40000020DF500",
+    "00CB3FFF0A4D087006BF802C02628000",
+    "00CB3FFF0A4D087006BF802902628000",
+    "00CB3FFF0A4D087006BF802202628000",
+    "00CB3FFF0A4D087006BF800102628000",
+    "00CB3FFF0A4D087006BF800202628000",
+    "00CB3FFF0A4D087006BF800302628000",
+    "00CB3FFF0A4D087006BF800402628000",
+    "00CB3FFF0A4D087006BF800502628000",
+    "00CB3FFF0A4D087006BF800602628000",
+    "00CB3FFF0A4D087006BF800702628000",
+    "00CB3FFF0A4D087006BF800802628000",
+    "00CB3FFF0A4D087006BF800902628000",
+    "00CB3FFF0A4D087006BF800A02628000",
+    "00CB3FFF0A4D087006BF800B02628000",
+    "00CB3FFF0A4D087006BF800C02628000",
+    "00CB3FFF0A4D087006BF800D02628000",
+    "00CB3FFF0A4D087006BF800E02628000",
+    "00CB3FFF0A4D087006BF800F02628000",
+    "00CB3FFF0A4D087006BF801002628000",
+    "00CB3FFF0A4D087006BF801102628000",
+    "00CB3FFF0A4D087006BF801302628000",
+    "00CB3FFF0A4D087006BF801402628000",
+    "00CB3FFF0A4D087006BF801502628000",
+    "00CB3FFF0A4D087006BF801602628000",
+    "00CB3FFF0A4D087006BF801702628000",
+    "00CB3FFF0A4D087006BF801802628000",
+    "00CB3FFF0A4D087006BF801902628000",
+    "00CB3FFF0A4D087006BF801A02628000",
+    "00CB3FFF0A4D087006BF801B02628000",
+    "00CB3FFF0A4D087006BF801C02628000",
+    "00CB3FFF0A4D087006BF801D02628000",
+    "00CB3FFF0A4D087006BF801E02628000",
+    "00CB3FFF0A4D087006BF801F02628000",
+    "00A40000023F0000",
+    "00CB3FFF0A4D087006BF800102628000",
+};
+const std::vector<RecordedOutcome> kRecordedOutcomesFromCurrentDf = {
+    {Kind::Unresolved, std::nullopt}, {Kind::Found, 0x2C}, {Kind::Found, 0x29}, {Kind::Absent, std::nullopt}};
+constexpr std::chrono::milliseconds kRecordedSpentFromCurrentDf{2975};
+
+} // namespace
+
+// The search sends what it sent before its first phase became functions of the pkcs15 library, command for
+// command, and comes to the same outcome for every question: the questions of a listing, the same with a refusal in
+// the signature DF, and a search that starts in a DF that is current.
+TEST(Pkcs15SdoRead, TheSearchSendsTheRecordedCommands)
+{
+    using namespace std::chrono_literals;
+    const std::chrono::steady_clock::time_point start{1h};
+    {
+        SdoReaderRig rig;
+        pkcs15::PKCS15Card card(rig.channel);
+        pkcs15::SdoSearchMemory memory;
+        const pkcs15::PKCS15Card::SearchClock clock = [&] { return start + 85ms * getDataCount(rig.log()); };
+        const auto answers = card.authStatesFor(kRecordedQuestions, heldOnTheMeasuredCard, memory, clock);
+        EXPECT_EQ(wireOf(rig.log()), kRecordedSearchListing);
+        EXPECT_EQ(outcomesOf(answers), kRecordedOutcomesListing);
+        EXPECT_EQ(memory.spent, kRecordedSpentListing);
+    }
+    {
+        SdoReaderRig rig;
+        rig.answerInstead = [&rig](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+            if (isControlQuery(cmd) && cmd.data[6] == 0x29 && rig.card.currentDf() == kSignatureDf)
+                return APDUResponse{{}, 0x69, 0x82};
+            return std::nullopt;
+        };
+        pkcs15::PKCS15Card card(rig.channel);
+        pkcs15::SdoSearchMemory memory;
+        const pkcs15::PKCS15Card::SearchClock clock = [&] { return start + 85ms * getDataCount(rig.log()); };
+        const auto answers = card.authStatesFor(kRecordedQuestions, heldOnTheMeasuredCard, memory, clock);
+        EXPECT_EQ(wireOf(rig.log()), kRecordedSearchRefused);
+        EXPECT_EQ(outcomesOf(answers), kRecordedOutcomesRefused);
+        EXPECT_EQ(memory.spent, kRecordedSpentRefused);
+    }
+    {
+        const std::vector<Question> questions = {
+            {kInMf, 0x13}, {kInSignatureDf, 0x2C}, {kInSignatureDf, 0x29}, {kInSignatureDf, 0x22}};
+        SdoReaderRig rig;
+        pkcs15::PKCS15Card card(rig.channel);
+        pkcs15::SdoSearchMemory memory;
+        pkcs15::PKCS15Card::CurrentDf current;
+        ASSERT_TRUE(card.readPinObjectControl(pinNamed(kUserPinRef), kInMf, &current).has_value());
+        const pkcs15::PKCS15Card::SearchClock clock = [&] { return start + 85ms * getDataCount(rig.log()); };
+        const auto answers = card.authStatesFor(questions, heldOnTheMeasuredCard, memory, clock, &current);
+        EXPECT_EQ(wireOf(rig.log()), kRecordedSearchFromCurrentDf);
+        EXPECT_EQ(outcomesOf(answers), kRecordedOutcomesFromCurrentDf);
+        EXPECT_EQ(memory.spent, kRecordedSpentFromCurrentDf);
+        EXPECT_EQ(current, kInMf);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // A card that is reset in the middle of a run of object reads.
 // ---------------------------------------------------------------------------

@@ -109,30 +109,57 @@ Notable user-visible changes per release. Format follows
   Every other card behaves as before: same commands, same published records.
 
 - **The OpenSC plugin reads the state of PINs and keys of the second applet
-  suite from the card.** Where the bundled OpenSC binds a card through its
-  `srbeid2` driver, the plugin asks that driver what the card's own objects
-  say, on every call and without presenting a PIN:
+  suite from the card, and runs their life cycle steps.** Where the bundled
+  OpenSC binds a card through its `srbeid2` driver, the plugin reads the
+  card's own security data objects through that driver, on every call and
+  without presenting a PIN:
   - `getPINList` publishes `PinStatusEntry::state` (transport mode and
-    blocked included), `retriesLeft` and `retriesMax` as the card gives
-    them. A counter the card did not give stays empty, and a PIN whose read
-    failed is published as not read, without the counter of its directory
-    record. The first read the card fails ends the reads of that call.
+    blocked included), the counters (`retriesLeft`, `retriesMax`, `usesLeft`,
+    `usesMax`, `unblocksLeft`) and the lengths the card gives, and derives
+    `canChange`, `activatable`, `unblockable`, `unblockedBy`, `unblockStyle`
+    and `recovery` from the objects' access conditions by the same rules as
+    the PKCS#15 plugin. Each number a condition names is asked once, in the
+    DF of the object that names it; what that does not prove is not offered
+    (a change granted only to another PIN keeps the family's answer, an
+    unblock granted only to the unblocking PIN is not offered). A counter the
+    card did not give stays empty, and a PIN whose read failed is published
+    as not read. The first read of a PIN or a key the card fails ends the
+    reads of that call. `maxLength` is never above the directory's
+    `storedLength`.
   - `KeyData::activationPending` is `true` for a key the card reports as
-    deactivated. `KeyData::activatable` stays `false`: this plugin has no
-    command for the activation step, and for the same reason a PIN in
-    transport mode is offered neither `canChange` nor `activatable`. A key
+    deactivated, and `KeyData::activatable` when the card activates it for
+    its PIN in normal mode; `activateSigningKey` runs only while that PIN is
+    operational, as through the PKCS#15 plugin. A key
     the card reports as still being initialised, or as terminated, is
     offered for no operation.
+  - `changePIN`, `activateTransportPin`, `unblockPIN` and
+    `activateSigningKey` read the state afresh and run only what that reading
+    offers (`Unsupported` otherwise). A value outside the lengths the card
+    takes is refused before any command (`InvalidPin`), by the same rule as
+    the PKCS#15 plugin (for a PIN whose record asks for padding, after the
+    directory is read). Each is one card transaction: the directory where the
+    record asks for padding, the DF of the object, for the activation the
+    key's control part (a key that no longer waits for its activation gets no
+    VERIFY), VERIFY, then CHANGE REFERENCE DATA with only the new value,
+    RESET RETRY COUNTER, or the activation and a read of the key's life cycle
+    back; then what the VERIFY granted is cleared. After an accepted VERIFY a
+    refusal of the step is `PluginError` (or `KeyActivationFailed`) without
+    `retriesLeft`, never a wrong PIN; a failed clearing after a step the card
+    accepted does not change its outcome. A change whose PIN object could not
+    be read whole is not sent (`PluginError`). A value is filled up to the
+    directory's `storedLength` only where the record sets needs-padding, by
+    the same rule as the PKCS#15 plugin. None of it writes into the objects
+    OpenSC parsed from the card's directory.
   - A PIN object the card reports as not active is left out of the PIN
     list, and a key that names it has `KeyProtection::Unknown` -- through
     this plugin as through the PKCS#15 plugin.
-  - Under secure messaging the plugin reads none of this and publishes the
-    state the card's directory records give: no try counter read from the
-    card, and no key state. The state query of the generic command path is
-    never sent to such a card.
-
-  What the plugin does not publish for this suite stays empty or unknown:
-  `usesLeft`, `usesMax`, `unblocksLeft`, `unblockedBy` and `recovery`.
+  - Under secure messaging the plugin reads none of this, offers no step and
+    answers every step `Unsupported` before any command of its own (no step
+    command is sent; the framework sends only what it sends for every
+    operation); it publishes the state the card's directory records give.
+    The driver refuses PIN entry on the reader's keypad on a card that has
+    or had secure messaging, and sends such a card no plain command to
+    clear a PIN's grant.
 
   Where this applies: the driver recognises a card by its contactless ATR,
   and on contact by its ATR together with the applications its EF.DIR lists
@@ -141,13 +168,25 @@ Notable user-visible changes per release. Format follows
   read, and the OpenSC plugin, which ranks above the PKCS#15 plugin, is the
   one that now serves the card there. On a real card on contact, with no
   OpenSC configuration, the driver recognised the card and the OpenSC plugin
-  listed its certificates and keys with extended reads; the fallback to
-  short reads has run against a scripted card only. For
-  every other card the plugin is unchanged: a scripted characterization of
-  those rows holds the commands the plugin sends and the records it publishes
-  as they were before this change. The bundled OpenSC under them moved to a
-  newer upstream commit in this release (see "Changed"), and those cards have
-  not been read on real hardware since that move.
+  listed its certificates and keys with extended reads, and a PIN change and
+  a reset of a PIN's retry counter with the PUK, on a PIN that was not
+  blocked, ran through it. The fallback to short reads has run against a
+  scripted card only, and so have the unblock of a blocked PIN, leaving
+  transport mode, the activation of a key, an unblock carried out through
+  the generic PKCS#15 plugin, and a first-generation card with the shared
+  ATR. For every other card the plugin is unchanged: a scripted
+  characterization of those rows holds the commands the plugin sends and the
+  records it publishes as they were before this change. The bundled OpenSC
+  under them moved to a newer upstream commit in this release (see
+  "Changed"), and those cards have not been read on real hardware since that
+  move.
+
+- **No PIN that counts its uses is asked for its state with an empty
+  VERIFY.** Asked while it stands verified, a card spends one of its uses on
+  that question. The PKCS#15 plugin's fallback for `retriesLeft`, on a family
+  whose counter reads are safe, now skips a PIN whose control part shows a
+  use counter; `retriesLeft` then stays empty for it. The OpenSC plugin and
+  the bundled driver never send that form for the second applet suite.
 
 - **`ParsedCertificate::isQualifiedESignature()`.** True when the certificate
   is a qualified certificate for electronic signatures in the sense of ETSI EN

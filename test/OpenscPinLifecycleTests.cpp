@@ -391,7 +391,8 @@ struct StateReads
 
 StateReads stateReads;
 
-int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts)
+int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts,
+                     ::pkcs15::SdoObject* /*object*/)
 {
     stateReads.asked.push_back(id);
     for (const auto& [reference, answer] : stateReads.answers) {
@@ -587,14 +588,17 @@ TEST(OpenscCardState, ReadStateBecomesTheRecord)
     EXPECT_EQ(entries[1].state, PinState::Transport);
     EXPECT_EQ(entries[1].retriesLeft, 3);
     EXPECT_EQ(entries[1].retriesMax, 3);
-    EXPECT_FALSE(entries[1].canChange);
+    // A read without the PIN's object proves nothing of its conditions: the
+    // change is the row's offer, and leaving transport mode is not, for a
+    // user PIN.
+    EXPECT_TRUE(entries[1].canChange);
     EXPECT_FALSE(entries[1].activatable);
 
     EXPECT_EQ(entries[2].state, PinState::Blocked);
     EXPECT_EQ(entries[2].retriesLeft, 0);
     EXPECT_EQ(entries[2].retriesMax, 3);
 
-    // The lengths stay the directory's, the ids the table's.
+    // Without a length from the card, the directory's; the ids the table's.
     EXPECT_EQ(entries[0].minLength, 4u);
     EXPECT_EQ(entries[1].maxLength, 10u);
     EXPECT_EQ(entries[1].id, kSignPin);
@@ -900,6 +904,34 @@ TEST(OpenscCardState, WithoutAnApplicationDfSuchAPinIsNotAsked)
     EXPECT_EQ(withADf[0].kind, PinStateOutcome::Kind::Read);
 }
 
+// A reference that names no PIN object of the card's own numbering -- the
+// card access number -- is known not to be one before anything is sent: it
+// is not asked, reads as not read, and the PINs after it are asked all the
+// same. The read itself refuses such a reference too, as here.
+TEST(OpenscCardState, TheAccessNumberIsNotAskedAndTheReadsGoOn)
+{
+    sc_pkcs15_card_t p15card{};
+    sc_pkcs15_auth_info accessInfo{};
+    accessInfo.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED;
+    accessInfo.attrs.pin.reference = 0x02;
+    sc_pkcs15_auth_info userInfo{};
+    userInfo.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED;
+    userInfo.attrs.pin.reference = 0x86;
+    userInfo.tries_left = 3;
+    sc_pkcs15_object access = makeAuthObject("Access number", accessInfo);
+    sc_pkcs15_object user = makeAuthObject("User PIN", userInfo);
+    sc_pkcs15_object* objs[] = {&access, &user};
+
+    stateReads = {};
+    stateReads.answers = {{0x02, failedWith(SC_ERROR_NOT_SUPPORTED)}, {0x86, readAs(2, 3)}};
+    const auto states = LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, true, &fakeReadPinState);
+
+    EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kUserPin}));
+    ASSERT_EQ(states.size(), 2u);
+    EXPECT_EQ(states[0].kind, PinStateOutcome::Kind::Failed);
+    EXPECT_EQ(states[1].kind, PinStateOutcome::Kind::Read);
+}
+
 // A card may keep no counter for a PIN and still say it is in transport
 // mode: that is a read, and the counters stay empty rather than the row's.
 TEST(OpenscCardState, AReadWithoutCountersIsStillRead)
@@ -913,7 +945,7 @@ TEST(OpenscCardState, AReadWithoutCountersIsStillRead)
     EXPECT_EQ(entries[1].state, PinState::Transport);
     EXPECT_FALSE(entries[1].retriesLeft.has_value());
     EXPECT_FALSE(entries[1].retriesMax.has_value());
-    EXPECT_FALSE(entries[1].canChange);
+    EXPECT_TRUE(entries[1].canChange);
     EXPECT_FALSE(entries[1].activatable);
 }
 
@@ -925,4 +957,53 @@ TEST(OpenscCardState, TheFiveArgumentFormIsTodaysPath)
     ThreePinCard card;
     expectAsRecordedWithoutARead(
         LibreSCRS::OpenSc::buildPinStatusEntries(card.p15card, card.objs, 3, kSecondSuiteDriver, {}));
+}
+
+// The DF a path names, in the form both plugins compare. A path from the
+// root drops the root; one from the application (3FFF) and the application's
+// identifier alone are the application's DF; any other path is kept as it is
+// written. An identifier of another application, and a path from an
+// application the card gave no DF for, place nothing.
+TEST(OpenscDfBelowRoot, PlacesWhatItCanAndNothingElse)
+{
+    using Bytes = std::vector<std::uint8_t>;
+    const std::array<std::uint8_t, 12> aid = {0xA0, 0x00, 0x00, 0x00, 0x63, 0x50, 0x4B, 0x43, 0x53, 0x2D, 0x31, 0x35};
+    sc_file_t application{};
+    application.path.len = 4;
+    const std::array<std::uint8_t, 4> applicationPath = {0x3F, 0x00, 0x50, 0x15};
+    std::copy(applicationPath.begin(), applicationPath.end(), application.path.value);
+    sc_app_info_t app{};
+    std::copy(aid.begin(), aid.end(), app.ddo.aid.value);
+    app.ddo.aid.len = aid.size();
+    sc_pkcs15_card_t p15card{};
+    p15card.file_app = &application;
+    p15card.app = &app;
+
+    const auto pathOf = [](std::initializer_list<std::uint8_t> bytes) {
+        sc_path_t path{};
+        std::copy(bytes.begin(), bytes.end(), path.value);
+        path.len = bytes.size();
+        return path;
+    };
+    using LibreSCRS::OpenSc::dfBelowRoot;
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({})), std::optional<Bytes>{Bytes{}});
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x3F, 0x00})), std::optional<Bytes>{Bytes{}});
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x3F, 0x00, 0x0D, 0xF5})), (std::optional<Bytes>{Bytes{0x0D, 0xF5}}));
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x3F, 0xFF, 0x44, 0x08})),
+              (std::optional<Bytes>{Bytes{0x50, 0x15, 0x44, 0x08}}));
+    // A relative path is kept as it is written, as the PKCS#15 plugin keeps it.
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x0D, 0xF5})), (std::optional<Bytes>{Bytes{0x0D, 0xF5}}));
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x50, 0x15, 0x0D, 0xF5})),
+              (std::optional<Bytes>{Bytes{0x50, 0x15, 0x0D, 0xF5}}));
+
+    sc_path_t byIdentifier{};
+    std::copy(aid.begin(), aid.end(), byIdentifier.aid.value);
+    byIdentifier.aid.len = aid.size();
+    EXPECT_EQ(dfBelowRoot(p15card, byIdentifier), (std::optional<Bytes>{Bytes{0x50, 0x15}}));
+    byIdentifier.aid.value[aid.size() - 1] ^= 0x01;
+    EXPECT_EQ(dfBelowRoot(p15card, byIdentifier), std::nullopt) << "an identifier of another application";
+
+    p15card.file_app = nullptr;
+    EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x3F, 0xFF, 0x44, 0x08})), std::nullopt)
+        << "a path from an application the card gave no DF for";
 }

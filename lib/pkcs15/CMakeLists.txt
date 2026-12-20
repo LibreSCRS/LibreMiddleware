@@ -9,12 +9,20 @@ add_library(PKCS15 STATIC
     src/pkcs15_card.cpp
     src/docp_parser.cpp
     src/sdo_conditions.cpp
+    src/auth_state_search.cpp
+    src/pin_card_facts.cpp
+    src/pin_lengths.cpp
+    src/pin_reference.cpp
     src/ecdsa_signature.cpp
     src/pkcs15_types.h
     src/pkcs15_parser.h
     src/pkcs15_card.h
     src/docp_parser.h
     src/sdo_conditions.h
+    src/auth_state_search.h
+    src/pin_card_facts.h
+    src/pin_lengths.h
+    src/pin_reference.h
     src/ecdsa_signature.h
 )
 

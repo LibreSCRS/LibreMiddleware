@@ -17,7 +17,8 @@
 // |                                | user PIN, then GET DATA             |   VerifyThenReadOfAClosedObject    |
 // | verify-puk-from-signature-df   | the diagnostic entry: SELECT of the | ScriptedSdoCard.                   |
 // |                                | signature DF, then VERIFY of the    |   PukVerifiedFromAnotherDf         |
-// |                                | unblocking code                     |                                    |
+// |                                | unblocking code under its global    |                                    |
+// |                                | reference                           |                                    |
 // | change-user-pin-and-back       | changePIN, twice                    | Pkcs15ChangeAfterVerify.*          |
 // | reset-signature-pin-counter    | unblockPIN                          | Pkcs15UnblockAfterVerify.*         |
 // | unblock-user-pin               | unblockPIN; SKIPs until the PIN     | Pkcs15UnblockAfterVerify.*         |
@@ -27,6 +28,11 @@
 // |                                | activateSigningKey, then sign, and  |                                    |
 // |                                | the signature checked with the      |                                    |
 // |                                | public key of the key directory     |                                    |
+//
+// The last column names the scripted suites of the pkcs15 plugin. Through the
+// opensc plugin (LIBRESCRS_TEST_PLUGIN=opensc, below) the same four product
+// steps run on the scripted card in OpenscSecondSuiteSteps.*: the change,
+// leaving transport mode, the unblock and the activation of the key.
 //
 // The first two are not operations of the product: the plugin interface has
 // no "present a PIN, then read" and no "present the unblocking code and do
@@ -82,8 +88,15 @@
 //     second half only: LIBRESCRS_TEST_NEW_PIN is then the PIN's value and
 //     LIBRESCRS_TEST_TRANSPORT_PIN is not needed.
 //
+// The plugin the four product steps go through, and the state is read
+// through, is named by LIBRESCRS_TEST_PLUGIN: "pkcs15" (the default, when
+// unset) or "opensc". Any other value SKIPs every step. The rules above are
+// the same for both; the two diagnostic steps call no plugin for their
+// commands.
+//
 // Optional: LIBRESCRS_TEST_READER (exact reader name; default: every reader).
-// With more than one card the pkcs15 plugin serves, the reader must be named.
+// With more than one card the plugin under test serves, the reader must be
+// named.
 //
 // What is left granted after a call:
 //   * The plugin ends each of its sequences by selecting the application
@@ -94,7 +107,8 @@
 //     unblock-user-pin -- ask the card afterwards, before the card is reset:
 //     VERIFY with no data for the reference that was presented. That command
 //     presents nothing and spends no try; the card answers with the tries
-//     left, or with 9000 when the reference still reads as verified. 9000
+//     left, or with 9000 when the reference still reads as verified, which
+//     also spends a use of a PIN that counts them. 9000
 //     fails the step ("security status survived the clear"); so does an
 //     answer that is neither, which decides nothing.
 //   * Every reference these steps present lives in the root, so the question
@@ -214,13 +228,29 @@ enum Needs : unsigned {
     kNeedsNewValue = 1U << 3,
 };
 
-constexpr std::string_view kPluginId = "pkcs15";
+// The plugin the steps go through: LIBRESCRS_TEST_PLUGIN names it, "pkcs15"
+// when unset. Any other value names none, and every step SKIPs.
+constexpr std::string_view kPluginVariable = "LIBRESCRS_TEST_PLUGIN";
+constexpr std::array<std::string_view, 2> kPluginIds = {"pkcs15", "opensc"};
+
+std::optional<std::string> pluginUnderTest()
+{
+    const auto named = envOpt(kPluginVariable);
+    if (!named)
+        return std::string{kPluginIds[0]};
+    if (std::ranges::find(kPluginIds, *named) == kPluginIds.end())
+        return std::nullopt;
+    return std::string{*named};
+}
 
 // The card these steps are written for: the references of its PINs as its
 // directory names them, its signature DF, and the number of its signature
 // key's object there.
 constexpr std::uint8_t kUserPinRef = 0x86;
 constexpr std::uint8_t kUnblockingPinRef = 0x93;
+// The global reference of the unblocking code, bit 8 clear: the card finds
+// that PIN of the root from a DF below it only under this.
+constexpr std::uint8_t kUnblockingPinGlobalRef = 0x13;
 constexpr std::array<std::uint8_t, 2> kMf = {0x3F, 0x00};
 constexpr std::array<std::uint8_t, 2> kSignatureDf = {0x0D, 0xF5};
 // The numbers of the objects of the user PIN and of the unblocking code, both
@@ -480,8 +510,8 @@ std::optional<std::string> movedSince(const State& before, const CardPlugin& plu
            text(before) + "\nnow:" + text(now);
 }
 
-// The one card of a run, opened through the pkcs15 plugin of this build tree.
-// The registry outlives the plugin and the session the plugin works on.
+// The one card of a run, opened through the plugin under test of this build
+// tree. The registry outlives the plugin and the session the plugin works on.
 struct Card
 {
     std::string reader;
@@ -490,10 +520,15 @@ struct Card
     std::shared_ptr<CardPlugin> plugin;
 };
 
-// Opens @p reader for the pkcs15 plugin; empty, with @p why, when the reader
-// holds no card that plugin reads without a secret.
+// Opens @p reader for the plugin under test; empty, with @p why, when the
+// reader holds no card that plugin reads without a secret.
 std::unique_ptr<Card> openCard(const std::string& reader, std::string& why)
 {
+    const auto pluginId = pluginUnderTest();
+    if (!pluginId) {
+        why = std::string{kPluginVariable} + " names no plugin these steps go through (pkcs15 or opensc)";
+        return nullptr;
+    }
     auto card = std::make_unique<Card>();
     card->reader = reader;
     if (card->registry.size() == 0) {
@@ -506,20 +541,20 @@ std::unique_ptr<Card> openCard(const std::string& reader, std::string& why)
         return nullptr;
     }
     card->session.emplace(std::move(*opened));
-    card->plugin = pluginFor(card->registry, *card->session, kPluginId);
+    card->plugin = pluginFor(card->registry, *card->session, *pluginId);
     if (!card->plugin) {
-        why = "reader \"" + reader + "\": the pkcs15 plugin does not serve the card";
+        why = "reader \"" + reader + "\": the " + *pluginId + " plugin does not serve the card";
         return nullptr;
     }
     if (card->plugin->preReadAuth(*card->session) != LibreSCRS::Auth::PreReadAuthMethod::None) {
-        why = "reader \"" + reader + "\": the pkcs15 plugin asks for a secret before reading";
+        why = "reader \"" + reader + "\": the " + *pluginId + " plugin asks for a secret before reading";
         return nullptr;
     }
     return card;
 }
 
 // The one card a step works on: the only card among the readers under test
-// that the pkcs15 plugin reads. Empty, with @p why, when there is none or
+// that the plugin under test reads. Empty, with @p why, when there is none or
 // more than one -- a step that changes a card does not pick one.
 std::unique_ptr<Card> openTheCard(std::string& why)
 {
@@ -533,7 +568,8 @@ std::unique_ptr<Card> openTheCard(std::string& why)
             continue;
         }
         if (found) {
-            why = "more than one reader holds a card the pkcs15 plugin reads: name one with LIBRESCRS_TEST_READER";
+            why = "more than one reader holds a card the plugin under test reads: name one with "
+                  "LIBRESCRS_TEST_READER";
             return nullptr;
         }
         found = std::move(card);
@@ -714,20 +750,27 @@ std::optional<std::uint8_t> signatureKeyLifeCycle(const std::string& reader, std
 // what the presentation granted is still there; anything else decides nothing.
 // Both fail the step, and neither stops it.
 //
-// A reference of the root (no @p localTo) is asked for where the call left
-// the card, with no SELECT of this probe before the question: a SELECT by
-// file id could take the status back itself, and 63Cx would then credit the
-// plugin's clear with what the probe did. A reference local to the DF
-// @p localTo answers only while that DF is current, so there the DF is
-// selected first; that answer cannot tell the plugin's clear from the
-// probe's own SELECT, and says only that nothing stands when the step ends.
-void expectNothingLeftGranted(DiagnosticCard& card, std::uint8_t reference,
-                              std::optional<std::array<std::uint8_t, 2>> localTo, std::string_view after)
+// The question goes to the DF the PIN was presented in, @p presentedIn,
+// selected first from the root, under the reference that reaches the PIN
+// from there: what a presentation grants is held where it was acquired, and
+// asked from another DF a status that survived answers a count of tries just
+// as a cleared one does. On this card a status survives that SELECT of the
+// root and the DF (measured), so a count of tries says that nothing stands
+// when the step ends.
+//
+// The question is asked only once the step is over and its clear sent: on a
+// step that passes it finds nothing and spends nothing. When it does find
+// the status standing, the card spends a use of a PIN that counts them
+// (inferred from a control on the card, not measured per ask): the cost of
+// that failure, also seen in the counters of the step.
+void expectNothingLeftGranted(DiagnosticCard& card, std::uint8_t reference, std::array<std::uint8_t, 2> presentedIn,
+                              std::string_view after)
 {
     const std::string name = "reference " + hex(std::array<std::uint8_t, 1>{reference});
-    if (localTo && (card.select(kMf) != kSwOk || card.select(*localTo) != kSwOk)) {
+    if (card.select(kMf) != kSwOk || (presentedIn != kMf && card.select(presentedIn) != kSwOk)) {
         ADD_FAILURE() << "after " << after << ": the DF " << name
-                      << " is local to did not select; whether the security status survived the clear is not known";
+                      << " was presented in did not select; whether the security status survived the clear is not "
+                         "known";
         return;
     }
     const std::uint16_t sw = card.statusOf(reference);
@@ -745,7 +788,7 @@ void expectNothingLeftGranted(DiagnosticCard& card, std::uint8_t reference,
 // The same question after a call of the plugin, through a diagnostic entry of
 // its own that presents nothing and so resets nothing.
 void expectNothingLeftGranted(const std::string& reader, std::uint8_t reference,
-                              std::optional<std::array<std::uint8_t, 2>> localTo, std::string_view after)
+                              std::array<std::uint8_t, 2> presentedIn, std::string_view after)
 {
     std::string why;
     auto card = DiagnosticCard::open(reader, why);
@@ -754,7 +797,7 @@ void expectNothingLeftGranted(const std::string& reader, std::uint8_t reference,
                       << "; whether the security status survived the clear is not known";
         return;
     }
-    expectNothingLeftGranted(*card, reference, localTo, after);
+    expectNothingLeftGranted(*card, reference, presentedIn, after);
 }
 
 // Resets the card of a reader when it goes, once armed: the way out of a step
@@ -895,7 +938,8 @@ class CardStateConsentHw : public ::testing::Test
 protected:
     // The gate every test passes first. SKIPs when an earlier test of this
     // run had a secret refused; unless the consent variable holds exactly
-    // @p step; and when a secret among @p needs is missing. The caller
+    // @p step; when the plugin variable names no plugin of these steps; and
+    // when a secret among @p needs is missing. The caller
     // returns when IsSkipped().
     void consentGate(std::string_view step, unsigned needs)
     {
@@ -905,6 +949,8 @@ protected:
             GTEST_SKIP() << kConsentVariable << " not set";
         if (*consent != step)
             GTEST_SKIP() << kConsentVariable << " does not name the step " << step;
+        if (!pluginUnderTest())
+            GTEST_SKIP() << kPluginVariable << " names no plugin these steps go through (pkcs15 or opensc)";
         if ((needs & kNeedsUserPin) != 0)
             REQUIRE_ENV("LIBRESCRS_TEST_PIN");
         if ((needs & kNeedsUnblockingCode) != 0)
@@ -1081,7 +1127,7 @@ TEST_F(CardStateConsentHw, VerifyPukFromSignatureDf)
 
         // The signature DF is current and nothing comes between its SELECT
         // and this: the one presentation of the step.
-        const auto sw = diagnostic->present(kUnblockingPinRef, unblockingCode);
+        const auto sw = diagnostic->present(kUnblockingPinGlobalRef, unblockingCode);
         if (sw != kSwOk) {
             markPinFailedAndAbort(__LINE__, "the card answered " + hexOf(sw) +
                                                 " to the unblocking code presented in the signature DF");
@@ -1094,7 +1140,8 @@ TEST_F(CardStateConsentHw, VerifyPukFromSignatureDf)
         // object resets the card.
         if (!diagnostic->selectApplication())
             ADD_FAILURE() << "the application did not select by its name: the clear the plugin uses was not sent";
-        expectNothingLeftGranted(*diagnostic, kUnblockingPinRef, std::nullopt, "the application was selected again");
+        expectNothingLeftGranted(*diagnostic, kUnblockingPinGlobalRef, kSignatureDf,
+                                 "the application was selected again");
     }
 
     const auto after = stateThroughAFreshSession(reader);
@@ -1154,7 +1201,7 @@ TEST_F(CardStateConsentHw, ChangeUserPinAndBack)
         markPinFailedAndAbort(__LINE__, "the user PIN was refused: " + text(there));
         return;
     }
-    expectNothingLeftGranted(card->reader, kUserPinRef, std::nullopt, "the change to the new value");
+    expectNothingLeftGranted(card->reader, kUserPinRef, kMf, "the change to the new value");
     if (!there.ok()) {
         // Not a refusal of the PIN, and no try is to be gone. Whether the
         // card took the new value before the call went wrong is not known.
@@ -1179,7 +1226,7 @@ TEST_F(CardStateConsentHw, ChangeUserPinAndBack)
 
     const PINResult back = plugin.changePIN(session, kUserPinId, newValue, userPin);
     std::cout << "[consent] change back: " << text(back) << "\n";
-    expectNothingLeftGranted(card->reader, kUserPinRef, std::nullopt, "the change back");
+    expectNothingLeftGranted(card->reader, kUserPinRef, kMf, "the change back");
     if (!back.ok()) {
         // Latches the run. The first change was reported carried out and
         // this one was not: which of the two values the PIN holds is not
@@ -1236,6 +1283,9 @@ TEST_F(CardStateConsentHw, ResetSignaturePinCounter)
         if (signature->unblockedBy != std::optional{kUnblockingPinId})
             unmet.push_back("the signature PIN's unblockedBy is " + text(signature->unblockedBy));
         requireMoreThan(unmet, kSignaturePinId, "unblocksLeft", signature->unblocksLeft, 1);
+        // Measured only over full tries: there the reset spends no unblock.
+        // What a reset that gives tries back spends is not asserted here.
+        requireFullTries(unmet, before, kSignaturePinId);
     }
     if (const PinStatusEntry* puk = entryOf(before.pins, kUnblockingPinId))
         requireMoreThan(unmet, kUnblockingPinId, "usesLeft", puk->usesLeft, 1);
@@ -1243,7 +1293,7 @@ TEST_F(CardStateConsentHw, ResetSignaturePinCounter)
     if (!unmet.empty())
         GTEST_SKIP() << "the card is not in the state this step is written for: " << joined(unmet) << text(before);
     const PinState stateBefore = signature->state;
-    const Moves spends = {Move{.pin = kSignaturePinId, .unblocks = -1}, Move{.pin = kUnblockingPinId, .uses = -1}};
+    const Moves spends = {Move{.pin = kUnblockingPinId, .uses = -1}};
     if (const auto moved = movedSince(before, plugin, session))
         GTEST_SKIP() << *moved;
     printSpends(before, spends);
@@ -1256,7 +1306,8 @@ TEST_F(CardStateConsentHw, ResetSignaturePinCounter)
         markPinFailedAndAbort(__LINE__, "the unblocking code was refused: " + text(reset));
         return;
     }
-    expectNothingLeftGranted(card->reader, kUnblockingPinRef, std::nullopt, "the reset of the signature PIN's tries");
+    expectNothingLeftGranted(card->reader, kUnblockingPinGlobalRef, kSignatureDf,
+                             "the reset of the signature PIN's tries");
 
     const State after = stateOf(plugin, session);
     print("after", after);
@@ -1306,6 +1357,7 @@ TEST_F(CardStateConsentHw, UnblockUserPin)
             unmet.push_back("the user PIN's unblockedBy is " + text(user->unblockedBy));
         if (user->unblocksLeft)
             requireMoreThan(unmet, kUserPinId, "unblocksLeft", user->unblocksLeft, 1);
+        requireFullTries(unmet, before, kUserPinId);
     }
     if (const PinStatusEntry* puk = entryOf(before.pins, kUnblockingPinId))
         requireMoreThan(unmet, kUnblockingPinId, "usesLeft", puk->usesLeft, 1);
@@ -1317,10 +1369,9 @@ TEST_F(CardStateConsentHw, UnblockUserPin)
         requireFittingLength(unmet, before, kUserPinId, newValue, kNewValueVariable);
     if (!unmet.empty())
         GTEST_SKIP() << "the card is not in the state this step is written for: " << joined(unmet) << text(before);
-    // The tries were full before, so they do not move; a reset is spent
-    // where the card counts them.
-    const Moves spends = {Move{.pin = kUserPinId, .unblocks = user->unblocksLeft ? -1 : 0},
-                          Move{.pin = kUnblockingPinId, .uses = -1}};
+    // The tries were full before, so they do not move, and a reset over full
+    // tries spends no unblock (measured).
+    const Moves spends = {Move{.pin = kUnblockingPinId, .uses = -1}};
     if (const auto moved = movedSince(before, plugin, session))
         GTEST_SKIP() << *moved;
     printSpends(before, spends,
@@ -1335,7 +1386,7 @@ TEST_F(CardStateConsentHw, UnblockUserPin)
         markPinFailedAndAbort(__LINE__, "the unblocking code was refused: " + text(unblock));
         return;
     }
-    expectNothingLeftGranted(card->reader, kUnblockingPinRef, std::nullopt, "the unblock of the user PIN");
+    expectNothingLeftGranted(card->reader, kUnblockingPinRef, kMf, "the unblock of the user PIN");
 
     const State after = stateOf(plugin, session);
     print("after", after);

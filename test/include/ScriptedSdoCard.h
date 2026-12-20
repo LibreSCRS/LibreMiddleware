@@ -12,6 +12,10 @@
 /// identifier than the same PIN in normal mode, CHANGE REFERENCE DATA and
 /// RESET RETRY COUNTER ask for the rights the object's access rule names, and
 /// the object form of ACTIVATE checks the rule of a deactivated key only.
+/// VERIFY without data, asked while the PIN stands granted, spends a use of
+/// a PIN that counts them -- inferred from a control on the card, not
+/// measured per ask -- and a test whose card did that fails unless it says
+/// so (@ref StatusAskLedger).
 ///
 /// Whether a condition is met is decided here, by the card's own reading of
 /// its objects. Nothing of the library's condition resolution is used: a test
@@ -26,6 +30,8 @@
 #include "ScriptedPkcs15Card.h"
 
 #include <apdu.h>
+
+#include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
@@ -49,6 +55,34 @@ namespace LibreSCRS::TestSupport {
 inline constexpr std::string_view kTransportValue = "70707";
 inline constexpr std::string_view kUserPin = "246813";
 inline constexpr std::string_view kPuk = "8642097531";
+
+/// The status asks (VERIFY without data) that answered 9000 on a PIN that
+/// counts uses, and so spent one. A test that did not set @c expected fails
+/// when the card that recorded one goes away.
+struct StatusAskLedger
+{
+    std::vector<std::uint8_t> spent; ///< The reference of each such ask, in order.
+    bool expected = false;
+
+    StatusAskLedger() = default;
+    StatusAskLedger(const StatusAskLedger&) = default;
+    StatusAskLedger& operator=(const StatusAskLedger&) = default;
+    // A moved-from ledger reports nothing: the card that took it does.
+    StatusAskLedger(StatusAskLedger&& other) noexcept : spent(std::exchange(other.spent, {})), expected(other.expected)
+    {}
+    StatusAskLedger& operator=(StatusAskLedger&& other) noexcept
+    {
+        spent = std::exchange(other.spent, {});
+        expected = other.expected;
+        return *this;
+    }
+    ~StatusAskLedger()
+    {
+        if (!spent.empty() && !expected)
+            ADD_FAILURE() << "a status ask spent a use of a PIN that may have been granted: " << spent.size()
+                          << " time(s), first reference " << static_cast<int>(spent.front());
+    }
+};
 
 struct ScriptedSdoCard : ScriptedPkcs15Card
 {
@@ -126,16 +160,18 @@ struct ScriptedSdoCard : ScriptedPkcs15Card
     /// REFERENCE DATA -- and a change of its value both take away everything
     /// that PIN had granted.
     ///
-    /// The one permissive choice, and not measured on any card: a PIN of a
-    /// DF above is accepted while another DF is current -- the unblocking
-    /// code from the signature DF -- and what it grants counts there. A
-    /// condition with bit 7 does not accept it: that one asks for a PIN
-    /// living in the object's own DF.
+    /// The one permissive choice, and not measured on any card: what a PIN
+    /// of a DF above granted counts while a DF below it is current -- the
+    /// unblocking code presented in the root, then the signature DF selected
+    /// -- unless @ref strictSelect. A condition with bit 7 does not accept
+    /// it: that one asks for a PIN living in the object's own DF.
     std::set<std::pair<std::uint16_t, std::uint8_t>> acquired;
     /// Every SELECT forgets what was acquired, not only SELECT by AID.
     bool strictSelect = false;
     /// Object activation reached an object that is still being initialised.
     bool touchedInitializingObject = false;
+    /// Status asks that spent a use: none on any path a test does not name.
+    StatusAskLedger statusAsks;
 
     // -----------------------------------------------------------------------
     // What a test asks the card.
@@ -515,24 +551,23 @@ private:
         return index < rule.size() ? rule[index] : std::uint8_t{0xFF};
     }
 
-    /// The PIN a command names by @p reference: looked for in the current DF,
-    /// then in each DF above it. The reference is the directory's, whole: one
-    /// that differs from it in any bit names nothing.
+    /// The PIN a command names by @p reference, as the card resolves it: with
+    /// bit 8 set, a PIN of the current DF only -- one of a DF above answers
+    /// 6A88 -- and with bit 8 clear, the PIN of the root under that number,
+    /// whatever DF is current (ISO 7816-4: specific and global reference
+    /// data). An object is matched with bit 8 of its own reference set, so
+    /// one whose record carries the bit clear is found the same way.
     std::optional<Found> pinFor(std::uint8_t reference)
     {
-        std::uint16_t df = currentDf();
-        for (std::size_t steps = 0; steps <= parentOf.size(); ++steps) {
-            const auto in = objects.find(df);
-            if (in != objects.end()) {
-                for (auto& [orf, o] : in->second) {
-                    if (o.kind == Kind::Pin && o.reference == reference)
-                        return Found{df, &o};
-                }
-            }
-            const auto parent = parentOf.find(df);
-            if (parent == parentOf.end())
-                break;
-            df = parent->second;
+        const bool specific = (reference & 0x80) != 0;
+        const std::uint16_t df = specific ? currentDf() : kMf;
+        const auto named = static_cast<std::uint8_t>(reference | 0x80);
+        const auto in = objects.find(df);
+        if (in == objects.end())
+            return std::nullopt;
+        for (auto& [orf, o] : in->second) {
+            if (o.kind == Kind::Pin && o.reference && static_cast<std::uint8_t>(*o.reference | 0x80) == named)
+                return Found{df, &o};
         }
         return std::nullopt;
     }
@@ -691,9 +726,17 @@ private:
         if (isBlocked(pin))
             return status(0x6983);
         if (cmd.data.empty()) {
-            // The question "how many tries are left": no try and no use is spent.
-            if (holdsIdentifier(granted, here, true))
+            // The question "how many tries are left": no try is spent. Asked
+            // while the PIN stands granted, it spends a use of a PIN that
+            // counts them -- inferred from a control on the card, not
+            // measured per ask; the conservative reading.
+            if (holdsIdentifier(granted, here, true)) {
+                if (pin.usesLeft.has_value() && *pin.usesLeft > 0) {
+                    --*pin.usesLeft;
+                    statusAsks.spent.push_back(cmd.p2);
+                }
                 return status(0x9000);
+            }
             return status(static_cast<std::uint16_t>(0x63C0 | (pin.retriesLeft.value_or(0) & 0x0F)));
         }
         if (cmd.data != pin.value)
@@ -773,8 +816,12 @@ private:
 
         if (cmd.p1 == 0x02)
             pin.value = cmd.data;
+        // Measured: a reset of a PIN whose tries are all left spends no
+        // unblock. Not measured: that a reset which gives tries back spends
+        // one; kept as the card's documented count until it is.
+        const bool givesTriesBack = pin.retriesLeft != pin.retriesMax;
         pin.retriesLeft = pin.retriesMax;
-        if (pin.unblocksLeft.has_value())
+        if (givesTriesBack && pin.unblocksLeft.has_value())
             --*pin.unblocksLeft;
         return status(0x9000); // a PIN in transport mode stays in it
     }
@@ -835,13 +882,13 @@ private:
 
 /// One authentication object directory record: the builder for every such
 /// record written from now on. It carries what @ref pinRecord leaves out: the
-/// object that protects the PIN (@p protectedBy, none when empty) and the
-/// lengths (shortest, stored, longest).
-inline std::vector<std::uint8_t> pinRecordWithProtector(const std::string& label, std::uint8_t id,
-                                                        std::uint8_t reference, std::uint8_t flags,
-                                                        const std::vector<std::uint8_t>& path,
-                                                        const std::vector<std::uint8_t>& protectedBy,
-                                                        std::array<std::uint8_t, 3> lengths)
+/// object that protects the PIN (@p protectedBy, none when empty), the
+/// lengths (shortest, stored, longest) and the character a value is filled
+/// with (@p padChar, none when empty).
+inline std::vector<std::uint8_t>
+pinRecordWithProtector(const std::string& label, std::uint8_t id, std::uint8_t reference, std::uint8_t flags,
+                       const std::vector<std::uint8_t>& path, const std::vector<std::uint8_t>& protectedBy,
+                       std::array<std::uint8_t, 3> lengths, std::optional<std::uint8_t> padChar = std::nullopt)
 {
     return derTlv(
         0x30,
@@ -854,6 +901,8 @@ inline std::vector<std::uint8_t> pinRecordWithProtector(const std::string& label
                                                   {0x02, 0x01, lengths[1]},
                                                   {0x02, 0x01, lengths[2]},
                                                   {0x80, 0x01, reference},
+                                                  padChar ? std::vector<std::uint8_t>{0x04, 0x01, *padChar}
+                                                          : std::vector<std::uint8_t>{},
                                                   derTlv(0x30, derTlv(0x04, path))})))}));
 }
 

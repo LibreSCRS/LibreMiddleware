@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <optional>
 
-namespace LibreSCRS::Pkcs15Plugin {
+namespace LibreSCRS::pkcs15 {
 
 namespace {
 
@@ -134,4 +134,4 @@ PinCardFacts pinCardFacts(std::size_t target, std::span<const SdoObject> pins,
     return facts;
 }
 
-} // namespace LibreSCRS::Pkcs15Plugin
+} // namespace LibreSCRS::pkcs15

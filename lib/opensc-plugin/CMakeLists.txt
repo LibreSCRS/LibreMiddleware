@@ -12,8 +12,12 @@ librescrs_add_plugin(opensc-plugin
         # consumption pattern as pkcs15-plugin).
         ${PROJECT_SOURCE_DIR}/lib/plugin/src
         # The pkcs15 library's own reading of the card's security data
-        # objects (sdo_conditions.h), and the standard PKCS#15 AID constant
-        # the probe uses (pkcs15_types.h).
+        # objects (docp_parser.h, sdo_conditions.h, auth_state_search.h,
+        # pin_card_facts.h), the directory record a PIN value is filled by
+        # (pkcs15_parser.h, PKCS15Card::encodeDeclaredPIN), the length rule a
+        # value is held to before it is presented (pin_lengths.h), the reference it
+        # is presented under (pin_reference.h), and the standard
+        # PKCS#15 AID constant the probe uses (pkcs15_types.h).
         ${PROJECT_SOURCE_DIR}/lib/pkcs15/src
     # The plugin's own copy of OpenSC, built without the PC/SC reader driver:
     # the plugin reaches the card only through its bridge reader.

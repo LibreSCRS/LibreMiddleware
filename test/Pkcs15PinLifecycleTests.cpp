@@ -683,6 +683,30 @@ TEST(Pkcs15PinLifecycle, PukSurfacesUsageAndUnblockCounters)
     EXPECT_FALSE(user.unblocksLeft.has_value());
 }
 
+// A PIN whose object counts uses but shows no tries is not asked by the
+// status form: asked while it stands granted, the card spends a use. Its
+// tries stay unknown rather than cost one.
+TEST(Pkcs15PinLifecycle, ACountedPinWithoutTriesIsNotAskedByTheStatusForm)
+{
+    CardPluginService registry{std::filesystem::path(PLUGIN_DIR)};
+    auto plugin = loadPkcs15Plugin(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    auto rig = makeAppletSuiteGen1Rig("Pkcs15 Lifecycle Counted Reader 0");
+    // 70 { BF8013 { 62 { 9C uses max 20, 9D uses left 16 } } }: no tries.
+    rig.card->docpByOrf = {
+        {0x13, {0x70, 0x0E, 0xBF, 0x80, 0x13, 0x0A, 0x62, 0x08, 0x9C, 0x02, 0x00, 0x14, 0x9D, 0x02, 0x00, 0x10}}};
+    const auto entries = plugin->getPINList(*rig.session);
+
+    const auto& puk = findByKind(entries, PinKind::Puk);
+    EXPECT_EQ(puk.usesLeft, std::optional<int>{16});
+    EXPECT_EQ(puk.usesMax, std::optional<int>{20});
+    EXPECT_FALSE(puk.retriesLeft.has_value());
+    EXPECT_FALSE(logHasProbeFor(rig.card->log, 0x93)) << "the status form reached a PIN that counts uses";
+    // A PIN that counts none is still asked.
+    EXPECT_TRUE(logHasProbeFor(rig.card->log, 0x86));
+}
+
 // ---------------------------------------------------------------------------
 // The card verbs of pkcs15::PKCS15Card, tested directly against a minimal
 // scripted connection (same technique as LibreSCRS_AetAttestationTests:

@@ -36,6 +36,7 @@
 #include <LibreSCRS_internal/SecureChannel/PlainChannel.h>
 
 #include "fake_pcsc_connection.h"
+#include "pin_reference.h"
 #include "pkcs15_card.h"
 #include "pkcs15_parser.h"
 #include "pkcs15_types.h"
@@ -987,6 +988,9 @@ using LibreSCRS::Plugin::PinRecovery;
 using LibreSCRS::Plugin::UnblockStyle;
 
 constexpr std::uint8_t kUnblockingPinRef = 0x93;
+// The reference the unblocking code goes out under while the signature DF is current: it lives in the root, and
+// from another DF the card reaches it only under the global reference, bit 8 clear.
+constexpr std::uint8_t kUnblockingPinFromTheSignatureDf = 0x13;
 constexpr std::uint8_t kSignaturePinObject = 0x12;
 // The place of the condition for resetting a PIN's tries in its rule.
 constexpr std::size_t kUnblockCondition = 2;
@@ -1025,11 +1029,12 @@ ScriptedSdoCard cardWhoseUnblockingCodeAlsoChanges()
     return card;
 }
 
-// The sequence: the unblocking code presented in the DF of the PIN it unblocks, then @p reset, with no SELECT
-// between the two.
+// The sequence: the unblocking code presented in the DF of the PIN it unblocks, under the reference that reaches it
+// from there, then @p reset, with no SELECT between the two.
 void expectVerifyThenReset(const Log& log, std::size_t mark, const Secret& unblockingValue, const APDUCommand& reset)
 {
-    expectSameCommands(commandsOtherThanReads(log, mark), {verifyWith(kUnblockingPinRef, unblockingValue), reset});
+    expectSameCommands(commandsOtherThanReads(log, mark),
+                       {verifyWith(kUnblockingPinFromTheSignatureDf, unblockingValue), reset});
     const auto verify = firstWith(log, 0x20, mark);
     const auto sent = firstWith(log, 0x2C, mark);
     ASSERT_TRUE(verify.has_value());
@@ -1037,6 +1042,17 @@ void expectVerifyThenReset(const Log& log, std::size_t mark, const Secret& unblo
     EXPECT_TRUE(noSelectBetween(log, *verify, *sent));
     // The DF of the PIN that is unblocked, not the one the unblocking code lives in.
     EXPECT_EQ(lastFidSelectedBefore(log, *verify), kSignatureDf);
+}
+
+// The measured card's directory with the record of the unblocking code naming @p pukPath as its DF.
+Bytes directoryWithThePukIn(const Bytes& pukPath)
+{
+    const Bytes inRoot = {0x3F, 0x00};
+    const Bytes inSignatureDf = {0x3F, 0x00, 0x0D, 0xF5};
+    return joined({pinRecordWithProtector("PACE CAN", 0x02, 0x02, 0xB8, inRoot, {}, {6, 6, 6}),
+                   pinRecordWithProtector("User PIN", 0x06, 0x86, 0x08, inRoot, {0x03}, {6, 6, 10}),
+                   pinRecordWithProtector("Signature PIN", 0x22, 0x92, 0x48, inSignatureDf, {0x03}, {6, 6, 10}),
+                   pinRecordWithProtector("Global PUK", 0x03, 0x93, 0x99, pukPath, {}, {10, 10, 10})});
 }
 
 // The measured card's directory with the flags of two of its records as given.
@@ -1070,7 +1086,8 @@ TEST(Pkcs15UnblockAfterVerify, ResetOnlySendsVerifyOfThePukThenResetWithoutData)
     expectVerifyThenReset(log, 0, kUnblockingValue, resetWithoutData(kSignaturePinRef));
     // The unblocking code was presented once: one of its uses is spent.
     EXPECT_EQ(rig.card->pin(kUnblockingPinRef).usesLeft, 29);
-    // The tries are back, one reset is used up, and the PIN is where it was: in transport mode, with its value.
+    // The tries are back, one reset is used up (not measured: the fake's count for a reset that gives tries
+    // back), and the PIN is where it was: in transport mode, with its value.
     EXPECT_EQ(rig.card->pin(kSignaturePinRef).retriesLeft, 3);
     EXPECT_EQ(rig.card->pin(kSignaturePinRef).unblocksLeft, 19);
     EXPECT_EQ(rig.card->pin(kSignaturePinRef).transportAuthId, 0x2C);
@@ -1087,7 +1104,7 @@ TEST(Pkcs15UnblockAfterVerify, ResetOnlySendsVerifyOfThePukThenResetWithoutData)
     ASSERT_NE(sign, nullptr);
     EXPECT_EQ(sign->state, PinState::Transport);
     EXPECT_EQ(sign->retriesLeft, 3);
-    EXPECT_EQ(sign->unblocksLeft, 19);
+    EXPECT_EQ(sign->unblocksLeft, 19) << "the fake's count, not measured";
     EXPECT_TRUE(commandsOtherThanReads(rig.card->log, mark).empty());
 }
 
@@ -1139,7 +1156,7 @@ TEST(Pkcs15UnblockAfterVerify, WrongPukReportsThePuksTries)
     EXPECT_FALSE(result.blocked);
     // No reset follows a code the card did not accept.
     expectSameCommands(commandsOtherThanReads(rig.card->log, 0),
-                       {verifyWith(kUnblockingPinRef, kWrongUnblockingValue)});
+                       {verifyWith(kUnblockingPinFromTheSignatureDf, kWrongUnblockingValue)});
     EXPECT_EQ(rig.card->pin(kUnblockingPinRef).retriesLeft, 4);
     EXPECT_EQ(rig.card->pin(kSignaturePinRef).retriesLeft, 0);
     EXPECT_EQ(rig.card->pin(kSignaturePinRef).unblocksLeft, 20);
@@ -1160,7 +1177,7 @@ TEST(Pkcs15UnblockAfterVerify, ExhaustedPukIsBlocked)
     EXPECT_EQ(result.outcome, PINResultOutcome::Blocked);
     EXPECT_TRUE(result.blocked);
     expectSameCommands(commandsOtherThanReads(rig.card->log, 0),
-                       {verifyWith(kUnblockingPinRef, kWrongUnblockingValue)});
+                       {verifyWith(kUnblockingPinFromTheSignatureDf, kWrongUnblockingValue)});
 
     // From then on the list offers no unblock, and the code is not presented again.
     const std::size_t mark = rig.card->log.size();
@@ -1211,7 +1228,7 @@ TEST(Pkcs15UnblockAfterVerify, P1ThatReachesTheCardIsTheRowsP1)
         auto card = cardWithTheSignaturePinBlocked();
         ASSERT_TRUE(card(APDUCommand{0x00, 0xA4, 0x00, 0x00, {0x3F, 0x00}, 0, false}).isSuccess());
         ASSERT_TRUE(card(APDUCommand{0x00, 0xA4, 0x00, 0x00, {0x0D, 0xF5}, 0, false}).isSuccess());
-        ASSERT_TRUE(card(verifyWith(kUnblockingPinRef, kUnblockingValue)).isSuccess());
+        ASSERT_TRUE(card(verifyWith(kUnblockingPinFromTheSignatureDf, kUnblockingValue)).isSuccess());
         auto reset = resetWithoutData(kSignaturePinRef);
         reset.p1 = otherP1;
 
@@ -1250,7 +1267,8 @@ TEST(Pkcs15UnblockAfterVerify, UnknownReferenceIsNotAPinVerdict)
         EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
         EXPECT_FALSE(result.retriesLeft.has_value());
         EXPECT_FALSE(result.blocked);
-        expectSameCommands(commandsOtherThanReads(rig.card->log, 0), {verifyWith(kUnblockingPinRef, kUnblockingValue)});
+        expectSameCommands(commandsOtherThanReads(rig.card->log, 0),
+                           {verifyWith(kUnblockingPinFromTheSignatureDf, kUnblockingValue)});
     }
     // On the reset: one command, not repeated.
     {
@@ -1622,6 +1640,8 @@ pkcs15::PinInfo unblockingPinRecord()
 }
 
 const Bytes kInSignatureDf = {0x0D, 0xF5};
+// The root, where the unblocking code lives: no DF below it.
+const Bytes kInRoot = {};
 
 Bytes paddedTo(std::size_t length, const Secret& value, std::uint8_t with)
 {
@@ -1648,14 +1668,14 @@ TEST(Pkcs15UnblockAfterVerify, PukIsEncodedUnderItsOwnRecord)
         unblocking.padChar = 0x00;
         pkcs15::PKCS15Card card(rig.channel);
 
-        const auto result = card.unblockAfterVerify(signaturePinRecord(), kInSignatureDf, unblocking,
+        const auto result = card.unblockAfterVerify(signaturePinRecord(), kInSignatureDf, unblocking, kInRoot,
                                                     kUnblockingValue.view(), "", 0x03);
 
         EXPECT_TRUE(result.success);
-        expectSameCommands(
-            commandsOtherThanReads(rig.card.log, 0),
-            {APDUCommand{0x00, 0x20, 0x00, kUnblockingPinRef, paddedTo(12, kUnblockingValue, 0x00), 0, false},
-             resetWithoutData(kSignaturePinRef)});
+        expectSameCommands(commandsOtherThanReads(rig.card.log, 0),
+                           {APDUCommand{0x00, 0x20, 0x00, kUnblockingPinFromTheSignatureDf,
+                                        paddedTo(12, kUnblockingValue, 0x00), 0, false},
+                            resetWithoutData(kSignaturePinRef)});
         EXPECT_EQ(rig.card.pin(kSignaturePinRef).retriesLeft, 3);
     }
     // The target's record declares padding, stored in eight and filled with FF; the unblocking code's none. The
@@ -1673,12 +1693,12 @@ TEST(Pkcs15UnblockAfterVerify, PukIsEncodedUnderItsOwnRecord)
         target.padChar = 0xFF;
         pkcs15::PKCS15Card card(rig.channel);
 
-        const auto result = card.unblockAfterVerify(target, kInSignatureDf, unblockingPinRecord(),
+        const auto result = card.unblockAfterVerify(target, kInSignatureDf, unblockingPinRecord(), kInRoot,
                                                     kUnblockingValue.view(), kNewValue.view(), 0x02);
 
         EXPECT_TRUE(result.success);
         expectSameCommands(commandsOtherThanReads(rig.card.log, 0),
-                           {verifyWith(kUnblockingPinRef, kUnblockingValue),
+                           {verifyWith(kUnblockingPinFromTheSignatureDf, kUnblockingValue),
                             APDUCommand{0x00, 0x2C, 0x02, kSignaturePinRef, paddedTo(8, kNewValue, 0xFF), 0, false}});
         EXPECT_EQ(rig.card.pin(kSignaturePinRef).value, paddedTo(8, kNewValue, 0xFF));
     }
@@ -1729,13 +1749,68 @@ TEST(Pkcs15UnblockAfterVerify, UndescribedPaddingIsRefusedBeforeTheCodeIsPresent
 // ---------------------------------------------------------------------------
 
 // A VERIFY without a value would ask for the unblocking code's state, and present nothing.
+// The reference a PIN goes out under from the DF that is current: its own in its own DF, the global one (bit 8
+// clear) for a PIN of the root, and none for a PIN of any other DF.
+TEST(Pkcs15PresentedReference, OwnInItsDfGlobalFromBelowTheRootNoneOtherwise)
+{
+    using LibreSCRS::pkcs15::presentedReference;
+    EXPECT_EQ(presentedReference(0x92, true, false), std::optional<std::uint8_t>{0x92});
+    EXPECT_EQ(presentedReference(0x93, true, true), std::optional<std::uint8_t>{0x93});
+    EXPECT_EQ(presentedReference(0x93, false, true), std::optional<std::uint8_t>{0x13});
+    EXPECT_EQ(presentedReference(0x13, false, true), std::optional<std::uint8_t>{0x13});
+    EXPECT_EQ(presentedReference(0x93, false, false), std::nullopt);
+    EXPECT_EQ(presentedReference(0x80, false, true), std::nullopt);
+}
+
+// The same rule by the DFs both plugins write: the PIN's own DF current, the
+// root's PIN from below it, and a PIN of a third DF -- neither the root nor
+// the current one -- which no reference reaches.
+TEST(Pkcs15PresentedReference, ByTheDfsTheObjectAndTheCurrentOne)
+{
+    using LibreSCRS::pkcs15::presentedReference;
+    const Bytes root{}, signature{0x0D, 0xF5}, application{0x50, 0x15};
+    EXPECT_EQ(presentedReference(0x92, signature, signature), std::optional<std::uint8_t>{0x92});
+    EXPECT_EQ(presentedReference(0x93, root, root), std::optional<std::uint8_t>{0x93});
+    EXPECT_EQ(presentedReference(0x93, root, signature), std::optional<std::uint8_t>{0x13});
+    EXPECT_EQ(presentedReference(0x93, application, signature), std::nullopt);
+    EXPECT_EQ(presentedReference(0x92, signature, application), std::nullopt);
+}
+
+// An unblocking code whose record places it in a DF that is neither the root nor the DF of the PIN cannot be
+// reached from the DF of the PIN: it is not presented, and nothing is spent.
+TEST(Pkcs15UnblockAfterVerify, ACodeNoReferenceReachesIsNotPresented)
+{
+    LoadedPlugin host;
+    ASSERT_NE(host.plugin, nullptr);
+    auto state = cardWithTheSignaturePinBlocked();
+    state.files[0x4408] = directoryWithThePukIn({0x3F, 0x00, 0x50, 0x15});
+    auto rig = measuredRig("Unblock Reader (code in another DF)", state);
+
+    const auto result =
+        host.plugin->unblockPIN(*rig.session, kSignaturePinId, kUnblockingPinId, kUnblockingValue, kEmpty);
+
+    EXPECT_EQ(result.outcome, PINResultOutcome::Unsupported);
+    EXPECT_EQ(countWith(rig.card->log, 0x20), 0u);
+    EXPECT_EQ(countWith(rig.card->log, 0x2C), 0u);
+    EXPECT_EQ(rig.card->pin(kUnblockingPinRef).usesLeft, 30);
+
+    // The card layer on its own refuses it before anything is sent.
+    CardLayerRig layer;
+    pkcs15::PKCS15Card card(layer.channel);
+    EXPECT_THROW(card.unblockAfterVerify(signaturePinRecord(), kInSignatureDf, unblockingPinRecord(), Bytes{0x50, 0x15},
+                                         kUnblockingValue.view(), "", 0x03),
+                 std::invalid_argument);
+    EXPECT_TRUE(layer.card.log.empty());
+}
+
 TEST(Pkcs15UnblockAfterVerify, CardLayerSendsNothingForAnEmptyCode)
 {
     CardLayerRig rig;
     pkcs15::PKCS15Card card(rig.channel);
 
-    EXPECT_THROW(card.unblockAfterVerify(signaturePinRecord(), kInSignatureDf, unblockingPinRecord(), "", "", 0x03),
-                 std::invalid_argument);
+    EXPECT_THROW(
+        card.unblockAfterVerify(signaturePinRecord(), kInSignatureDf, unblockingPinRecord(), kInRoot, "", "", 0x03),
+        std::invalid_argument);
 
     EXPECT_TRUE(rig.card.log.empty());
 }
@@ -1747,7 +1822,7 @@ TEST(Pkcs15UnblockAfterVerify, CardLayerPresentsNothingWhereTheDfDoesNotSelect)
     pkcs15::PKCS15Card card(rig.channel);
     const Bytes noSuchDf = {0x12, 0x34};
 
-    const auto result = card.unblockAfterVerify(signaturePinRecord(), noSuchDf, unblockingPinRecord(),
+    const auto result = card.unblockAfterVerify(signaturePinRecord(), noSuchDf, unblockingPinRecord(), kInRoot,
                                                 kUnblockingValue.view(), "", 0x03);
 
     EXPECT_FALSE(result.success);

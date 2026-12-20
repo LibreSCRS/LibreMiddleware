@@ -38,6 +38,13 @@
 //     same. SKIPs when the opensc plugin does not serve the card. Which
 //     OpenSC driver takes the card is OpenSC's decision and follows its
 //     configuration (OPENSC_CONF), which this test neither sets nor reads.
+//   * opensc-parity — a card on which the opensc plugin reads the state from
+//     the card's own objects and runs the steps itself: for every PIN both
+//     plugins publish, the state, the counters, the lengths and the offers
+//     must be the same, and for every key both name, whether it waits for its
+//     activation and can be activated. Every difference is a failure; the
+//     kind, and the access number only the pkcs15 plugin lists, are not
+//     compared. SKIPs as both-plugins-agree does.
 // Optional: LIBRESCRS_TEST_READER (exact reader name; default: every reader).
 //
 // The judges are plain functions over what was read, so the suite
@@ -65,6 +72,7 @@
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -108,6 +116,7 @@ constexpr std::string_view kModeVariable = "LIBRESCRS_HW_CARD_STATE";
 constexpr std::string_view kModeTransport = "transport-pin-and-deactivated-key";
 constexpr std::string_view kModeRecords = "records-only";
 constexpr std::string_view kModeAgree = "both-plugins-agree";
+constexpr std::string_view kModeParity = "opensc-parity";
 
 // The plugins read, in this order. The first is the one the transport mode
 // judges.
@@ -433,6 +442,71 @@ Agreement judgeAgreement(const Reading& judged, const Reading& other)
             out.findings.push_back(key + "is offered an operation by one plugin only");
         if ((a.protection == KeyProtection::Unknown) != (b.protection == KeyProtection::Unknown))
             out.findings.push_back(key + "has an unknown protection through one plugin only");
+    }
+    return out;
+}
+
+// What the pkcs15 plugin (@p judged) and the opensc plugin (@p other) publish
+// for one card on the row where the opensc plugin reads state from the
+// card's own objects and runs the steps itself: for every PIN both publish,
+// every field the two derive from the card the same way -- the state, the
+// counters, the lengths and the offers --, and for every key both name
+// whether it waits for its activation and can be activated. The kind is the
+// plugin's own; a PIN only one of them publishes, the access number of the
+// pkcs15 plugin among them, is not compared.
+Findings judgeParity(const Reading& judged, const Reading& other)
+{
+    Findings out;
+    const auto through = [](const std::string& a, const std::string& b) {
+        return a + " through " + std::string{kJudgedPlugin} + " and " + b + " through " + std::string{kOtherPlugin};
+    };
+    const auto flag = [](bool value) { return std::string{value ? "1" : "0"}; };
+    for (const auto& a : judged.pinsFirst) {
+        const PinStatusEntry* b = pinById(other.pinsFirst, a.id);
+        if (b == nullptr)
+            continue;
+        const std::string pin = "PIN " + text(a.id) + ": ";
+        const auto differs = [&](std::string_view field, const std::string& mine, const std::string& theirs) {
+            if (mine != theirs)
+                out.push_back(pin + std::string{field} + " is " + through(mine, theirs));
+        };
+        differs("state", std::string{text(a.state)}, std::string{text(b->state)});
+        differs("retriesLeft", text(a.retriesLeft), text(b->retriesLeft));
+        differs("retriesMax", text(a.retriesMax), text(b->retriesMax));
+        differs("usesLeft", text(a.usesLeft), text(b->usesLeft));
+        differs("usesMax", text(a.usesMax), text(b->usesMax));
+        differs("unblocksLeft", text(a.unblocksLeft), text(b->unblocksLeft));
+        differs("minLength", text(a.minLength), text(b->minLength));
+        differs("maxLength", text(a.maxLength), text(b->maxLength));
+        differs("canChange", flag(a.canChange), flag(b->canChange));
+        differs("activatable", flag(a.activatable), flag(b->activatable));
+        differs("unblockable", flag(a.unblockable), flag(b->unblockable));
+        differs("unblockedBy", text(a.unblockedBy), text(b->unblockedBy));
+        differs("unblockStyle", std::string{text(a.unblockStyle)}, std::string{text(b->unblockStyle)});
+        differs("recovery", std::string{text(a.recovery)}, std::string{text(b->recovery)});
+    }
+    // A key is matched by its identity; the n-th key under one identity in
+    // one list with the n-th under it in the other.
+    for (std::size_t i = 0; i < judged.keysFirst.size(); ++i) {
+        const auto& a = judged.keysFirst[i];
+        const auto nth = std::count_if(judged.keysFirst.begin(), judged.keysFirst.begin() + static_cast<long>(i),
+                                       [&a](const KeyData& k) { return k.id == a.id; });
+        const KeyData* b = nullptr;
+        long seen = 0;
+        for (const auto& k : other.keysFirst) {
+            if (k.id == a.id && seen++ == nth) {
+                b = &k;
+                break;
+            }
+        }
+        if (b == nullptr)
+            continue;
+        const std::string key = "key[" + std::to_string(i) + "] ";
+        if (a.activationPending != b->activationPending)
+            out.push_back(key + "activationPending is " +
+                          through(flag(a.activationPending), flag(b->activationPending)));
+        if (a.activatable != b->activatable)
+            out.push_back(key + "activatable is " + through(flag(a.activatable), flag(b->activatable)));
     }
     return out;
 }
@@ -785,6 +859,48 @@ TEST_F(CardStateHw, BothPluginsAgree)
     GTEST_SKIP() << "the OpenSC plugin did not claim the card";
 }
 
+TEST_F(CardStateHw, OpenscParity)
+{
+    requireMode(kModeParity);
+    if (IsSkipped())
+        return;
+    struct Pair
+    {
+        std::optional<Reading> judged;
+        std::optional<Reading> other;
+    };
+    std::map<std::string, Pair> cards;
+    const Walk walk = forEachClaim([&](const Claim& claim, const Reading& r) {
+        (claim.pluginId == kJudgedPlugin ? cards[claim.reader].judged : cards[claim.reader].other) = r;
+    });
+    if (HasFailure())
+        return;
+    if (!walk.asksSecret.empty())
+        GTEST_SKIP() << asksSecretReason(walk);
+    if (!walk.busy.empty())
+        GTEST_SKIP() << busyReason(walk);
+    if (walk.read == 0)
+        GTEST_SKIP() << "no reader holds a card that the pkcs15 or the opensc plugin serves";
+
+    std::size_t compared = 0;
+    for (const auto& [reader, pair] : cards) {
+        if (!pair.judged || !pair.other)
+            continue;
+        ++compared;
+        SCOPED_TRACE("reader=" + reader + " parity");
+        const Findings findings = judgeParity(*pair.judged, *pair.other);
+        std::cout << "[card-state] reader=\"" << reader << "\" parity differences=" << findings.size() << "\n";
+        report(findings);
+        // A parity about nothing is not one.
+        EXPECT_GT(judgeAgreement(*pair.judged, *pair.other).pins, 0U) << "the two plugins publish no PIN in common";
+    }
+    if (compared != 0)
+        return;
+    if (!walk.judgedPlugin)
+        GTEST_SKIP() << "the pkcs15 plugin did not claim the card";
+    GTEST_SKIP() << "the OpenSC plugin did not claim the card";
+}
+
 TEST(CardStateJudge, TransportCardHolds)
 {
     const Reading r = transportCard();
@@ -1007,4 +1123,68 @@ TEST(CardStateJudge, WhatOnePluginLeavesOutIsNotCompared)
     EXPECT_TRUE(nothing.findings.empty());
     EXPECT_EQ(nothing.pins, 0U);
     EXPECT_EQ(nothing.keys, 0U);
+}
+
+// The parity judge, without a card: two equal readings agree, and each field
+// it compares, changed alone, is one finding that names it.
+TEST(CardStateParityJudge, EachFieldItComparesIsOneFinding)
+{
+    const TwoDescriptions same{transportCard(), transportCard()};
+    EXPECT_TRUE(judgeParity(same.judged, same.other).empty());
+
+    struct Change
+    {
+        std::string_view field;
+        std::function<void(PinStatusEntry&)> apply;
+    };
+    const std::vector<Change> pinChanges{
+        {"state", [](PinStatusEntry& p) { p.state = PinState::Operational; }},
+        {"retriesLeft", [](PinStatusEntry& p) { p.retriesLeft = 2; }},
+        {"retriesMax", [](PinStatusEntry& p) { p.retriesMax = 5; }},
+        {"usesLeft", [](PinStatusEntry& p) { p.usesLeft = 7; }},
+        {"usesMax", [](PinStatusEntry& p) { p.usesMax = 7; }},
+        {"unblocksLeft", [](PinStatusEntry& p) { p.unblocksLeft = 19; }},
+        {"minLength", [](PinStatusEntry& p) { p.minLength = 4; }},
+        {"maxLength", [](PinStatusEntry& p) { p.maxLength = 12; }},
+        {"canChange", [](PinStatusEntry& p) { p.canChange = !p.canChange; }},
+        {"activatable", [](PinStatusEntry& p) { p.activatable = !p.activatable; }},
+        {"unblockable", [](PinStatusEntry& p) { p.unblockable = !p.unblockable; }},
+        {"unblockedBy", [](PinStatusEntry& p) { p.unblockedBy = userPin(); }},
+        {"unblockStyle", [](PinStatusEntry& p) { p.unblockStyle = UnblockStyle::SetsNewPin; }},
+        {"recovery", [](PinStatusEntry& p) { p.recovery = PinRecovery::IssuerProcess; }},
+    };
+    for (const auto& change : pinChanges) {
+        SCOPED_TRACE(std::string{change.field});
+        Reading other = transportCard();
+        change.apply(other.pinsFirst[0]);
+        const auto findings = judgeParity(transportCard(), other);
+        ASSERT_EQ(findings.size(), 1U);
+        EXPECT_TRUE(mentions(findings, change.field)) << findings.front();
+    }
+
+    const std::vector<std::pair<std::string_view, std::function<void(KeyData&)>>> keyChanges{
+        {"activationPending", [](KeyData& k) { k.activationPending = !k.activationPending; }},
+        {"activatable", [](KeyData& k) { k.activatable = !k.activatable; }},
+    };
+    for (const auto& [field, apply] : keyChanges) {
+        SCOPED_TRACE(std::string{field});
+        Reading other = transportCard();
+        apply(other.keysFirst[1]);
+        const auto findings = judgeParity(transportCard(), other);
+        ASSERT_EQ(findings.size(), 1U);
+        EXPECT_TRUE(mentions(findings, field)) << findings.front();
+    }
+}
+
+// The kind is each plugin's own, and the access number only the pkcs15
+// plugin publishes is no disagreement.
+TEST(CardStateParityJudge, TheKindAndTheAccessNumberAreNotCompared)
+{
+    Reading other = transportCard();
+    other.pinsFirst[0].kind = PinKind::UserPin;
+    EXPECT_TRUE(judgeParity(transportCard(), other).empty());
+
+    Reading judged = transportCard();
+    judged.pinsFirst.push_back(entry(PinId{0x02, PinScope::Global, {}}, PinKind::Can, PinState::Operational, 10));
+    EXPECT_TRUE(judgeParity(judged, transportCard()).empty());
 }

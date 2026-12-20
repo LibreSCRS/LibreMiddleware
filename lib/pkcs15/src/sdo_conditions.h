@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #pragma once
+#include "auth_state_search.h"
 #include "pkcs15_types.h"
 
 #include <cstddef>
@@ -24,9 +25,10 @@ struct ResolvedCondition
     };
     std::vector<Grant> pins;          ///< Holder PINs that satisfy it, with the mode in which they do.
     bool otherAuthentication = false; ///< A non-PIN authentication also satisfies it.
-    /// A user authentication that satisfies it was named by no PIN that was read: `pins` is then not every
-    /// holder PIN that satisfies the condition, and "nobody else does" must not be concluded from it.
-    /// Always false unless `kind` is `Resolved` through the references of an authentication-state object.
+    /// A user authentication that satisfies it was named by no PIN that was read, or the search for an object
+    /// defining it did not cover the DF (@ref resolveFromSearch): `pins` is then not every holder PIN that
+    /// satisfies the condition, and "nobody else does" must not be concluded from it. Always false unless `kind`
+    /// is `Resolved`.
     bool unreadReference = false;
 };
 
@@ -54,6 +56,50 @@ struct ResolvedCondition
 [[nodiscard]] ResolvedCondition resolveCondition(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
                                                  std::span<const ::pkcs15::SdoObject> pins,
                                                  std::span<const ::pkcs15::SdoObject> authStates);
+
+/// Whether @p orf can name a security data object: it goes into the query's tag as one byte, and only 01..7F fit.
+[[nodiscard]] constexpr bool isObjectNumber(std::uint8_t orf) noexcept
+{
+    return orf >= 0x01 && orf <= 0x7F;
+}
+
+/// Where the rule of an object carries a condition: who may change a PIN's value, who may reset its tries, and
+/// who may activate a key.
+inline constexpr std::size_t kPinChangeCondition = 1;
+inline constexpr std::size_t kPinUnblockCondition = 2;
+inline constexpr std::size_t kKeyActivationCondition = 11;
+
+/// Whether @p condition names an identifier an object may define: always, never and the values that are no
+/// identifier need no object.
+[[nodiscard]] constexpr bool namesIdentifier(std::uint8_t condition) noexcept
+{
+    const auto authId = static_cast<std::uint8_t>(condition & 0x7F);
+    return condition != 0xFF && authId != 0x00 && authId < 0x7D;
+}
+
+/// The questions for the authentication-state objects the conditions of @p pins and @p keys name, in their order:
+/// for each PIN the change and the unblock condition, for each key its activation condition, where the rule
+/// carries it and it names an identifier. A question is the object's DF and the identifier. A PIN whose usage
+/// part was not read brings none. Sends nothing; the same question may come more than once.
+[[nodiscard]] std::vector<AuthStateQuestion> authStateQuestions(std::span<const ::pkcs15::SdoObject* const> pins,
+                                                                std::span<const ::pkcs15::SdoObject* const> keys);
+
+/// Whether @p object is the authentication-state object that defines @p authId.
+[[nodiscard]] constexpr bool definesAuthState(const ::pkcs15::SdoObject& object, std::uint8_t authId) noexcept
+{
+    return object.type == ::pkcs15::kSdoTypeAuthState && object.authId == authId;
+}
+
+/// @ref resolveCondition for @p condition of an object in @p objectDf, after the search for the object that
+/// defines the identifier it names came to @p outcome (nullptr: the question was not asked). A condition that
+/// names no identifier needs no search. `Found` resolves with the object found, `Absent` with none; a search that
+/// did not come to an end, or did not run, says nothing of the card and leaves the condition `Unresolved`: only a
+/// search that asked everywhere may be read as "no object defines it". `OwnNumberOnly` resolves with none, as
+/// far as the PINs grant directly, and a `Resolved` result then carries `unreadReference`: the rest of the DF was
+/// not asked, so another authentication may satisfy the condition too. Sends nothing.
+[[nodiscard]] ResolvedCondition resolveFromSearch(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
+                                                  std::span<const ::pkcs15::SdoObject> pins,
+                                                  const ::pkcs15::SdoSearchOutcome* outcome);
 
 /// What the card said to a GET DATA for the control parameters of one object.
 struct SdoAnswer

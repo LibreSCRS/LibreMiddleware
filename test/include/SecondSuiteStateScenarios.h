@@ -101,6 +101,77 @@ inline const LibreSCRS::Plugin::PinId kScenarioUnblockingCode{0x93, LibreSCRS::P
 inline const std::vector<std::uint8_t> kScenarioSignatureKey{0x46};
 inline const std::vector<std::uint8_t> kScenarioApplicationKey{0x47};
 
+// ── the cards of the search for authentication states ───────────────────────
+//
+// The measured card with certificates, changed in one condition or one
+// object each, for the cases that tell what a search that asks only each
+// condition's own number may conclude.
+
+/// The user PIN's change condition names the PIN's own identifier, the
+/// number its object holds in the root: asking that number finds the PIN.
+inline ScriptedSdoCard cardWhoseUserPinChangeNamesItsOwnNumber()
+{
+    ScriptedSdoCard card = secondSuiteCardWithCertificates();
+    card.setAcl(ScriptedSdoCard::kMf, 0x06, {0x00, 0x06, 0x13, 0x00, 0x0C});
+    return card;
+}
+
+/// The signature PIN's change condition names the unblocking code's
+/// identifier, which no object of the signature DF defines: only the other
+/// PIN is granted the change.
+inline ScriptedSdoCard cardWhoseSignaturePinChangeNamesTheUnblockingCode()
+{
+    ScriptedSdoCard card = secondSuiteCardWithCertificates();
+    card.setAcl(0x0DF5, 0x12, {0x00, 0x03, 0x29, 0x00, 0x05, 0x05, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x05});
+    return card;
+}
+
+/// The signature PIN's unblock condition names the unblocking code's
+/// identifier, which no object of the signature DF defines.
+inline ScriptedSdoCard cardWhoseSignaturePinUnblockNamesTheUnblockingCode()
+{
+    ScriptedSdoCard card = secondSuiteCardWithCertificates();
+    card.setAcl(0x0DF5, 0x12, {0x00, 0x2C, 0x03, 0x00, 0x05, 0x05, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x05});
+    return card;
+}
+
+/// The authentication state that defines 29 held under the number 2C of the
+/// signature DF instead of its own: the answer for 2C is the object 29 is
+/// looked for by.
+inline ScriptedSdoCard cardWhoseStateOf29IsHeldUnder2C()
+{
+    ScriptedSdoCard card = secondSuiteCardWithCertificates();
+    ScriptedSdoCard::Object moved = card.object(0x0DF5, 0x29);
+    moved.orf = 0x2C;
+    card.objects[0x0DF5].erase(0x29);
+    card.objects[0x0DF5][0x2C] = moved;
+    return card;
+}
+
+/// What a rig answers in the card's place so that the control part of the
+/// object @p object of the DF @p df is refused with @p statusWord: the same
+/// number in another DF is answered by the card. @p card is the card the rig
+/// answers from, read for its current DF; every refusal given is counted in
+/// @p answered.
+inline std::function<
+    std::optional<LibreSCRS::SmartCard::Internal::APDUResponse>(const LibreSCRS::SmartCard::Internal::APDUCommand&)>
+controlPartRefusedIn(const ScriptedSdoCard* card, std::uint16_t df, std::uint8_t object, std::uint16_t statusWord,
+                     std::shared_ptr<std::size_t> answered)
+{
+    return [=](const LibreSCRS::SmartCard::Internal::APDUCommand& cmd)
+               -> std::optional<LibreSCRS::SmartCard::Internal::APDUResponse> {
+        const auto& q = cmd.data;
+        const bool controlQuery = cmd.ins == 0xCB && cmd.p1 == 0x3F && cmd.p2 == 0xFF && q.size() == 10 &&
+                                  q[0] == 0x4D && q[4] == 0xBF && q[8] == 0x62;
+        if (!controlQuery || q[6] != object || card->currentDf() != df)
+            return std::nullopt;
+        if (answered)
+            ++*answered;
+        return LibreSCRS::SmartCard::Internal::APDUResponse{
+            {}, static_cast<std::uint8_t>(statusWord >> 8), static_cast<std::uint8_t>(statusWord)};
+    };
+}
+
 /// What both plugins publish for one PIN.
 struct PinExpectation
 {
@@ -110,11 +181,6 @@ struct PinExpectation
     LibreSCRS::Plugin::PinState state = LibreSCRS::Plugin::PinState::Unknown;
     std::optional<int> retriesLeft;
     std::optional<int> retriesMax;
-    /// False for the one state in which the two plugins publish different
-    /// counters under the same state: a PIN whose uses ran out. One plugin
-    /// reports the tries the card still counts, the other reports none left;
-    /// both report it blocked.
-    bool retriesLeftIsTheSame = true;
 };
 
 /// What both plugins publish for one key.
@@ -200,7 +266,7 @@ inline const std::vector<StateScenario>& secondSuiteStateScenarios()
     using Pins = std::vector<PinExpectation>;
     using Keys = std::vector<KeyExpectation>;
     constexpr std::uint8_t userPin = 0x86, signaturePin = 0x92;
-    constexpr std::uint8_t userPinObject = 0x06;
+    constexpr std::uint8_t userPinObject = 0x06, unblockingCodeObject = 0x13;
 
     // The card as it was read: the signature PIN in transport mode, its key deactivated.
     const PinExpectation user{kScenarioUserPin, true, PinState::Operational, 3, 3};
@@ -268,7 +334,7 @@ inline const std::vector<StateScenario>& secondSuiteStateScenarios()
         {"TheUnblockingCodeWithoutUses",
          [](ScriptedSdoCard& card) { card.exhaustPukUses(); },
          {},
-         Pins{user, signature, {kScenarioUnblockingCode, true, PinState::Blocked, {}, 5, false}},
+         Pins{user, signature, {kScenarioUnblockingCode, true, PinState::Blocked, 5, 5}},
          Keys{signatureKey, applicationKey}},
         // The control part of the signature PIN names no tries left; its usage part says transport mode.
         {"NoTriesCounterAndTransportMode",
@@ -286,6 +352,12 @@ inline const std::vector<StateScenario>& secondSuiteStateScenarios()
         {"NoTriesLeftAndTheUsagePartRefused", [](ScriptedSdoCard& card) { card.blockPin(userPin); },
          UsageRefusal{userPinObject, 0x6982},
          Pins{{kScenarioUserPin, true, PinState::Blocked, 0, 3}, signature, unblocking},
+         Keys{signatureKey, applicationKey}},
+        // The unblocking code has no uses left, and the card refuses the query for its usage part: its tries
+        // are the card's count all the same.
+        {"NoUsesLeftAndTheUsagePartRefused", [](ScriptedSdoCard& card) { card.exhaustPukUses(); },
+         UsageRefusal{unblockingCodeObject, 0x6982},
+         Pins{user, signature, {kScenarioUnblockingCode, true, PinState::Blocked, 5, 5}},
          Keys{signatureKey, applicationKey}},
     };
     return scenarios;
@@ -305,9 +377,7 @@ inline void expectPinsOf(const StateScenario& scenario, const std::vector<LibreS
         ASSERT_NE(at, entries.end()) << "the PIN is not listed";
         EXPECT_EQ(std::count_if(entries.begin(), entries.end(), named), 1) << "the id names more than one entry";
         EXPECT_EQ(at->state, expected.state);
-        if (expected.retriesLeftIsTheSame) {
-            EXPECT_EQ(at->retriesLeft, expected.retriesLeft);
-        }
+        EXPECT_EQ(at->retriesLeft, expected.retriesLeft);
         EXPECT_EQ(at->retriesMax, expected.retriesMax);
     }
 }

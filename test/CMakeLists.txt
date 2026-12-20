@@ -808,13 +808,21 @@ target_include_directories(SdoConditionTests PRIVATE
 target_compile_definitions(SdoConditionTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
 gtest_discover_tests(SdoConditionTests)
 
+# The first phase of the search for authentication-state objects, over a card
+# answered by the test: pure functions of the pkcs15 library.
+add_executable(AuthStateSearchTests AuthStateSearchTests.cpp)
+target_link_libraries(AuthStateSearchTests GTest::gtest_main PKCS15)
+target_include_directories(AuthStateSearchTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
+)
+target_compile_definitions(AuthStateSearchTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+gtest_discover_tests(AuthStateSearchTests)
+
 # What the card says about one PIN — a pure function over objects already read
 # and conditions already resolved, no card I/O. The function lives in the
-# pkcs15 plugin; its source is compiled into the test (it has no polymorphic
-# type, so a second copy of the object carries no type information).
+# pkcs15 library, which both card plugins link.
 add_executable(PinCardFactsTests
     PinCardFactsTests.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15-plugin/src/pin_card_facts.cpp
 )
 target_link_libraries(PinCardFactsTests PRIVATE
     GTest::gtest_main
@@ -824,7 +832,6 @@ target_link_libraries(PinCardFactsTests PRIVATE
 )
 target_include_directories(PinCardFactsTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
-    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15-plugin/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/plugin/src
 )
@@ -1045,7 +1052,7 @@ gtest_discover_tests(CardStateHwTest
     PROPERTIES LABELS "HARDWARE"
 )
 gtest_discover_tests(CardStateHwTest
-    TEST_FILTER "CardStateJudge.*"
+    TEST_FILTER "CardStateJudge.*:CardStateParityJudge.*"
 )
 
 # Operations on a real card that present a PIN or an unblocking code, some of
@@ -1083,6 +1090,10 @@ target_include_directories(CardStateConsentHwTest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 add_dependencies(CardStateConsentHwTest pkcs15-plugin)
+if(LIBRESCRS_VENDOR_OPENSC)
+    # LIBRESCRS_TEST_PLUGIN=opensc runs the steps through the opensc plugin.
+    add_dependencies(CardStateConsentHwTest opensc-plugin)
+endif()
 gtest_discover_tests(CardStateConsentHwTest
     PROPERTIES LABELS "HARDWARE"
 )
@@ -1945,6 +1956,7 @@ endif()
 if(LIBRESCRS_VENDOR_OPENSC)
     add_executable(OpenscChannelLifecycleTests
         OpenscChannelLifecycleTests.cpp
+        opensc_sm_mode.cpp
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src/opensc_card_plugin.cpp
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src/opensc_reader_bridge.cpp
     )
@@ -2234,6 +2246,39 @@ target_compile_definitions(Pkcs15SecondSuiteScenarioTests PRIVATE
 )
 add_dependencies(Pkcs15SecondSuiteScenarioTests pkcs15-plugin)
 gtest_discover_tests(Pkcs15SecondSuiteScenarioTests)
+
+# What the opensc and the pkcs15 plugin publish for one card of the second
+# applet suite, each over the same scripted card (no hardware): both plugin
+# .so files through the registry.
+if(LIBRESCRS_VENDOR_OPENSC)
+    add_executable(OpenscPkcs15ParityTests OpenscPkcs15ParityTests.cpp)
+    target_link_libraries(OpenscPkcs15ParityTests PRIVATE
+        GTest::gtest_main
+        CardPlugin_Impl
+        PKCS15
+        LibreSCRS_SmartCard
+        LibreSCRS_SmartCard_TestHelpers
+        # arms a seam of the session's connection: a test copy of the class
+        LibreSCRS_SmartCard_RawDiagnostic
+        SmartCard_Impl
+        OpenSSL_Crypto
+        Threads::Threads
+    )
+    target_include_directories(OpenscPkcs15ParityTests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/pkcs15/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/../lib/SecureChannel/include
+        ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_definitions(OpenscPkcs15ParityTests PRIVATE
+        PLUGIN_DIR="${LIBREMIDDLEWARE_PLUGIN_OUTPUT_DIR}"
+        LIBRESCRS_INTERNAL_BUILD
+    )
+    add_dependencies(OpenscPkcs15ParityTests pkcs15-plugin opensc-plugin)
+    gtest_discover_tests(OpenscPkcs15ParityTests)
+endif()
 
 # An empty secret handed to the pkcs15 plugin (no hardware): every entry
 # point that takes a secret refuses it before anything reaches the card,

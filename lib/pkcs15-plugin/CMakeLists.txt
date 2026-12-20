@@ -4,7 +4,6 @@
 librescrs_add_plugin(pkcs15-plugin
     MANIFEST ${CMAKE_CURRENT_SOURCE_DIR}/manifest.json
     SOURCES  src/pkcs15_card_plugin.cpp
-             src/pin_card_facts.cpp
     INCLUDE_DIRS
         ${PROJECT_SOURCE_DIR}/lib/pkcs15/src
         ${PROJECT_SOURCE_DIR}/lib/smartcard/src

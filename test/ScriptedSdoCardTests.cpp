@@ -13,6 +13,7 @@
 #include <apdu.h>
 #include <pcsc_connection.h>
 
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -44,6 +45,9 @@ constexpr std::uint16_t kSignatureDf = 0x0DF5;
 constexpr std::uint8_t kUserPinRef = 0x86;
 constexpr std::uint8_t kSignaturePinRef = 0x92;
 constexpr std::uint8_t kPukRef = 0x93;
+// The unblocking code lives in the root: from a DF below it the card reaches it only under its global
+// reference, bit 8 clear (as measured).
+constexpr std::uint8_t kPukFromBelowTheRoot = 0x13;
 
 // A value no PIN of the card holds, of a length every PIN accepts.
 constexpr std::string_view kWrongValue = "999999";
@@ -375,6 +379,47 @@ TEST(ScriptedSdoCard, VerifyWithoutDataReportsTheStateAndCostsNothing)
     EXPECT_EQ(card.pin(kUserPinRef).retriesLeft, 0);
 }
 
+// Inferred from a control on the card, not measured per ask: one VERIFY with
+// the unblocking code and three asks without data, two of them answered
+// 9000, cost three uses. The fake takes the conservative reading: an ask
+// answered 9000 on an object that counts uses spends one. An ask answered
+// 63Cx spends nothing, as measured.
+TEST(ScriptedSdoCard, AStatusAskAnsweredAsGrantedSpendsAUseOfACountedPin)
+{
+    auto card = measuredShapeBCard();
+    card.statusAsks.expected = true;
+    enter(card, kMf);
+    ASSERT_EQ(send(card, verifyStatus(kPukRef)), 0x63C5);
+    ASSERT_EQ(card.pin(kPukRef).usesLeft, 30);
+
+    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(card.pin(kPukRef).usesLeft, 29);
+    EXPECT_EQ(send(card, verifyStatus(kPukRef)), 0x9000);
+    EXPECT_EQ(card.pin(kPukRef).usesLeft, 28);
+    EXPECT_EQ(card.statusAsks.spent, std::vector<std::uint8_t>{kPukRef});
+
+    // A PIN that counts no uses spends nothing on the same ask.
+    ASSERT_EQ(send(card, verify(kUserPinRef, kUserPin)), 0x9000);
+    ASSERT_FALSE(card.pin(kUserPinRef).usesLeft.has_value());
+    EXPECT_EQ(send(card, verifyStatus(kUserPinRef)), 0x9000);
+    EXPECT_EQ(card.statusAsks.spent, std::vector<std::uint8_t>{kPukRef});
+}
+
+// A card that spent a use on a status ask, in a test that did not say it
+// would, fails that test when it goes: every test over this card checks
+// that no path asks a counted PIN while it may be granted.
+TEST(ScriptedSdoCard, AnUnannouncedSpendingStatusAskFailsTheTest)
+{
+    EXPECT_NONFATAL_FAILURE(
+        {
+            auto card = measuredShapeBCard();
+            enter(card, kMf);
+            (void)send(card, verify(kPukRef, kPuk));
+            (void)send(card, verifyStatus(kPukRef));
+        },
+        "status ask");
+}
+
 TEST(ScriptedSdoCard, WrongVerifyCostsATryAndTheLastOneBlocks)
 {
     auto card = measuredShapeBCard();
@@ -457,9 +502,10 @@ TEST(ScriptedSdoCard, ConditionIsMetByAnIdentifierAcquiredInScope)
     EXPECT_FALSE(card.satisfied(0x86, kApplicationDf));
     EXPECT_TRUE(card.satisfied(0x86, kMf));
 
-    // Acquired below: not met for an object of the root or of a sibling DF.
+    // Acquired below, under the global reference that reaches the PIN of the
+    // root from there: not met for an object of the root or of a sibling DF.
     ASSERT_EQ(send(card, selectApplication()), 0x9000);
-    ASSERT_EQ(send(card, verify(kUserPinRef, kUserPin)), 0x9000);
+    ASSERT_EQ(send(card, verify(0x06, kUserPin)), 0x9000);
     EXPECT_TRUE(card.satisfied(0x06, kApplicationDf));
     EXPECT_FALSE(card.satisfied(0x06, kMf));
     EXPECT_FALSE(card.satisfied(0x06, kSignatureDf));
@@ -489,7 +535,7 @@ TEST(ScriptedSdoCard, AuthenticationStateIsMetByAnyOfItsReferences)
     // unblocking code.
     EXPECT_FALSE(card.satisfied(0x29, kSignatureDf));
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
     EXPECT_TRUE(card.satisfied(0x29, kSignatureDf));
     // 2C is the signature PIN alone: the unblocking code does not meet it.
     EXPECT_FALSE(card.satisfied(0x2C, kSignatureDf));
@@ -538,7 +584,7 @@ TEST(ScriptedSdoCard, AuthenticationStateWithAPreconditionNeedsIt)
 {
     auto card = measuredShapeBCard();
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
     ASSERT_TRUE(card.satisfied(0x29, kSignatureDf));
 
     // Something required first that nobody holds.
@@ -558,7 +604,7 @@ TEST(ScriptedSdoCard, RemovedAuthenticationStateLeavesItsConditionUnmet)
     auto card = measuredShapeBCard();
     card.removeAuthState(kSignatureDf, 0x29);
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
 
     EXPECT_FALSE(card.satisfied(0x29, kSignatureDf));
     EXPECT_EQ(send(card, controlQuery(0x29)), 0x6A88);
@@ -676,6 +722,25 @@ TEST(ScriptedSdoCard, ChangeInAFormTheCardDoesNotKnowIsRefused)
 // RESET RETRY COUNTER.
 // ---------------------------------------------------------------------------
 
+// Measured on the card: a reset of a PIN whose tries are all left is
+// accepted, spends the use of the unblocking code, and leaves the count of
+// unblocks as it was.
+TEST(ScriptedSdoCard, ResetOverFullTriesSpendsNoUnblock)
+{
+    auto card = measuredShapeBCard();
+    enter(card, kSignatureDf);
+    ASSERT_EQ(card.pin(kSignaturePinRef).retriesLeft, 3);
+
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
+    EXPECT_EQ(send(card, reset(0x03, kSignaturePinRef)), 0x9000);
+
+    EXPECT_EQ(card.pin(kSignaturePinRef).retriesLeft, 3);
+    EXPECT_EQ(card.pin(kSignaturePinRef).unblocksLeft, 20);
+    EXPECT_EQ(card.pin(kPukRef).usesLeft, 29);
+}
+
+// Not measured: that a reset which gives tries back spends one unblock. The
+// fake keeps the count the card documents until it is.
 TEST(ScriptedSdoCard, ResetWithTheUnblockRightRestoresTheTriesAndSpendsOneUnblock)
 {
     auto card = measuredShapeBCard();
@@ -687,7 +752,7 @@ TEST(ScriptedSdoCard, ResetWithTheUnblockRightRestoresTheTriesAndSpendsOneUnbloc
     EXPECT_EQ(card.pin(kSignaturePinRef).retriesLeft, 0);
     EXPECT_EQ(card.pin(kSignaturePinRef).unblocksLeft, 20);
 
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
     EXPECT_EQ(send(card, reset(0x03, kSignaturePinRef)), 0x9000);
     EXPECT_EQ(card.pin(kSignaturePinRef).retriesLeft, 3);
     EXPECT_EQ(card.pin(kSignaturePinRef).unblocksLeft, 19);
@@ -701,7 +766,7 @@ TEST(ScriptedSdoCard, ResetWithANewValueNeedsTheChangeRightToo)
     auto card = measuredShapeBCard();
     card.blockPin(kSignaturePinRef);
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
 
     // The unblocking code meets the unblock condition and not the change one.
     EXPECT_EQ(send(card, reset(0x02, kSignaturePinRef, bytes(kNewValue))), ScriptedSdoCard::kChangeRightMissing);
@@ -716,10 +781,11 @@ TEST(ScriptedSdoCard, ResetWithANewValueNeedsTheChangeRightToo)
 
     // With a change condition the unblocking code meets, the value is set.
     card.setAcl(kSignatureDf, 0x12, {0x00, 0x29, 0x29, 0x00, 0x05, 0x05, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x05});
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
     EXPECT_EQ(send(card, reset(0x02, kSignaturePinRef, bytes(kNewValue))), 0x9000);
     EXPECT_EQ(card.pin(kSignaturePinRef).value, bytes(kNewValue));
     EXPECT_EQ(card.pin(kSignaturePinRef).retriesLeft, 3);
+    // Not measured: the fake's count for a reset that gives tries back.
     EXPECT_EQ(card.pin(kSignaturePinRef).unblocksLeft, 19);
 }
 
@@ -728,7 +794,7 @@ TEST(ScriptedSdoCard, ResetCarryingTheUnblockingCodeInItsDataIsNotUnderstood)
     auto card = measuredShapeBCard();
     card.blockPin(kSignaturePinRef);
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
 
     EXPECT_EQ(send(card, reset(0x00, kSignaturePinRef, bytes(kPuk) + bytes(kNewValue))), 0x6A86);
     EXPECT_EQ(send(card, reset(0x01, kSignaturePinRef, bytes(kPuk))), 0x6A86);
@@ -743,7 +809,7 @@ TEST(ScriptedSdoCard, ResetWithNoUnblockLeftIsRefused)
     card.blockPin(kSignaturePinRef);
     card.exhaustUnblocks(kSignaturePinRef);
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
 
     EXPECT_EQ(send(card, reset(0x03, kSignaturePinRef)), ScriptedSdoCard::kNoUnblockLeft);
     EXPECT_EQ(card.pin(kSignaturePinRef).retriesLeft, 0);
@@ -755,7 +821,7 @@ TEST(ScriptedSdoCard, ResetWithoutANewValueCarriesNoData)
     auto card = measuredShapeBCard();
     card.blockPin(kSignaturePinRef);
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
 
     EXPECT_EQ(send(card, reset(0x03, kSignaturePinRef, bytes(kNewValue))), 0x6700);
     EXPECT_EQ(send(card, reset(0x02, kSignaturePinRef)), 0x6700);
@@ -902,13 +968,19 @@ TEST(ScriptedSdoCard, VerifyThenReadOfAClosedObject)
     EXPECT_EQ(send(card, controlQuery(0x21)), 0x6982);
 }
 
+// From the signature DF the unblocking code is not found under its own
+// reference, and nothing is spent; under its global reference it is
+// presented, and what it grants is acquired there.
 TEST(ScriptedSdoCard, PukVerifiedFromAnotherDf)
 {
     auto card = measuredShapeBCard();
 
     EXPECT_EQ(send(card, select(kMf)), 0x9000);
     EXPECT_EQ(send(card, select(kSignatureDf)), 0x9000);
-    EXPECT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    EXPECT_EQ(send(card, verify(kPukRef, kPuk)), 0x6A88);
+    EXPECT_TRUE(card.acquired.empty());
+    EXPECT_EQ(card.pin(kPukRef).usesLeft, 30);
+    EXPECT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
 
     EXPECT_TRUE(holds(card, kSignatureDf, 0x03));
     EXPECT_EQ(card.acquired.size(), 1u);
@@ -1134,7 +1206,7 @@ TEST(ScriptedSdoCard, FailedPresentationTakesAwayWhatThePinHadGranted)
 {
     auto card = measuredShapeBCard();
     enter(card, kSignatureDf);
-    ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
     ASSERT_EQ(send(card, verify(kSignaturePinRef, kTransportValue)), 0x9000);
     ASSERT_EQ(card.acquired.size(), 2u);
 
@@ -1156,15 +1228,34 @@ TEST(ScriptedSdoCard, WrongVerifySpendsAUseToo)
     EXPECT_EQ(card.pin(kPukRef).usesLeft, 29);
 }
 
-TEST(ScriptedSdoCard, ReferenceThatDiffersFromTheDirectorysNamesNothing)
+// A reference with bit 8 set names a PIN of the current DF only; the same
+// reference with bit 8 clear names the PIN of the root, from any DF. The
+// answers to a status question measured on the card, from each DF.
+TEST(ScriptedSdoCard, ReferenceResolvesAsTheCardResolvesIt)
 {
     auto card = measuredShapeBCard();
+    struct Asked
+    {
+        std::uint8_t reference;
+        std::uint16_t sw;
+    };
+    const auto askAll = [&](std::initializer_list<Asked> asked) {
+        for (const auto& a : asked) {
+            SCOPED_TRACE(static_cast<unsigned>(a.reference));
+            EXPECT_EQ(send(card, verifyStatus(a.reference)), a.sw);
+        }
+    };
 
     enter(card, kMf);
-    // The same object identifier without the top bit, and with other bits.
-    EXPECT_EQ(send(card, verify(0x06, kUserPin)), 0x6A88);
+    askAll({{0x86, 0x63C3}, {0x06, 0x63C3}, {0x93, 0x63C5}, {0x13, 0x63C5}, {0x92, 0x6A88}, {0x12, 0x6A88}});
+    enter(card, kSignatureDf);
+    askAll({{0x86, 0x6A88}, {0x06, 0x63C3}, {0x93, 0x6A88}, {0x13, 0x63C5}, {0x92, 0x63C3}, {0x12, 0x6A88}});
+    ASSERT_EQ(send(card, selectApplication()), 0x9000);
+    askAll({{0x86, 0x6A88}, {0x06, 0x63C3}, {0x93, 0x6A88}, {0x13, 0x63C5}, {0x92, 0x6A88}, {0x12, 0x6A88}});
+
+    // A reference with other bits names nothing, nor do the commands under it.
+    enter(card, kMf);
     EXPECT_EQ(send(card, verify(0xC6, kUserPin)), 0x6A88);
-    EXPECT_EQ(send(card, verifyStatus(0x13)), 0x6A88);
     enter(card, kSignatureDf);
     EXPECT_EQ(send(card, verify(0x12, kTransportValue)), 0x6A88);
     EXPECT_EQ(send(card, change(0x01, 0x12, bytes(kNewValue))), 0x6A88);
@@ -1176,6 +1267,45 @@ TEST(ScriptedSdoCard, ReferenceThatDiffersFromTheDirectorysNamesNothing)
     EXPECT_TRUE(card.acquired.empty());
     EXPECT_EQ(card.pin(kUserPinRef).retriesLeft, 3);
     EXPECT_EQ(card.pin(kSignaturePinRef).retriesLeft, 3);
+}
+
+// A PIN whose own reference has bit 8 clear is found as one with it set:
+// under either form in its own DF, the root, and under the global form from
+// below it.
+// What the unblocking code grants in the signature DF, if nothing takes it
+// away, is seen only from there. The card is left in the application by file
+// identifiers, which in this fake clear nothing (the selection by name would
+// be the clear itself): asked from there, the surviving grant reads as a count
+// of tries all the same; asked in the signature DF, entered from the root, it
+// reads as verified. The question after a step that presents the code is
+// therefore asked there.
+TEST(ScriptedSdoCard, AGrantThatSurvivedIsSeenOnlyWhereItWasAcquired)
+{
+    auto card = measuredShapeBCard();
+    // The ask that finds the grant spends a use; this test is about that ask.
+    card.statusAsks.expected = true;
+    enter(card, kSignatureDf);
+    ASSERT_EQ(send(card, verify(kPukFromBelowTheRoot, kPuk)), 0x9000);
+
+    enter(card, kApplicationDf);
+    ASSERT_TRUE(holds(card, kSignatureDf, 0x03)) << "rig: leaving the DF took the grant away itself";
+    EXPECT_EQ(send(card, verifyStatus(kPukFromBelowTheRoot)), 0x63C5) << "asked from another DF";
+
+    enter(card, kSignatureDf);
+    EXPECT_EQ(send(card, verifyStatus(kPukFromBelowTheRoot)), 0x9000) << "asked where it was acquired";
+}
+
+TEST(ScriptedSdoCard, PinRecordedWithBit8ClearIsFound)
+{
+    auto card = measuredShapeBCard();
+    card.pin(kPukRef).reference = kPukFromBelowTheRoot;
+
+    enter(card, kMf);
+    EXPECT_EQ(send(card, verifyStatus(kPukFromBelowTheRoot)), 0x63C5);
+    EXPECT_EQ(send(card, verifyStatus(kPukRef)), 0x63C5);
+    enter(card, kSignatureDf);
+    EXPECT_EQ(send(card, verifyStatus(kPukFromBelowTheRoot)), 0x63C5);
+    EXPECT_EQ(send(card, verifyStatus(kPukRef)), 0x6A88);
 }
 
 TEST(ScriptedSdoCard, PinWithoutAnUnblockCountIsNeverUnblocked)

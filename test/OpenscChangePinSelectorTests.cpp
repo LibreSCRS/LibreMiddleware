@@ -142,12 +142,12 @@ sc_pkcs15_auth_info makeLocalAuthInfo(int reference, std::initializer_list<std::
 }
 
 /// Two-PIN fake card: "pin-1-label" (ref 0x01) and "pin-2-label" (ref
-/// 0x02), both PINs of the whole card. OpenSC gave it no application file.
+/// 0x03), both PINs of the whole card. OpenSC gave it no application file.
 struct TwoPinCard
 {
     sc_pkcs15_card_t p15card{};
     sc_pkcs15_auth_info firstInfo = makeAuthInfo(0x01, 3);
-    sc_pkcs15_auth_info secondInfo = makeAuthInfo(0x02, 3);
+    sc_pkcs15_auth_info secondInfo = makeAuthInfo(0x03, 3);
     sc_pkcs15_object first = makeAuthObject("pin-1-label", firstInfo);
     sc_pkcs15_object second = makeAuthObject("pin-2-label", secondInfo);
     sc_pkcs15_object* objs[2] = {&first, &second};
@@ -185,7 +185,7 @@ TEST(OpenscChangePinSelector, PinIdTargetsTheNamedObject)
     TwoPinCard card;
 
     driverLog = {};
-    const auto result = callChangePinOn(card.p15card, card.objs, 2, PinId{0x02, PinScope::Global, {}});
+    const auto result = callChangePinOn(card.p15card, card.objs, 2, PinId{0x03, PinScope::Global, {}});
     EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
     EXPECT_EQ(result.retriesLeft, std::optional<int>{3});
     EXPECT_FALSE(result.blocked);
@@ -488,7 +488,8 @@ struct StateReadLog
 
 StateReadLog stateReadLog;
 
-int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts)
+int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts,
+                     ::pkcs15::SdoObject* /*object*/)
 {
     stateReadLog.asked.push_back(id);
     if (stateReadLog.rc == SC_SUCCESS)

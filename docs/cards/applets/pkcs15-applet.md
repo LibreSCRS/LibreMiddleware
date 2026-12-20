@@ -180,6 +180,39 @@ plugin publishes as `PinStatusEntry` depends on the card:
   up to `storedLength` only where `needsPadding` is set; signing presents the
   PIN as on every other card. A session under secure messaging is not read
   this way.
+- **The same card through the OpenSC card plugin.** The plugin reads the same
+  objects through its OpenSC driver (`SC_CARDCTL_SRBEID2_GET_DATA_OBJECT`):
+  every PIN in its own DF, then the key of a PIN in transport mode, then the
+  number each access condition names, asked once in the DF of the object
+  that names it, with no search past it. What that one question does not
+  prove is not offered: a change granted only to another PIN keeps the
+  family's answer, and an unblock granted only to the unblocking PIN is not
+  offered (`recovery` stays `Unknown`). `readKeys` reads the PIN of a key that
+  waits for its activation, and offers the activation when the card grants it
+  to that PIN in normal mode; as through the PKCS#15 plugin, the step runs
+  only while the PIN is operational. Each step -- `changePIN`, `activateTransportPin`,
+  `unblockPIN`, `activateSigningKey` -- reads the state afresh and runs only
+  when that reading offers it (`Unsupported` otherwise). A value outside the
+  lengths the card takes is refused before any command (`InvalidPin`), by the
+  same rule as through the PKCS#15 plugin; for a PIN whose record asks for
+  padding the directory is read first, so that refusal follows that read.
+  Under one card lock each step
+  reads the directory first where the record asks for padding, selects the
+  DF, for the activation reads the key's control part (it must still wait
+  for its activation, or no VERIFY is sent), sends VERIFY and then the step,
+  and clears what the VERIFY granted (`sc_logout`, which selects the
+  application again). The unblocking PIN is presented while the DF of the
+  PIN it unblocks is current: under its own reference where it lives there,
+  under its global reference (bit 8 clear) where it lives in the root --
+  the card finds a PIN of the root from another DF only so -- and not at
+  all (`Unsupported`) where it lives in any other DF. The PKCS#15 plugin
+  follows the same rule. After an
+  accepted VERIFY, a refusal of the step is `PluginError` (or
+  `KeyActivationFailed`) without `retriesLeft`, never a wrong PIN; a failure
+  of the clearing after a step the card accepted does not change its
+  outcome. Under secure messaging nothing is offered and every step answers
+  `Unsupported` before any command of its own, and the driver refuses PIN
+  entry on the reader's keypad; the clearing then sends no plain command.
 - **Every other card.** The state follows from the record's flags
   (`initialized`, `unblockDisabled`, the change-disabled bit), the `authId`
   chain and what is known of the card's family; `retriesLeft` is asked from

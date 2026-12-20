@@ -266,7 +266,7 @@ struct Budget
 // The bounds: the counts this card gave when the test was written. Read in
 // chunks of 256 bytes, the four certificates alone take 36 reads.
 constexpr Budget kRecognitionBound{.commands = 25, .reads = 6};
-constexpr Budget kListingBound{.commands = 31, .reads = 9};
+constexpr Budget kListingBound{.commands = 36, .reads = 9};
 
 } // namespace
 
