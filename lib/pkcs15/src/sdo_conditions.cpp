@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // SPDX-FileCopyrightText: 2026 hirashix0
 #include "sdo_conditions.h"
+#include "docp_parser.h"
 
 #include <algorithm>
 #include <array>
+#include <utility>
 
 namespace LibreSCRS::pkcs15 {
 
 namespace {
 
 constexpr std::uint8_t kOperationOr = 0x0C;
+
+// "Referenced data not found": the one answer that says a number holds no object.
+constexpr std::uint16_t kSwNoSuchObject = 0x6A88;
+constexpr std::uint16_t kSwSuccess = 0x9000;
 
 using Grant = ResolvedCondition::Grant;
 
@@ -131,6 +137,16 @@ ResolvedCondition resolveCondition(std::uint8_t condition, std::span<const std::
     result.pins.erase(repeated.begin(), repeated.end());
     result.kind = ConditionKind::Resolved;
     return result;
+}
+
+SdoAnswer sdoAnswer(std::uint16_t sw, std::span<const std::uint8_t> response, std::uint8_t orf)
+{
+    if (sw != kSwSuccess)
+        return SdoAnswer{.object = std::nullopt, .refused = sw != kSwNoSuchObject};
+    auto object = parseSdoControl(response, orf);
+    // An answer that does not read as the object of this number says as little as a refusal.
+    const bool refused = !object;
+    return SdoAnswer{.object = std::move(object), .refused = refused};
 }
 
 } // namespace LibreSCRS::pkcs15

@@ -6005,10 +6005,11 @@ TEST_F(OpenscSecondSuiteScenarios, AfterAReadTheObjectsAreAsBound)
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }
 
-// A change of a PIN under a secure channel is the last thing the card is sent
-// for it: no object is asked for afterwards, and the PIN is not asked how
-// many tries it has left. The same change with no channel on the session is
-// followed by the read of the PIN's object.
+// A change of a PIN under a secure channel is refused before any command of
+// the change is sent: the session may not read the PIN's state there, and
+// the change needs it. The same change with no channel on the session is
+// VERIFY of the current value, then CHANGE REFERENCE DATA with only the new
+// value (P1 01), followed by the read of the PIN's object.
 TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingAChangeAsksTheCardNothing)
 {
     using LibreSCRS::TestSupport::kScenarioUserPin;
@@ -6023,17 +6024,23 @@ TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingAChangeAsksTheCardNothing
         ClaimedUnderSecureMessaging card("SecondSuiteSmChangeReader",
                                          OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
         ASSERT_TRUE(card.claim());
-        const auto result = card.h.plugin->changePIN(*card.live.session, kScenarioUserPin, oldPin, kNewUserPin);
-        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
-
         const auto& log = card.script.log;
-        const std::size_t change = changeAt(log);
-        ASSERT_LT(change, log.size()) << "the change was not sent";
-        EXPECT_EQ(countOfInstruction(log, 0, 0x24), 1U);
-        EXPECT_EQ(countOfInstruction(log, change + 1, 0xCB), 0U);
-        for (std::size_t i = change + 1; i < log.size(); ++i)
-            EXPECT_FALSE(log[i].ins == 0x20 && log[i].data.empty()) << OpenscScriptedSdoCard::hex(log[i]);
-        EXPECT_EQ(countOfInstruction(log, 0, 0xCB), 0U) << "an object was asked for under the channel";
+        // The first call binds the session, which reads the card's directory: SELECT, READ BINARY and GET
+        // RESPONSE, and nothing else. Nothing of the change is sent.
+        const auto result = card.h.plugin->changePIN(*card.live.session, kScenarioUserPin, oldPin, kNewUserPin);
+        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
+        EXPECT_FALSE(result.retriesLeft.has_value());
+        for (const auto& cmd : log)
+            EXPECT_TRUE(cmd.ins == 0xA4 || cmd.ins == 0xB0 || cmd.ins == 0xC0) << OpenscScriptedSdoCard::hex(cmd);
+
+        // On the bound session the card gets only what every run under the channel sends first, the channel's
+        // SELECT of the application: the change itself sends nothing.
+        const std::size_t before = log.size();
+        const auto again = card.h.plugin->changePIN(*card.live.session, kScenarioUserPin, oldPin, kNewUserPin);
+        EXPECT_EQ(again.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
+        for (std::size_t i = before; i < log.size(); ++i)
+            EXPECT_TRUE(log[i].ins == 0xA4 && log[i].p1 == 0x04) << OpenscScriptedSdoCard::hex(log[i]);
+        EXPECT_LE(log.size(), before + 1);
         EXPECT_TRUE(card.script.unexpected.empty())
             << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
     }
@@ -6049,6 +6056,17 @@ TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingAChangeAsksTheCardNothing
         const auto& log = card.script.log;
         const std::size_t change = changeAt(log);
         ASSERT_LT(change, log.size()) << "the change was not sent";
+        ASSERT_GT(change, 0U);
+        EXPECT_EQ(countOfInstruction(log, 0, 0x24), 1U);
+        // The current value goes in a VERIFY of its own, right before the change.
+        const auto& verify = log[change - 1];
+        EXPECT_EQ(verify.ins, 0x20) << OpenscScriptedSdoCard::hex(verify);
+        EXPECT_EQ(verify.p1, 0x00);
+        EXPECT_EQ(verify.p2, log[change].p2);
+        EXPECT_FALSE(verify.data.empty());
+        EXPECT_EQ(log[change].p1, 0x01) << OpenscScriptedSdoCard::hex(log[change]);
+        EXPECT_FALSE(log[change].data.empty());
+        EXPECT_EQ(countOfInstruction(log, 0, 0x20), 1U);
         EXPECT_GT(countOfInstruction(log, change + 1, 0xCB), 0U) << "the PIN's object was not read after the change";
         for (std::size_t i = change + 1; i < log.size(); ++i)
             EXPECT_FALSE(log[i].ins == 0x20 && log[i].data.empty()) << OpenscScriptedSdoCard::hex(log[i]);

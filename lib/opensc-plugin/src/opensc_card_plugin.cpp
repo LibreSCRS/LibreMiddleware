@@ -18,6 +18,7 @@
 #include <LibreSCRS_internal/SecureChannel/ISecureChannel.h>
 #include <LibreSCRS_internal/SecureChannel/SessionChannel.h>
 #include <apdu.h>
+#include <sdo_conditions.h>
 #include <smartcard/session_connection.h>
 
 #include <libopensc/cardctl.h>
@@ -30,6 +31,7 @@
 #include <LibreSCRS_internal/Hex.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -1038,7 +1040,7 @@ namespace {
 LibreSCRS::SmartCard::AppletAid pkcs15AppletAid()
 {
     return LibreSCRS::SmartCard::AppletAid::fromBytes(
-        std::span<const std::uint8_t>{pkcs15::kPkcs15Aid.data(), pkcs15::kPkcs15Aid.size()});
+        std::span<const std::uint8_t>{::pkcs15::kPkcs15Aid.data(), ::pkcs15::kPkcs15Aid.size()});
 }
 
 } // namespace
@@ -1529,7 +1531,9 @@ std::vector<PinStateOutcome> readPinStates(sc_pkcs15_card_t& card, sc_pkcs15_obj
 ///                neither a change nor leaving that mode: the commands for
 ///                them are not the library's. A PIN whose read failed
 ///                derives as not read, without the counter of its directory
-///                object. A PIN that is not active is left out.
+///                object. A PIN that is not active is left out. On a row
+///                that reads state from the card, empty @p states offers no
+///                change, no leaving of transport mode and no unblock.
 std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pkcs15_card_t& card,
                                                                      sc_pkcs15_object_t* const* pinObjs, int pinCount,
                                                                      const char* driverShortName,
@@ -1580,6 +1584,7 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
     Internal::resolveAuthIdChains(evidence);
 
     const Internal::FamilyQuirks* quirks = Internal::findFamilyQuirks(familyFromDriverShortName(driverShortName));
+    const bool readsFromCard = readsStateFromCard(driverShortName);
 
     for (std::size_t i = 0; i < evidence.size(); ++i) {
         const Kind state = stateOf(i);
@@ -1589,6 +1594,14 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
         if (state == Kind::Read && entry.state == LibreSCRS::Plugin::PinState::Transport) {
             entry.canChange = false;
             entry.activatable = false;
+        }
+        // On a row that reads state from the card, a listing without that
+        // read -- not allowed in this run, or no reader to read with --
+        // offers no step: each needs the state only the read gives.
+        if (readsFromCard && states.empty()) {
+            entry.canChange = false;
+            entry.activatable = false;
+            entry.unblockable = false;
         }
         // Caller-populated counters/lengths (outside the engine's remit).
         const sc_pkcs15_auth_info_t* info = infos[i];
@@ -1652,23 +1665,42 @@ bool keyObjectDf(const sc_pkcs15_card_t& card, const sc_pkcs15_prkey_info_t& inf
 ///        production @ref ReadKeyStateFn.
 ///
 /// The driver selects @p df and reads the control parameters of the key
-/// object under one card lock. The values of the status byte are the
-/// driver's (SC_SRBEID2_LCS_*, in the header that declares the call).
+/// object under one card lock, and hands back the answer as the card gave
+/// it. The answer is read by the library's own rules (@ref
+/// LibreSCRS::pkcs15::sdoAnswer): it must be the object of the key
+/// reference, whole, and of a key type. The values of the status byte are
+/// the card's (SC_SRBEID2_LCS_*, in the header that declares the call); -1
+/// when the object shows none.
 ///
-/// @return SC_SUCCESS, or the driver's error: SC_ERROR_NOT_SUPPORTED from a
-///         driver that has no such call.
+/// @return SC_SUCCESS, or an error: the driver's -- SC_ERROR_NOT_SUPPORTED
+///         from a driver that has no such call --, the one the card's status
+///         word maps to, or SC_ERROR_UNKNOWN_DATA_RECEIVED for an answer that
+///         is not such an object.
 int readKeyStateFromCard(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle)
 {
     if (card == nullptr || lifeCycle == nullptr)
         return SC_ERROR_INVALID_ARGUMENTS;
-    sc_cardctl_srbeid2_key_life_cycle_t query{};
+    std::array<u8, SC_MAX_APDU_RESP_SIZE> answer{};
+    sc_cardctl_srbeid2_data_object_t query{};
     query.path = df;
-    query.key_reference = keyReference;
-    query.life_cycle = -1;
-    const int rc = sc_card_ctl(card, SC_CARDCTL_SRBEID2_GET_KEY_LIFE_CYCLE, &query);
+    query.orf = keyReference;
+    query.part = SC_SRBEID2_DATA_OBJECT_CONTROL;
+    query.data = answer.data();
+    query.data_len = answer.size();
+    const int rc = sc_card_ctl(card, SC_CARDCTL_SRBEID2_GET_DATA_OBJECT, &query);
     if (rc != SC_SUCCESS)
         return rc;
-    *lifeCycle = query.life_cycle;
+    // The driver takes only a reference of one byte, so the cast keeps it whole.
+    const auto read = LibreSCRS::pkcs15::sdoAnswer(static_cast<std::uint16_t>(query.sw),
+                                                   std::span<const u8>{answer.data(), query.data_len},
+                                                   static_cast<std::uint8_t>(keyReference));
+    if (!read.object) {
+        const int refused = sc_check_sw(card, (query.sw >> 8) & 0xFF, query.sw & 0xFF);
+        return refused != SC_SUCCESS ? refused : SC_ERROR_UNKNOWN_DATA_RECEIVED;
+    }
+    if (!LibreSCRS::pkcs15::isSdoKeyType(read.object->type))
+        return SC_ERROR_UNKNOWN_DATA_RECEIVED;
+    *lifeCycle = read.object->lifeCycle ? static_cast<int>(*read.object->lifeCycle) : -1;
     return SC_SUCCESS;
 }
 
@@ -1940,7 +1972,7 @@ public:
                 return true;
             };
 
-            const std::vector<std::uint8_t> aidBytes(pkcs15::kPkcs15Aid.begin(), pkcs15::kPkcs15Aid.end());
+            const std::vector<std::uint8_t> aidBytes(::pkcs15::kPkcs15Aid.begin(), ::pkcs15::kPkcs15Aid.end());
 
             if (cardSession.hasLiveSecureChannel()) {
                 // Live-SM guard: raw APDUs are forbidden while another
@@ -2310,6 +2342,14 @@ public:
                     return; // maps to PluginError below
 
                 if (LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(session.card))) {
+                    // Without the read of the PIN's state -- a run under a
+                    // secure channel -- the change is refused before any
+                    // command, as the listing offers none.
+                    if (!session.stateReadAllowed) {
+                        result.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported;
+                        completed = true;
+                        return;
+                    }
                     // The library's refresh would send the driver's state
                     // query whatever this run allows: the counter is read by
                     // the plugin's own state read, or not at all.

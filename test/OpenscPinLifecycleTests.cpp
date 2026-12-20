@@ -507,9 +507,12 @@ const PinId kUserPin{0x86, PinScope::Global, {}};
 const PinId kSignPin{0x92, PinScope::Df, {0x0D, 0xF5}};
 const PinId kPuk{0x93, PinScope::Global, {}};
 
-/// The three records of @ref ThreePinCard as the plugin gave them before it
-/// could ask the card: recorded from a run of the five-argument form over
-/// the unchanged plugin, not derived from a rule.
+/// The three records of @ref ThreePinCard as the plugin gives them on a row
+/// that reads state from the card when the card was not asked. The change
+/// offers follow the rule that no PIN offers a change there, since the
+/// command for it needs what only the read gives; the rest was recorded, and
+/// all of it confirmed by a run of the five-argument form over the plugin
+/// that refuses a PIN change there without a read.
 void expectAsRecordedWithoutARead(const std::vector<PinStatusEntry>& entries)
 {
     ASSERT_EQ(entries.size(), 3u);
@@ -524,8 +527,8 @@ void expectAsRecordedWithoutARead(const std::vector<PinStatusEntry>& entries)
         std::optional<std::size_t> minLength, maxLength;
     };
     const Recorded recorded[] = {
-        {"User PIN", kUserPin, PinKind::UserPin, 2, 3, true, 4, 10},
-        {"Signature PIN", kSignPin, PinKind::UserPin, std::nullopt, 3, true, 6, 10},
+        {"User PIN", kUserPin, PinKind::UserPin, 2, 3, false, 4, 10},
+        {"Signature PIN", kSignPin, PinKind::UserPin, std::nullopt, 3, false, 6, 10},
         {"PUK", kPuk, PinKind::Puk, 5, 5, false, 8, 8},
     };
     for (std::size_t i = 0; i < 3; ++i) {

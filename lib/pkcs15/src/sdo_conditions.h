@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -53,5 +54,30 @@ struct ResolvedCondition
 [[nodiscard]] ResolvedCondition resolveCondition(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
                                                  std::span<const ::pkcs15::SdoObject> pins,
                                                  std::span<const ::pkcs15::SdoObject> authStates);
+
+/// What the card said to a GET DATA for the control parameters of one object.
+struct SdoAnswer
+{
+    std::optional<::pkcs15::SdoObject> object; ///< The object of the number asked for, whole; `df` is the caller's.
+    /// Neither the object nor "no such object": the number may hold the object asked for, and the card did not
+    /// say so. Says as little as a refusal by the card does.
+    bool refused = false;
+};
+
+/// Reads the answer to a GET DATA for the control parameters of object @p orf: its status word @p sw and the
+/// bytes @p response came with. Sends nothing.
+///
+/// 9000 with bytes that parse as the object of @p orf (@ref parseSdoControl) gives the object. 6A88 ("referenced
+/// data not found") gives no object and is not a refusal: the number holds none. Any other status word, and 9000
+/// with bytes that do not parse as the object of that number, give no object and a refusal. Whether the object is
+/// of the type that was wanted is the caller's check.
+[[nodiscard]] SdoAnswer sdoAnswer(std::uint16_t sw, std::span<const std::uint8_t> response, std::uint8_t orf);
+
+/// Whether @p type (@ref ::pkcs15::SdoObject::type) is that of a private key or a key pair, of either
+/// algorithm family.
+[[nodiscard]] constexpr bool isSdoKeyType(std::uint16_t type) noexcept
+{
+    return type == 0x1051 || type == 0x1053 || type == 0x1059 || type == 0x105B;
+}
 
 } // namespace LibreSCRS::pkcs15

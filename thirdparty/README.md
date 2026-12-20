@@ -56,8 +56,8 @@ git add thirdparty/curl-source
 
 **Source:** https://github.com/LibreSCRS/OpenSC, branch `feature/srbeid2-opensc-driver` —
 the project's OpenSC branch.
-**Upstream base:** `d83210f70` (https://github.com/OpenSC/OpenSC, `master`). The branch is
-that commit plus four commits, and nothing else tells it apart from upstream:
+**Upstream base:** `d83210f70` (https://github.com/OpenSC/OpenSC, `master`). The pinned tree
+is that commit plus five commits, and nothing else tells it apart from upstream:
   - two PACE helpers in `src/sm/sm-eac.c` — read the configured card access number, and
     establish PACE with it;
   - the driver for the second applet suite of the eID card: `card-srbeid2.c`,
@@ -67,14 +67,25 @@ that commit plus four commits, and nothing else tells it apart from upstream:
     share: the driver confirms it by the applications EF.DIR lists (`srbeid2-iface.c`,
     with its unit test);
   - READ BINARY with extended length on the contact interface, falling back to short
-    APDUs for the rest of the card session when the extended form is refused.
+    APDUs for the rest of the card session when the extended form is refused;
+  - PIN change, PIN unblock and key activation in the same driver: `pin_cmd` runs a change
+    as VERIFY followed by CHANGE REFERENCE DATA with only the new value, and an unblock as
+    VERIFY of the unblocking PIN followed by RESET RETRY COUNTER. The step plans and the
+    decisions around them are in `srbeid2-pin.c`, with its unit tests and a test of the
+    driver over a fake reader. Two `card_ctl` calls are added:
+    `SC_CARDCTL_SRBEID2_GET_DATA_OBJECT` reads the control or usage part of a security
+    data object as the card returns it, and `SC_CARDCTL_SRBEID2_ACTIVATE_KEY` activates a
+    deactivated private key and reads its life cycle back. `logout` reselects the PKCS#15
+    application unless secure messaging is or was active, and PIN pad entry is refused
+    in that case.
 Everything else the project uses from OpenSC is upstream: the CardEdge driver
 (`card-srbeid.c` / `pkcs15-srbeid.c`), its RSA-2048 raw signing and decryption, and the
 PIV support in `card-piv.c`.
-**Pinned commit:** `c4ffb5fcf` (`0.27.1-243-gc4ffb5fcf`, the tip of the branch).
+**Pinned commit:** `0d6a617e1` (`0.27.1-244-g0d6a617e1`), one commit past the branch's
+published tip `c4ffb5fcf`.
 **License:** LGPL-2.1
-**Vendored on:** 2026-12-20 (the pin moved to the tip of the branch, two commits past the
-previous pin). The pin moved from upstream `master` to the project's branch on 2026-12-18;
+**Vendored on:** 2026-12-21 (the pin moved to the commit that carries the PIN steps and
+their unit tests). The pin moved from upstream `master` to the project's branch on 2026-12-18;
 upstream was tracked directly from 2026-06-29 until then.
 
 Why vendored: avoid a runtime dependency on the host OpenSC version; pin to a known

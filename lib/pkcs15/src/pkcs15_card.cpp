@@ -9,6 +9,7 @@
 #include "pkcs15_card.h"
 #include "pkcs15_parser.h"
 #include "pkcs15_types.h"
+#include "sdo_conditions.h"
 #include <LibreSCRS/CancelToken.h>
 #include <LibreSCRS_internal/SecureChannel/ISecureChannel.h>
 #include <apdu.h>
@@ -535,20 +536,11 @@ CredentialCounters PKCS15Card::readCounters(const PinInfo& pin)
 
 namespace {
 
-// A private key or a key pair, of either algorithm family.
-constexpr bool isSdoKeyType(std::uint16_t type) noexcept
-{
-    return type == 0x1051 || type == 0x1053 || type == 0x1059 || type == 0x105B;
-}
-
 // An object number goes into the query's tag as one byte: only 01..7F fit.
 constexpr bool isObjectNumber(std::uint8_t orf) noexcept
 {
     return orf >= 0x01 && orf <= 0x7F;
 }
-
-// "Referenced data not found": the one answer that says a number holds no object.
-constexpr std::uint16_t kSwNoSuchObject = 0x6A88;
 
 // The search for an authentication-state object looks at its own number and then at this range.
 constexpr std::uint8_t kAuthStateRangeFirst = 0x01;
@@ -618,15 +610,10 @@ std::optional<SdoObject> PKCS15Card::readSdoControl(std::uint8_t orf, bool* refu
 {
     const auto resp = LibreSCRS::SmartCard::Internal::orThrow(
         channel.transmit(LibreSCRS::SmartCard::Internal::getDataDocp(orf), LibreSCRS::CancelToken{}));
+    auto answer = LibreSCRS::pkcs15::sdoAnswer(resp.statusWord(), resp.data, orf);
     if (refused != nullptr)
-        *refused = !resp.isSuccess() && resp.statusWord() != kSwNoSuchObject;
-    if (!resp.isSuccess())
-        return std::nullopt;
-    auto object = LibreSCRS::pkcs15::parseSdoControl(resp.data, orf);
-    // An answer that does not read as the object of this number says as little as a refusal.
-    if (refused != nullptr && !object)
-        *refused = true;
-    return object;
+        *refused = answer.refused;
+    return std::move(answer.object);
 }
 
 std::optional<SdoObject> PKCS15Card::readPinObjectControl(const PinInfo& pin, std::span<const std::uint8_t> objectDf,
@@ -667,7 +654,7 @@ std::optional<SdoObject> PKCS15Card::readPinObject(const PinInfo& pin, std::span
 std::optional<SdoObject> PKCS15Card::readKeyObjectHere(std::uint8_t keyReference)
 {
     auto object = readSdoControl(keyReference);
-    if (!object || !isSdoKeyType(object->type))
+    if (!object || !LibreSCRS::pkcs15::isSdoKeyType(object->type))
         return std::nullopt;
     return object;
 }

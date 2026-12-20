@@ -33,15 +33,18 @@ src/libopensc/pkcs15-srbeid2.c
 src/libopensc/pkcs15-syn.c
 src/libopensc/pkcs15-syn.h
 src/libopensc/srbeid2-iface.c
+src/libopensc/srbeid2-pin.c
 src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.c
 src/sm/sm-eac.h
 src/tests/unittests/Makefile.am
 src/tests/unittests/Makefile.mak
+src/tests/unittests/srbeid2-driver.c
 src/tests/unittests/srbeid2-iface.c
+src/tests/unittests/srbeid2-pin.c
 src/tests/unittests/srbeid2-sdo.c'
 DRIVER_FILES=(src/libopensc/card-srbeid2.c src/libopensc/pkcs15-srbeid2.c src/libopensc/srbeid2-iface.c
-    src/libopensc/srbeid2-sdo.c)
+    src/libopensc/srbeid2-pin.c src/libopensc/srbeid2-sdo.c)
 
 # The base is answered before anything looks at the tree: it must come out
 # the same from a release tarball, where there is no checkout and the gate

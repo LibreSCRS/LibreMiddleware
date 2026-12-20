@@ -41,7 +41,7 @@ unset OPENSC_PIN_TREE OPENSC_PIN_UPSTREAM_BASE OPENSC_PIN_EXPECTED_DELTA
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=s GIT_AUTHOR_EMAIL=s@e GIT_COMMITTER_NAME=s GIT_COMMITTER_EMAIL=s@e
 
-# What the fixture layer is expected to differ from its base by: the four
+# What the fixture layer is expected to differ from its base by: the five
 # driver files the gate looks for, one header and one build file. It holds
 # every file of the gate's driver list, since a layer without one of them is
 # the case of a tree without the driver.
@@ -49,6 +49,7 @@ delta='src/libopensc/Makefile.am
 src/libopensc/card-srbeid2.c
 src/libopensc/pkcs15-srbeid2.c
 src/libopensc/srbeid2-iface.c
+src/libopensc/srbeid2-pin.c
 src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.h'
 
@@ -69,12 +70,15 @@ src/libopensc/pkcs15-srbeid2.c
 src/libopensc/pkcs15-syn.c
 src/libopensc/pkcs15-syn.h
 src/libopensc/srbeid2-iface.c
+src/libopensc/srbeid2-pin.c
 src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.c
 src/sm/sm-eac.h
 src/tests/unittests/Makefile.am
 src/tests/unittests/Makefile.mak
+src/tests/unittests/srbeid2-driver.c
 src/tests/unittests/srbeid2-iface.c
+src/tests/unittests/srbeid2-pin.c
 src/tests/unittests/srbeid2-sdo.c'
 
 fatal() { echo "FATAL: $*" >&2; exit 2; }

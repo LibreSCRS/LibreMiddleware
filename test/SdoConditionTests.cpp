@@ -456,3 +456,78 @@ TEST(SdoCondition, NothingReadResolvesOnlyTheTwoConstants)
     EXPECT_EQ(resolveCondition(0xFF, kMf, {}, {}).kind, ConditionKind::Never);
     expectUnresolved(resolveCondition(0x22, kMf, {}, {}));
 }
+
+// ---------------------------------------------------------------------------
+// The answer to a GET DATA for an object's control parameters, and the type of a key object
+// ---------------------------------------------------------------------------
+
+namespace {
+
+/// 70 { BF 80 46 { 62 { 82 10 <typeLow>, 83 00 46, 8A <lifeCycle> } } }: the control parameters of key object 46.
+Bytes wellFormedKeyControl(std::uint8_t typeLow, std::uint8_t lifeCycle)
+{
+    const Bytes fields = {0x82, 0x02, 0x10, typeLow, 0x83, 0x02, 0x00, 0x46, 0x8A, 0x01, lifeCycle};
+    Bytes bytes = {0x70, 0x11, 0xBF, 0x80, 0x46, 0x0D, 0x62, 0x0B};
+    bytes.insert(bytes.end(), fields.begin(), fields.end());
+    return bytes;
+}
+
+/// The same with one byte after the object, which does not belong to it.
+Bytes keyControlWithATrailingByte(std::uint8_t typeLow, std::uint8_t lifeCycle)
+{
+    auto bytes = wellFormedKeyControl(typeLow, lifeCycle);
+    bytes.push_back(0x00);
+    return bytes;
+}
+
+} // namespace
+
+TEST(SdoAnswer, TheObjectOfTheNumberAskedIsRead)
+{
+    const auto answer = LibreSCRS::pkcs15::sdoAnswer(0x9000, wellFormedKeyControl(0x59, 0x04), 0x46);
+    ASSERT_TRUE(answer.object.has_value());
+    EXPECT_FALSE(answer.refused);
+    EXPECT_EQ(answer.object->type, 0x1059);
+    EXPECT_EQ(answer.object->lifeCycle, std::optional<std::uint8_t>{0x04});
+    EXPECT_TRUE(answer.object->df.empty()); // the DF is the caller's
+}
+
+TEST(SdoAnswer, NoSuchObjectIsNotARefusal)
+{
+    const auto answer = LibreSCRS::pkcs15::sdoAnswer(0x6A88, {}, 0x46);
+    EXPECT_FALSE(answer.object.has_value());
+    EXPECT_FALSE(answer.refused);
+}
+
+TEST(SdoAnswer, AnyOtherStatusIsARefusal)
+{
+    for (const std::uint16_t sw : {0x6982, 0x6985, 0x6A82, 0x6D00, 0x6F00, 0x6100, 0x6283}) {
+        SCOPED_TRACE(sw);
+        // Bytes beside a status other than 9000 are not read, also when they would be the object.
+        const auto answer = LibreSCRS::pkcs15::sdoAnswer(sw, wellFormedKeyControl(0x59, 0x04), 0x46);
+        EXPECT_FALSE(answer.object.has_value());
+        EXPECT_TRUE(answer.refused);
+    }
+}
+
+TEST(SdoAnswer, BytesThatAreNotTheObjectOfThatNumberAreARefusal)
+{
+    for (const Bytes& bytes : {Bytes{}, keyControlWithATrailingByte(0x59, 0x04), Bytes{0x70, 0x00}}) {
+        const auto answer = LibreSCRS::pkcs15::sdoAnswer(0x9000, bytes, 0x46);
+        EXPECT_FALSE(answer.object.has_value());
+        EXPECT_TRUE(answer.refused);
+    }
+    // The object of another number.
+    const auto other = LibreSCRS::pkcs15::sdoAnswer(0x9000, wellFormedKeyControl(0x59, 0x04), 0x47);
+    EXPECT_FALSE(other.object.has_value());
+    EXPECT_TRUE(other.refused);
+}
+
+TEST(SdoAnswer, KeyTypesArePrivateKeysAndKeyPairsOfEitherFamily)
+{
+    for (const std::uint16_t type : {0x1051, 0x1053, 0x1059, 0x105B})
+        EXPECT_TRUE(LibreSCRS::pkcs15::isSdoKeyType(type)) << type;
+    for (const std::uint16_t type : {0x0000, 0x1041, 0x1043, 0x1050, 0x1052, 0x105A, 0x105C, 0x2051})
+        EXPECT_FALSE(LibreSCRS::pkcs15::isSdoKeyType(type)) << type;
+    static_assert(LibreSCRS::pkcs15::isSdoKeyType(0x1051));
+}

@@ -123,7 +123,7 @@ RsEidCoreTests 70
 RsEidDriverTests 43
 RsEidPluginTests 13
 ScriptedSdoCardTests 58
-SdoConditionTests 30
+SdoConditionTests 35
 SecretParameterConceptTests 1
 SecretWipeOnFreeTests 12
 SecureWipeTests 2

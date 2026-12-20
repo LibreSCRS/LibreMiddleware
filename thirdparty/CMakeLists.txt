@@ -276,6 +276,7 @@ set(_opensc_vendored_sources
     ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid2.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-srbeid2.c
     ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-iface.c
+    ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-pin.c
     ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-sdo.c
     ${OPENSC_SOURCE_DIR}/src/libopensc/cardctl.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/cards.h

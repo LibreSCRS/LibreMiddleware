@@ -11,10 +11,11 @@ librescrs_add_plugin(opensc-plugin
         # Internal derivation engine + quirk table headers (same
         # consumption pattern as pkcs15-plugin).
         ${PROJECT_SOURCE_DIR}/lib/plugin/src
-        # pkcs15_types.h for the standard PKCS#15 AID constant used by the
-        # probe (header-only; no link against the pkcs15 lib).
+        # The pkcs15 library's own reading of the card's security data
+        # objects (sdo_conditions.h), and the standard PKCS#15 AID constant
+        # the probe uses (pkcs15_types.h).
         ${PROJECT_SOURCE_DIR}/lib/pkcs15/src
     # The plugin's own copy of OpenSC, built without the PC/SC reader driver:
     # the plugin reaches the card only through its bridge reader.
-    LINK_LIBRARIES SmartCard_Impl opensc_plugin_static_with_deps
+    LINK_LIBRARIES PKCS15 SmartCard_Impl opensc_plugin_static_with_deps
 )

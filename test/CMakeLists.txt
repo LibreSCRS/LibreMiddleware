@@ -1870,6 +1870,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
         CardPlugin_Impl
         LibreSCRS_SmartCard
         SmartCard_Impl
+        PKCS15
         opensc_plugin_static_with_deps
         OpenSSL_Crypto
     )
@@ -1963,6 +1964,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
         LibreSCRS_SmartCard_RawDiagnostic
         LibreSCRS_SmartCard_TestHelpers
         SmartCard_Impl
+        PKCS15
         opensc_plugin_static_with_deps
         OpenSSL_Crypto
     )
@@ -2027,6 +2029,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
         CardPlugin_Impl
         LibreSCRS_SmartCard
         SmartCard_Impl
+        PKCS15
         opensc_plugin_static_with_deps
         OpenSSL_Crypto
     )
@@ -2059,6 +2062,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
         CardPlugin_Impl
         LibreSCRS_SmartCard
         SmartCard_Impl
+        PKCS15
         opensc_plugin_static_with_deps
         OpenSSL_Crypto
     )

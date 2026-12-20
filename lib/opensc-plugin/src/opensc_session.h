@@ -544,7 +544,8 @@ int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, 
                          LibreSCRS::Plugin::Internal::PinCardFacts* facts);
 
 /// The production @ref ReadKeyStateFn: the life cycle status of one key,
-/// read through the driver without using the key.
+/// read through the driver without using the key; the driver hands back the
+/// card's answer, and the library's rules read it.
 int readKeyStateFromCard(sc_card_t* card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle);
 
 /// One outcome per row of @ref pinTableOf over @p card, asked through
