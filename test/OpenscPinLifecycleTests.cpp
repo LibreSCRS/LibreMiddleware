@@ -21,7 +21,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <format>
 #include <initializer_list>
+#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -392,7 +394,7 @@ struct StateReads
 StateReads stateReads;
 
 int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts,
-                     ::pkcs15::SdoObject* /*object*/)
+                     ::pkcs15::SdoObject* /*object*/, LibreSCRS::OpenSc::CurrentDf* /*current*/)
 {
     stateReads.asked.push_back(id);
     for (const auto& [reference, answer] : stateReads.answers) {
@@ -574,8 +576,9 @@ TEST(OpenscCardState, ReadStateBecomesTheRecord)
     ASSERT_EQ(states.size(), 3u);
     for (const auto& state : states)
         EXPECT_EQ(state.kind, PinStateOutcome::Kind::Read);
-    // Each PIN is asked about under the id its record carries.
-    EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kUserPin, kSignPin, kPuk}));
+    // Each PIN is asked about under the id its record carries, the PINs of
+    // one DF together: the two of the master file, then the signature PIN.
+    EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kUserPin, kPuk, kSignPin}));
 
     const auto entries = card.list(states);
     ASSERT_EQ(entries.size(), 3u);
@@ -1006,4 +1009,167 @@ TEST(OpenscDfBelowRoot, PlacesWhatItCanAndNothingElse)
     p15card.file_app = nullptr;
     EXPECT_EQ(dfBelowRoot(p15card, pathOf({0x3F, 0xFF, 0x44, 0x08})), std::nullopt)
         << "a path from an application the card gave no DF for";
+}
+
+namespace {
+
+/// What the card says about one PIN of a layout.
+enum class LayoutAnswer : std::uint8_t {
+    Read,
+    Refused,
+    Inactive,
+};
+
+/// The answers of the card of @ref GroupedReadMatchesSequentialOnRefusals, by
+/// PIN reference, and the references asked, in order.
+struct LayoutReads
+{
+    std::map<int, LayoutAnswer> answers;
+    std::vector<int> asked;
+};
+
+LayoutReads layoutReads;
+
+int layoutReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts,
+                       ::pkcs15::SdoObject* object, LibreSCRS::OpenSc::CurrentDf* /*current*/)
+{
+    layoutReads.asked.push_back(id.reference);
+    switch (layoutReads.answers.at(id.reference)) {
+    case LayoutAnswer::Read:
+        facts->retriesLeft = id.reference & 0x0F;
+        facts->retriesMax = 3;
+        if (object != nullptr) {
+            object->type = ::pkcs15::kSdoTypePin;
+        }
+        return SC_SUCCESS;
+    case LayoutAnswer::Inactive:
+        if (object != nullptr) {
+            object->type = ::pkcs15::kSdoTypePin;
+        }
+        return SC_ERROR_REF_DATA_NOT_USABLE;
+    case LayoutAnswer::Refused:
+        break;
+    }
+    return SC_ERROR_SECURITY_STATUS_NOT_SATISFIED;
+}
+
+/// The outcomes read the card one PIN after the other, in the order of the
+/// table: the first failure ends the reads, and the PINs after it are Failed
+/// without a command.
+std::vector<PinStateOutcome> readInTableOrder(const sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* objs, int n)
+{
+    std::vector<PinStateOutcome> outcomes;
+    bool failed = false;
+    for (const auto& row : LibreSCRS::OpenSc::pinTableOf(card, objs, n)) {
+        PinStateOutcome& outcome = outcomes.emplace_back();
+        outcome.kind = PinStateOutcome::Kind::Failed;
+        if (failed)
+            continue;
+        PinCardFacts facts;
+        ::pkcs15::SdoObject object;
+        const int rc = layoutReadPinState(nullptr, row.object, row.id, &facts, &object, nullptr);
+        if (object.type != 0)
+            outcome.object = object;
+        if (rc == SC_SUCCESS) {
+            outcome.kind = PinStateOutcome::Kind::Read;
+            outcome.facts = facts;
+        } else if (rc == SC_ERROR_REF_DATA_NOT_USABLE) {
+            outcome.kind = PinStateOutcome::Kind::Inactive;
+        } else {
+            failed = true;
+        }
+    }
+    return outcomes;
+}
+
+/// What the key table takes from the outcomes: the PINs that are not active,
+/// and whether every PIN answered, on which keeping the table depends.
+struct TableView
+{
+    std::vector<int> inactive;
+    bool everyPinAnswered = true;
+    bool operator==(const TableView&) const = default;
+};
+
+TableView tableViewOf(const std::vector<PinStateOutcome>& outcomes, const std::vector<int>& references)
+{
+    TableView view;
+    for (std::size_t i = 0; i < outcomes.size(); ++i) {
+        if (outcomes[i].kind == PinStateOutcome::Kind::Inactive)
+            view.inactive.push_back(references[i]);
+        else if (outcomes[i].kind == PinStateOutcome::Kind::Failed)
+            view.everyPinAnswered = false;
+    }
+    return view;
+}
+
+} // namespace
+
+// Every placement of one to four PINs over three DFs, with a refusal at any
+// one of them or none, and a PIN that is not active at any one of them or
+// none: what the reads give is what reading the PINs one after the other in
+// the order of the table gives, whatever order the card is asked in.
+TEST(OpenscCardState, GroupedReadMatchesSequentialOnRefusals)
+{
+    const std::vector<std::vector<std::uint8_t>> dfs = {
+        {0x3F, 0x00}, {0x3F, 0x00, 0x0D, 0xF5}, {0x3F, 0x00, 0x50, 0x15}};
+    std::size_t cases = 0;
+    for (int n = 1; n <= 4; ++n) {
+        int placements = 1;
+        for (int i = 0; i < n; ++i)
+            placements *= static_cast<int>(dfs.size());
+        for (int placement = 0; placement < placements; ++placement) {
+            for (int refused = -1; refused < n; ++refused) {
+                for (int inactive = -1; inactive < n; ++inactive) {
+                    if (refused >= 0 && refused == inactive)
+                        continue;
+                    std::vector<sc_pkcs15_auth_info> infos(static_cast<std::size_t>(n));
+                    std::vector<sc_pkcs15_object> objects(static_cast<std::size_t>(n));
+                    std::vector<sc_pkcs15_object*> objs;
+                    std::vector<int> references;
+                    layoutReads = {};
+                    int place = placement;
+                    for (int i = 0; i < n; ++i) {
+                        const auto& df = dfs[static_cast<std::size_t>(place % static_cast<int>(dfs.size()))];
+                        place /= static_cast<int>(dfs.size());
+                        auto& info = infos[static_cast<std::size_t>(i)];
+                        info.auth_type = SC_PKCS15_PIN_AUTH_TYPE_PIN;
+                        info.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED;
+                        info.attrs.pin.reference = 0x81 + i;
+                        std::copy(df.begin(), df.end(), info.path.value);
+                        info.path.len = df.size();
+                        info.path.type = SC_PATH_TYPE_PATH;
+                        objects[static_cast<std::size_t>(i)] = makeAuthObject("PIN", info);
+                        objs.push_back(&objects[static_cast<std::size_t>(i)]);
+                        references.push_back(info.attrs.pin.reference);
+                        layoutReads.answers[info.attrs.pin.reference] =
+                            i == refused ? LayoutAnswer::Refused
+                                         : (i == inactive ? LayoutAnswer::Inactive : LayoutAnswer::Read);
+                    }
+                    SCOPED_TRACE(
+                        std::format("{} PINs, placement {}, refused {}, inactive {}", n, placement, refused, inactive));
+                    sc_pkcs15_card_t card{};
+                    const auto expected = readInTableOrder(card, objs.data(), n);
+                    layoutReads.asked.clear();
+                    const auto grouped = LibreSCRS::OpenSc::readPinStates(card, objs.data(), n, kSecondSuiteDriver,
+                                                                          true, &layoutReadPinState);
+                    ASSERT_EQ(grouped.size(), expected.size());
+                    for (std::size_t i = 0; i < expected.size(); ++i) {
+                        SCOPED_TRACE(std::format("PIN {}", i));
+                        EXPECT_EQ(grouped[i].kind, expected[i].kind);
+                        EXPECT_EQ(grouped[i].facts.retriesLeft, expected[i].facts.retriesLeft);
+                        EXPECT_EQ(grouped[i].facts.retriesMax, expected[i].facts.retriesMax);
+                        EXPECT_EQ(grouped[i].object.has_value(), expected[i].object.has_value());
+                    }
+                    EXPECT_EQ(tableViewOf(grouped, references), tableViewOf(expected, references));
+                    // Each PIN is asked about once at most.
+                    auto asked = layoutReads.asked;
+                    std::ranges::sort(asked);
+                    EXPECT_EQ(std::ranges::adjacent_find(asked), asked.end());
+                    ++cases;
+                }
+            }
+        }
+    }
+    EXPECT_GT(cases, 1000U) << "rig: the space was not walked";
 }

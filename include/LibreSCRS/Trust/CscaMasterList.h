@@ -7,13 +7,14 @@
 /// @brief Reading an ICAO CSCA master list into trust anchors, and deciding
 ///        whether to believe the list.
 ///
-/// Three functions and no state. They are what a host needs in order to import
-/// an ICAO 9303-12 country-signing master list: verify the object, learn who
-/// signed it, and -- when the publisher's key has changed -- decide whether the
-/// new signer descends from an authority the previous list already carried.
+/// Two functions and no state. They are what a host needs in order to import
+/// an ICAO 9303-12 country-signing master list: verify the object, which also
+/// reports who signed it, and -- when the publisher's key has changed -- decide
+/// whether the new signer descends from an authority the previous list already
+/// carried.
 ///
 /// @par Why this is published rather than left to the caller
-/// All three are thin views onto machinery LibreMiddleware already runs for
+/// Both are thin views onto machinery LibreMiddleware already runs for
 /// passive authentication. A host that grew its own would grow an OpenSSL
 /// dependency, a CMS verifier and a path builder alongside it, and would have
 /// to rediscover the two verification defaults and the one path-building flag
@@ -30,7 +31,7 @@
 /// translation units.
 ///
 /// @par Thread-safety
-/// All three are pure functions per API-POLICY §8: they read their arguments,
+/// Both are pure functions per API-POLICY §8: they read their arguments,
 /// touch no shared state, and remember nothing between calls. Concurrent calls
 /// are race-free.
 ///

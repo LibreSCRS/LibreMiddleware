@@ -168,15 +168,16 @@ Notable user-visible changes per release. Format follows
   read, and the OpenSC plugin, which ranks above the PKCS#15 plugin, is the
   one that now serves the card there. On a real card on contact, with no
   OpenSC configuration, the driver recognised the card and the OpenSC plugin
-  listed its certificates and keys with extended reads, and a PIN change and
-  a reset of a PIN's retry counter with the PUK, on a PIN that was not
-  blocked, ran through it. The fallback to short reads has run against a
-  scripted card only, and so have the unblock of a blocked PIN, leaving
-  transport mode, the activation of a key, an unblock carried out through
-  the generic PKCS#15 plugin, and a first-generation card with the shared
-  ATR. For every other card the plugin is unchanged: a scripted
-  characterization of those rows holds the commands the plugin sends and the
-  records it publishes as they were before this change. The bundled OpenSC
+  listed its certificates and keys with extended reads, and a PIN change, a
+  reset of a PIN's retry counter with the PUK on a PIN that was not
+  blocked, leaving transport mode and the activation of a key ran through
+  it. The fallback to short reads has run against a scripted card only, and
+  so have the unblock of a blocked PIN, an unblock carried out through the
+  generic PKCS#15 plugin, and a first-generation card with the shared ATR.
+  For every other card the plugin is unchanged: a scripted characterization
+  of those rows holds the commands the plugin sends and the records it
+  publishes as they were before this change, apart from the repeated
+  selection the probe no longer sends (see "Changed"). The bundled OpenSC
   under them moved to a newer upstream commit in this release (see
   "Changed"), and those cards have not been read on real hardware since that
   move.
@@ -530,6 +531,22 @@ Notable user-visible changes per release. Format follows
   `RSA_SHA1`, `RSA_SHA384` and `RSA_SHA512`.
 
 ### Changed
+
+- **Fewer repeated selections while a card is recognised and its state is
+  read.**
+  - The eMRTD plugin no longer selects its application again at the end of
+    its probe.
+  - The OpenSC plugin's probe holds one PC/SC transaction from its
+    selection of the PKCS#15 application to the end of the binding.
+    Another process no longer comes in between, and the driver's identical
+    selection that follows at once, without secure messaging, is answered
+    with the card's own 9000 instead of being sent again.
+  - On a card whose PIN and key states are read from the card's own
+    objects, one call reads them in one pass, DF by DF. Each DF is selected
+    once per call instead of once per object, and the object of a PIN read
+    in the pass is not asked for again for a condition that names it. What
+    is published is unchanged. After a failure that says the card can no
+    longer be reached, nothing more is sent.
 
 - **The bundled OpenSC is built from the project's OpenSC branch, on a newer
   upstream commit, and carries the driver for the second applet suite.** The

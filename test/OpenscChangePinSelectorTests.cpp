@@ -489,7 +489,7 @@ struct StateReadLog
 StateReadLog stateReadLog;
 
 int fakeReadPinState(sc_pkcs15_card_t* /*p15card*/, sc_pkcs15_object_t* /*pin*/, const PinId& id, PinCardFacts* facts,
-                     ::pkcs15::SdoObject* /*object*/)
+                     ::pkcs15::SdoObject* /*object*/, LibreSCRS::OpenSc::CurrentDf* /*current*/)
 {
     stateReadLog.asked.push_back(id);
     if (stateReadLog.rc == SC_SUCCESS)

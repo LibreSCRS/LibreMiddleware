@@ -58,6 +58,7 @@
 #include <fake_channel.h>
 #include <pcsc_connection.h>
 #include <session_access.h>
+#include <smartcard/session_connection.h>
 
 #include <LibreSCRS_internal/Crypto/DigestInfo.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
@@ -79,6 +80,7 @@
 #include "opensc_reader_bridge.h"
 #include "opensc_session.h"
 #include "opensc_user_consent.h"
+#include "primed_select_connection.h"
 
 using LibreSCRS::CancelSource;
 using LibreSCRS::CancelToken;
@@ -375,6 +377,31 @@ TEST(OpenscProbeLiveSm, SelectSuccessClaimsDeferredWithoutBinding)
 
     // The deferred claim announces the CAN requirement to the host.
     EXPECT_EQ(h.plugin->preReadAuth(*live.session), LibreSCRS::Auth::PreReadAuthMethod::Can);
+}
+
+// Under a live tunnel the probe neither takes a transaction of its own nor
+// answers anything itself: its one selection goes through the tunnel, every
+// time it is asked, and nothing reaches the connection raw.
+TEST(OpenscProbeLiveSm, NothingIsAnsweredWithoutTheTunnel)
+{
+    PluginHandle h;
+    LiveSmSession live;
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*live.session);
+    std::size_t raw = 0;
+    std::size_t released = 0;
+    conn.setDetachedRawResponder(
+        [&](std::span<const std::uint8_t>) -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+            ++raw;
+            return sw(0x90, 0x00);
+        });
+    conn.setDetachedTransactionReleaseObserver([&] { ++released; });
+    live.channel->transmitHandler = [](const APDUCommand&) -> APDUResponse { return sw(0x90, 0x00); };
+
+    EXPECT_TRUE(h.plugin->canHandleConnection(kTestAtr, *live.session));
+    EXPECT_TRUE(h.plugin->canHandleConnection(kTestAtr, *live.session));
+    EXPECT_EQ(live.channel->transmits(), 2) << "a selection under the tunnel was answered without it";
+    EXPECT_EQ(raw, 0U);
+    EXPECT_EQ(released, 0U) << "the probe took a transaction under the tunnel";
 }
 
 TEST(OpenscProbeLiveSm, SecurityStatusNotSatisfiedRequiresBothDeferredGates)
@@ -4229,11 +4256,13 @@ void expectAsRecorded(const KeyData& key, const RecordedKey& recorded)
     EXPECT_EQ(key.activationGuidance.has_value(), recorded.givesActivationGuidance);
 }
 
-/// The commands the scripted card saw while it was claimed.
+/// The commands the scripted card saw while it was claimed. The driver's
+/// selection of the application the probe has just selected is answered
+/// without the card, so it is not among them.
 const std::vector<RecordedCommand> kRecordedClaim{
-    {0xA4, true},  {0xA4, true},  {0xA4, true}, {0xA4, true},  {0xA4, true},  {0xA4, true}, {0xB0, false},
-    {0xA4, true},  {0xB0, false}, {0xA4, true}, {0xB0, false}, {0x20, false}, {0xA4, true}, {0xB0, false},
-    {0xB0, false}, {0xB0, false}, {0xA4, true}, {0xB0, false}, {0xB0, false}, {0xB0, false}};
+    {0xA4, true},  {0xA4, true}, {0xA4, true},  {0xA4, true},  {0xA4, true}, {0xB0, false}, {0xA4, true},
+    {0xB0, false}, {0xA4, true}, {0xB0, false}, {0x20, false}, {0xA4, true}, {0xB0, false}, {0xB0, false},
+    {0xB0, false}, {0xA4, true}, {0xB0, false}, {0xB0, false}, {0xB0, false}};
 
 /// The commands it saw while its keys, certificates and PINs were listed.
 const std::vector<RecordedCommand> kRecordedListing{};
@@ -4770,10 +4799,13 @@ TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecognizedByContent)
         EXPECT_TRUE(card.claim(kBarePlatformAtr));
 
         // The plugin's own SELECT of the application, the recognition as
-        // above, then the binding: TokenInfo (5032), the ODF (5031) and the
-        // two directory files the ODF names.
+        // above without its own SELECT of the same application -- answered
+        // from the one just before it, in the probe's transaction -- then
+        // the binding: TokenInfo (5032), the ODF (5031) and the two
+        // directory files the ODF names.
+        ASSERT_EQ(recognition.front(), selectApplication) << "rig: the recognition starts with the same selection";
         Sent claim{selectApplication};
-        claim.insert(claim.end(), recognition.begin(), recognition.end());
+        claim.insert(claim.end(), recognition.begin() + 1, recognition.end());
         claim.insert(claim.end(), {"00A4080C 02 5015", "00A40800 04 50155032 00", "00B00000 18",
                                    "00A40800 04 50155031 00", "00B00000 18", "00A40800 04 50154408 00", "00B00000 CF",
                                    "00A40800 04 50154400 00", "00B00000 4C"});
@@ -5110,7 +5142,7 @@ struct InjectedStateReads
     }
 
     static int readPin(sc_pkcs15_card_t*, sc_pkcs15_object_t* pin, const PinId&, PinCardFacts* facts,
-                       ::pkcs15::SdoObject* /*object*/)
+                       ::pkcs15::SdoObject* /*object*/, LibreSCRS::OpenSc::CurrentDf* /*current*/)
     {
         const int reference = static_cast<const sc_pkcs15_auth_info_t*>(pin->data)->attrs.pin.reference;
         pinsAsked.push_back(reference);
@@ -5125,7 +5157,7 @@ struct InjectedStateReads
     }
 
     static int readKey(sc_pkcs15_card_t*, const sc_path_t& df, unsigned int reference, int* lifeCycle,
-                       ::pkcs15::SdoObject* /*object*/)
+                       ::pkcs15::SdoObject* /*object*/, LibreSCRS::OpenSc::CurrentDf* /*current*/)
     {
         keysAsked.push_back({std::vector<std::uint8_t>(df.value, df.value + df.len), df.type, reference});
         const auto answer = keyAnswers.find(reference);
@@ -5259,7 +5291,8 @@ TEST(OpenscCardState, TheCardOfTheseCasesDescribesBothKeys)
     EXPECT_EQ(application.protection, KeyProtection::Pin);
     EXPECT_EQ(application.pin, std::optional<PinId>{kSecondSuiteUserPin});
     EXPECT_TRUE(application.canSign);
-    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92, 0x93}));
+    // The PINs of one DF together: the two of the master file first.
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x93, 0x92}));
 }
 
 // Only the row that reads state from the card's own objects is ever asked.
@@ -5309,10 +5342,10 @@ TEST(OpenscCardState, OnlyTheRowThatReadsStateIsAsked)
     ASSERT_EQ(card.bindRc, SC_SUCCESS);
     ASSERT_STREQ(card.s->card->driver->short_name, "srbeid2");
     (void)card.readKeys();
-    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92, 0x93}));
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x93, 0x92}));
     EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U);
     (void)card.pinList();
-    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x92, 0x93, 0x86, 0x92, 0x93}));
+    EXPECT_EQ(InjectedStateReads::pinsAsked, (std::vector<int>{0x86, 0x93, 0x92, 0x86, 0x93, 0x92}));
     EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U) << "the listing of the PINs asks about no key";
 }
 
@@ -6159,11 +6192,19 @@ std::size_t expectObjectSelectedThenRead(const OpenscScriptedSdoCard& script, st
         if (controlPartOfObject) {
             ++reads;
             EXPECT_EQ(script.currentDfAt[i], df) << OpenscScriptedSdoCard::hex(cmd);
-            if (i == from) {
-                ADD_FAILURE() << "no SELECT stands before the read";
-            } else {
-                EXPECT_EQ(OpenscScriptedSdoCard::hex(script.log[i - 1]), select);
+            // The DF is selected once for the reads made in it: the last
+            // SELECT before the read is the one that names it.
+            std::optional<std::size_t> lastSelect;
+            for (std::size_t j = i; j > from; --j) {
+                if (script.log[j - 1].ins == 0xA4) {
+                    lastSelect = j - 1;
+                    break;
+                }
             }
+            if (!lastSelect)
+                ADD_FAILURE() << "no SELECT stands before the read";
+            else
+                EXPECT_EQ(OpenscScriptedSdoCard::hex(script.log[*lastSelect]), select);
             if (dfOfLastQuery && *dfOfLastQuery != df)
                 ++afterAnotherDf;
         }
@@ -6219,9 +6260,10 @@ TEST(OpenscSecondSuiteCard, AGlobalPinWithoutAPathIsReadInTheMasterFile)
     EXPECT_EQ(unblocking->state, PinState::Operational);
     EXPECT_EQ(unblocking->retriesLeft, 5);
 
+    // The PINs of one DF are read together, so both are read in the master
+    // file before the PIN of another DF is.
     (void)expectObjectSelectedThenRead(card.script, from, 0x06, 0x3F00, kSelectMasterFile);
-    EXPECT_GT(expectObjectSelectedThenRead(card.script, from, 0x13, 0x3F00, kSelectMasterFile), 0U)
-        << "the unblocking code was never read after a PIN of another DF";
+    (void)expectObjectSelectedThenRead(card.script, from, 0x13, 0x3F00, kSelectMasterFile);
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }
 
@@ -7170,11 +7212,14 @@ struct BoundAndListed : BoundSecondSuiteCard
 
 // The PIN list reads each PIN in its own DF, then the key whose PIN is in
 // transport mode, then asks each condition's own number once in the DF of
-// its object: the root's 13 (once, although the user PIN names it for its
-// change and its unblock), and 2C, 29 and 22 of the signature DF. The keys
+// its object: the root's 13 -- answered from the read of the unblocking
+// code's own object a moment before, so not asked again -- and 2C, 29 and 22
+// of the signature DF. The keys
 // are read the same way, then the PIN of the key that waits for its
-// activation, then the number of its activation. Nothing else is asked:
-// no scan of a DF, and no GET DATA with a path of its own.
+// activation, then the number of its activation. Each DF is selected once:
+// what is read or asked in a DF is read and asked while it is current.
+// Nothing else is asked: no scan of a DF, and no GET DATA with a path of its
+// own.
 TEST(OpenscSecondSuiteSteps, EachListingAsksEachObjectAndEachNumberOnce)
 {
     BoundAndListed card;
@@ -7184,21 +7229,20 @@ TEST(OpenscSecondSuiteSteps, EachListingAsksEachObjectAndEachNumberOnce)
     std::size_t from = card.script.log.size();
     (void)LibreSCRS::OpenSc::pinListOf(*card.s, card.sources);
     EXPECT_EQ(stepsFrom(card.script.log, from),
-              (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "SELECT 0DF5", "DOCP 12", "DOUP 12", "SELECT MF", "DOCP 13",
-                     "DOUP 13", "SELECT 0DF5", "DOCP 46", "SELECT MF", "DOCP 13", "SELECT 0DF5", "DOCP 2C", "DOCP 29",
-                     "DOCP 22"}));
+              (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13", "SELECT 0DF5", "DOCP 12", "DOUP 12",
+                     "DOCP 46", "DOCP 2C", "DOCP 29", "DOCP 22"}));
     // By kind, what the time of the listing is reckoned from: SELECT and GET DATA, and nothing else.
-    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xA4), 6U);
-    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 11U);
-    EXPECT_EQ(card.script.log.size() - from, 17U);
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xA4), 2U);
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 10U);
+    EXPECT_EQ(card.script.log.size() - from, 12U);
 
     from = card.script.log.size();
     (void)LibreSCRS::OpenSc::readKeysOf(*card.s, card.sources);
-    EXPECT_EQ(stepsFrom(card.script.log, from), (Steps{"SELECT 0DF5", "DOCP 46", "SELECT 5015", "DOCP 47",
-                                                       "SELECT 0DF5", "DOCP 12", "DOUP 12", "SELECT 0DF5", "DOCP 22"}));
-    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xA4), 4U);
+    EXPECT_EQ(stepsFrom(card.script.log, from),
+              (Steps{"SELECT 0DF5", "DOCP 46", "DOCP 12", "DOUP 12", "DOCP 22", "SELECT 5015", "DOCP 47"}));
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xA4), 2U);
     EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 5U);
-    EXPECT_EQ(card.script.log.size() - from, 9U);
+    EXPECT_EQ(card.script.log.size() - from, 7U);
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }
 
@@ -7911,8 +7955,7 @@ TEST(OpenscSecondSuiteSteps, APinWithoutADfOfThisCardIsSkippedAndTheOthersAreRea
     // As in EachListingAsksEachObjectAndEachNumberOnce without the signature
     // PIN's reads: its parts (0DF5, 12), the read of its key in transport
     // mode (46) and the conditions its usage part names (2C, 29, 22).
-    EXPECT_EQ(stepsFrom(card.script.log, from),
-              (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "SELECT MF", "DOCP 13", "DOUP 13", "SELECT MF", "DOCP 13"}));
+    EXPECT_EQ(stepsFrom(card.script.log, from), (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13"}));
     EXPECT_TRUE(card.script.unexpected.empty()) << card.firstUnexpected();
 }
 
@@ -8004,7 +8047,7 @@ TEST(OpenscSecondSuiteSteps, APinKnownByTheApplicationAidIsPlacedInTheApplicatio
     const PinId id{0x92, LibreSCRS::Plugin::PinScope::Application, {}};
     LibreSCRS::Plugin::Internal::PinCardFacts facts;
     ::pkcs15::SdoObject object;
-    ASSERT_EQ(card.sources.readPinState(card.s->p15card, card.signaturePin, id, &facts, &object), SC_SUCCESS);
+    ASSERT_EQ(card.sources.readPinState(card.s->p15card, card.signaturePin, id, &facts, &object, nullptr), SC_SUCCESS);
     EXPECT_EQ(object.df, (std::vector<std::uint8_t>{0x50, 0x15}));
 }
 
@@ -8271,4 +8314,426 @@ TEST(OpenscSecondSuiteSteps, ASigningValueTooLongIsRefusedBeforeAnyCommand)
         card, from, card.h.plugin->activateSigningKey(*card.session, key, LibreSCRS::Secure::String{"9753108"}));
     EXPECT_EQ(card.script.card.pin(0x92).retriesLeft, 3);
     EXPECT_EQ(card.script.card.object(0x0DF5, 0x46).lifeCycle, 0x04);
+}
+
+// ── the probe's selection and the driver's ──────────────────────────────────
+//
+// The probe selects the PKCS#15 application; the driver of the second suite
+// starts by selecting it again, the same bytes. Both through the probe's
+// connection, every command recorded as it reached the connection together
+// with whether a transaction was held for it.
+
+namespace {
+
+/// The selection of the PKCS#15 application, without control parameters, as
+/// the probe and the driver send it.
+const std::vector<std::uint8_t>& applicationSelection()
+{
+    static const std::vector<std::uint8_t> bytes{0x00, 0xA4, 0x04, 0x0C, 0x0C, 0xA0, 0x00, 0x00, 0x00,
+                                                 0x63, 0x50, 0x4B, 0x43, 0x53, 0x2D, 0x31, 0x35};
+    return bytes;
+}
+
+/// The scripted card of the second suite offered to the probe.
+struct ProbedSecondSuiteCard
+{
+    struct Sent
+    {
+        std::vector<std::uint8_t> bytes;
+        bool held = false;
+    };
+
+    ProbedSecondSuiteCard()
+        : session(LibreSCRS::SmartCard::Testing::makeDetachedCardSession("ProbeGatesReader")),
+          conn(LibreSCRS::SmartCard::Internal::connectionOf(*session))
+    {
+        conn.setDetachedAtr(OpenscScriptedSdoCard::atr());
+        conn.setDetachedRawResponder([this](std::span<const std::uint8_t> bytes)
+                                         -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+            sent.push_back({std::vector<std::uint8_t>(bytes.begin(), bytes.end()), conn.isTransactionHeld()});
+            if (onCommand)
+                onCommand();
+            if (firstSelectionAnswer && !firstSelectionAnswered && sent.back().bytes == applicationSelection()) {
+                firstSelectionAnswered = true;
+                return *firstSelectionAnswer;
+            }
+            return script(parseShortApdu(bytes));
+        });
+        conn.setDetachedTransactionReleaseObserver([this] { releasedAfter.push_back(sent.size()); });
+    }
+
+    [[nodiscard]] bool claim()
+    {
+        return h.plugin->canHandleConnection(OpenscScriptedSdoCard::atr(), *session);
+    }
+
+    /// How many selections of the application reached the connection.
+    [[nodiscard]] std::size_t applicationSelectionsSent() const
+    {
+        return static_cast<std::size_t>(
+            std::ranges::count(sent, applicationSelection(), [](const Sent& one) { return one.bytes; }));
+    }
+
+    PluginHandle h;
+    std::shared_ptr<CardSession> session;
+    PCSCConnection& conn;
+    OpenscScriptedSdoCard script;
+    std::vector<Sent> sent;
+    /// For each release of a transaction, how many commands had been sent.
+    std::vector<std::size_t> releasedAfter;
+    /// The answer to the first selection of the application in place of the card's.
+    std::optional<APDUResponse> firstSelectionAnswer;
+    bool firstSelectionAnswered = false;
+    /// Run for every command before it is answered.
+    std::function<void()> onCommand;
+};
+
+} // namespace
+
+// The driver's selection right after the probe's, the same bytes, with
+// nothing in between and the card held: the card is asked once.
+TEST(OpenscProbeGates, AdjacentIdenticalSelectOfTheProbeIsNotSentTwice)
+{
+    ProbedSecondSuiteCard card;
+    ASSERT_TRUE(card.claim());
+    ASSERT_FALSE(card.sent.empty());
+    EXPECT_EQ(card.sent.front().bytes, applicationSelection()) << "rig: the probe starts with the selection";
+    EXPECT_EQ(card.applicationSelectionsSent(), 1U);
+    EXPECT_TRUE(card.script.unexpected.empty())
+        << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+}
+
+// Only an answer of 9000 with no data says what the driver's selection
+// would be told. Any other answer to the probe's and the driver's goes to
+// the card as it does without the probe.
+TEST(OpenscProbeGates, SelectAnsweredWithDataOrErrorIsSentAgain)
+{
+    for (const APDUResponse& answer : {sw(0x90, 0x00, {0x6F, 0x00}), sw(0x6A, 0x82)}) {
+        SCOPED_TRACE(statusText(answer) + (answer.data.empty() ? "" : " with data"));
+        ProbedSecondSuiteCard card;
+        card.firstSelectionAnswer = answer;
+        ASSERT_TRUE(card.claim());
+        EXPECT_TRUE(card.firstSelectionAnswered) << "rig: the probe's selection was not answered in its place";
+        EXPECT_EQ(card.applicationSelectionsSent(), 2U);
+    }
+}
+
+// From its selection to the end of the binding the probe holds the card:
+// every command is sent under one transaction, released once, after the
+// last of them.
+TEST(OpenscProbeGates, HoldsOneTransactionFromItsSelectToTheEndOfBinding)
+{
+    ProbedSecondSuiteCard card;
+    ASSERT_TRUE(card.claim());
+    ASSERT_FALSE(card.sent.empty());
+    for (std::size_t i = 0; i < card.sent.size(); ++i)
+        EXPECT_TRUE(card.sent[i].held) << "command " << i << " was sent without a transaction";
+    EXPECT_EQ(card.releasedAfter, (std::vector<std::size_t>{card.sent.size()}));
+    EXPECT_FALSE(card.conn.isTransactionHeld()) << "nothing is left held after the probe";
+}
+
+// A transaction its caller holds is not nested: the probe takes none of its
+// own, releases nothing, and the driver's selection goes to the card.
+TEST(OpenscProbeGates, AnOuterTransactionIsNotNestedAndNothingIsPrimed)
+{
+    ProbedSecondSuiteCard card;
+    {
+        auto outer = LibreSCRS::SmartCard::Internal::CardTransaction::begin(card.conn);
+        ASSERT_TRUE(outer.has_value());
+        ASSERT_TRUE(card.claim());
+        EXPECT_TRUE(card.releasedAfter.empty()) << "the probe released a transaction it does not own";
+        EXPECT_TRUE(card.conn.isTransactionHeld());
+        EXPECT_EQ(card.applicationSelectionsSent(), 2U);
+    }
+    EXPECT_EQ(card.releasedAfter.size(), 1U) << "rig: the outer transaction was released by its owner";
+}
+
+// A transaction the reader refuses leaves the probe as it was without one:
+// it goes on, and the driver's selection goes to the card.
+TEST(OpenscProbeGates, TransactionFailureFallsBackToTodaysProbe)
+{
+    ProbedSecondSuiteCard card;
+    card.conn.setDetachedTransactionFailure(SCARD_E_SHARING_VIOLATION);
+    // Refused for whatever comes before the first command; the bridge's own
+    // transactions after it are granted, so the binding can go on.
+    card.onCommand = [&card] { card.conn.setDetachedTransactionFailure(SCARD_S_SUCCESS); };
+    ASSERT_TRUE(card.claim());
+    ASSERT_FALSE(card.sent.empty());
+    EXPECT_FALSE(card.sent.front().held);
+    EXPECT_EQ(card.applicationSelectionsSent(), 2U);
+}
+
+// ── the connection that answers a selection already made ─────────────────────
+
+namespace {
+
+/// A connection over a detached session whose card answers 9000 to every
+/// command, each one recorded as it reached the wire.
+struct PrimedSelectRig
+{
+    PrimedSelectRig()
+    {
+        LibreSCRS::SmartCard::Internal::connectionOf(*session).setDetachedRawResponder(
+            [this](std::span<const std::uint8_t> bytes)
+                -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+                wire.emplace_back(bytes.begin(), bytes.end());
+                return sw(0x90, 0x00);
+            });
+    }
+
+    std::shared_ptr<CardSession> session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("PrimedSelectReader");
+    std::vector<std::vector<std::uint8_t>> wire;
+    LibreSCRS::SmartCard::SessionConnection conn{*session};
+    LibreSCRS::OpenSc::PrimedSelectConnection primed{conn};
+};
+
+APDUCommand readBinaryCommand()
+{
+    APDUCommand cmd{};
+    cmd.cla = 0x00;
+    cmd.ins = 0xB0;
+    cmd.p1 = 0x00;
+    cmd.p2 = 0x00;
+    cmd.hasLe = true;
+    cmd.le = 0;
+    return cmd;
+}
+
+const std::vector<std::uint8_t> kOtherSelection{0x00, 0xA4, 0x04, 0x0C, 0x07, 0xA0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01};
+
+} // namespace
+
+// The same bytes, with the transaction held: answered 9000, no data, and
+// nothing reaches the wire.
+TEST(OpenscPrimedSelect, TheSameSelectionUnderTheTransactionIsAnsweredWithoutTheWire)
+{
+    PrimedSelectRig rig;
+    auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+    ASSERT_TRUE(txn.has_value());
+    rig.primed.prime(applicationSelection());
+    const auto answer = rig.primed.transmitRaw(applicationSelection());
+    ASSERT_TRUE(answer.has_value());
+    EXPECT_EQ(answer->statusWord(), 0x9000);
+    EXPECT_TRUE(answer->data.empty());
+    EXPECT_TRUE(rig.wire.empty());
+}
+
+// Any exchange in between empties the priming: the selection after it goes
+// to the wire.
+TEST(OpenscPrimedSelect, AnExchangeInBetweenEmptiesThePriming)
+{
+    {
+        PrimedSelectRig rig;
+        auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+        ASSERT_TRUE(txn.has_value());
+        rig.primed.prime(applicationSelection());
+        ASSERT_TRUE(rig.primed.transmit(readBinaryCommand()).has_value());
+        ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+        EXPECT_EQ(rig.wire,
+                  (std::vector<std::vector<std::uint8_t>>{readBinaryCommand().toBytes(), applicationSelection()}));
+    }
+    {
+        PrimedSelectRig rig;
+        auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+        ASSERT_TRUE(txn.has_value());
+        rig.primed.prime(applicationSelection());
+        ASSERT_TRUE(rig.primed.transmitRaw(kOtherSelection).has_value());
+        ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+        EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{kOtherSelection, applicationSelection()}));
+    }
+}
+
+// Other bytes go to the wire.
+TEST(OpenscPrimedSelect, OtherBytesGoToTheWire)
+{
+    PrimedSelectRig rig;
+    auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+    ASSERT_TRUE(txn.has_value());
+    rig.primed.prime(applicationSelection());
+    ASSERT_TRUE(rig.primed.transmitRaw(kOtherSelection).has_value());
+    EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{kOtherSelection}));
+}
+
+// The priming belongs to the transaction it was made in: one that ends, one
+// that begins, and a reconnection each empty it, so the selection after them
+// goes to the wire.
+TEST(OpenscPrimedSelect, ATransactionThatEndsOrBeginsOrAReconnectionEmptiesThePriming)
+{
+    {
+        SCOPED_TRACE("the transaction ends and another begins");
+        PrimedSelectRig rig;
+        {
+            auto first = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+            ASSERT_TRUE(first.has_value());
+            rig.primed.prime(applicationSelection());
+        }
+        ASSERT_FALSE(rig.primed.isTransactionHeld());
+        auto second = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+        ASSERT_TRUE(second.has_value());
+        ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+        EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{applicationSelection()}));
+    }
+    {
+        SCOPED_TRACE("primed before a transaction begins");
+        PrimedSelectRig rig;
+        rig.primed.prime(applicationSelection());
+        auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+        ASSERT_TRUE(txn.has_value());
+        ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+        EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{applicationSelection()}));
+    }
+    {
+        SCOPED_TRACE("a reconnection");
+        PrimedSelectRig rig;
+        auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+        ASSERT_TRUE(txn.has_value());
+        rig.primed.prime(applicationSelection());
+        (void)rig.primed.reconnect();
+        std::optional<LibreSCRS::SmartCard::Internal::CardTransaction> again;
+        if (!rig.primed.isTransactionHeld()) {
+            if (auto began = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed))
+                again.emplace(std::move(*began));
+        }
+        ASSERT_TRUE(rig.primed.isTransactionHeld()) << "rig: no transaction after the reconnection";
+        ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+        EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{applicationSelection()}));
+    }
+}
+
+// Without a held transaction another client may have selected something
+// else in between: the priming is not used.
+TEST(OpenscPrimedSelect, WithoutAHeldTransactionThePrimingIsNotUsed)
+{
+    PrimedSelectRig rig;
+    ASSERT_FALSE(rig.primed.isTransactionHeld());
+    rig.primed.prime(applicationSelection());
+    ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+    EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{applicationSelection()}));
+}
+
+// The priming answers one selection: the next one goes to the wire.
+TEST(OpenscPrimedSelect, ThePrimingIsUsedOnce)
+{
+    PrimedSelectRig rig;
+    auto txn = LibreSCRS::SmartCard::Internal::CardTransaction::begin(rig.primed);
+    ASSERT_TRUE(txn.has_value());
+    rig.primed.prime(applicationSelection());
+    ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+    ASSERT_TRUE(rig.primed.transmitRaw(applicationSelection()).has_value());
+    EXPECT_EQ(rig.wire, (std::vector<std::vector<std::uint8_t>>{applicationSelection()}));
+}
+
+// ── the state of the PINs and keys, one selection per DF ────────────────────
+
+namespace {
+
+/// For each DF of @p script's card, how many times the commands of its log
+/// in [@p from, @p to) selected it for a state read: a SELECT whose last
+/// identifier names the DF, answered next by a query for an object.
+std::map<std::uint16_t, int> stateSelectionsOfEachDf(const OpenscScriptedSdoCard& script, std::size_t from,
+                                                     std::size_t to)
+{
+    std::map<std::uint16_t, int> selections;
+    for (std::size_t i = from; i + 1 < to && i + 1 < script.log.size(); ++i) {
+        const auto& cmd = script.log[i];
+        if (cmd.ins != 0xA4 || cmd.p1 == 0x04 || cmd.data.size() < 2 || cmd.data.size() % 2 != 0)
+            continue;
+        const auto last = static_cast<std::uint16_t>((cmd.data[cmd.data.size() - 2] << 8) | cmd.data.back());
+        if (script.card.dfs.contains(last) && script.log[i + 1].ins == 0xCB)
+            ++selections[last];
+    }
+    return selections;
+}
+
+/// The card with certificates as a holder has it after leaving transport
+/// mode and activating the signature key.
+LibreSCRS::TestSupport::ScriptedSdoCard cardInUseWithTheKeyActivated()
+{
+    auto card = cardWithTheSignaturePinInUse();
+    card.object(0x0DF5, 0x46).lifeCycle = SC_SRBEID2_LCS_ACTIVATED;
+    return card;
+}
+
+} // namespace
+
+// The calls a host makes for the certificates and then for the state of the
+// credentials: within one call, a DF the state reads need is selected once.
+TEST(OpenscCardState, EachDfIsSelectedOncePerCall)
+{
+    const std::pair<const char*, LibreSCRS::TestSupport::ScriptedSdoCard> cards[] = {
+        {"transport mode", secondSuiteCardWithCertificates()},
+        {"in use", cardInUseWithTheKeyActivated()},
+    };
+    for (const auto& [name, state] : cards) {
+        SCOPED_TRACE(name);
+        ClaimedSecondSuiteCard card("OncePerCallReader", state);
+        ASSERT_TRUE(card.claimed);
+        const auto measured = [&card](const char* call, const auto& run) {
+            SCOPED_TRACE(call);
+            const std::size_t from = card.script.log.size();
+            run();
+            const std::size_t to = card.script.log.size();
+            EXPECT_GT(card.count(0xCB, from), 0U) << "rig: the call read no state";
+            for (const auto& [df, times] : stateSelectionsOfEachDf(card.script, from, to))
+                EXPECT_EQ(times, 1) << std::format("DF {:04X}", df);
+        };
+        measured("certificates", [&] { (void)card.h.plugin->readCertificates(*card.session); });
+        measured("keys", [&] { (void)card.h.plugin->readKeys(*card.session); });
+        measured("PINs", [&] { (void)card.h.plugin->getPINList(*card.session); });
+        measured("keys again", [&] { (void)card.h.plugin->readKeys(*card.session); });
+        EXPECT_TRUE(card.script.unexpected.empty())
+            << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+    }
+}
+
+// A number whose object a PIN read of the same call has just read is not
+// asked for again: the PUK's 13, which the user PIN names, is answered from
+// the PUK's own read in the master file. The listing of the PINs a holder
+// makes after the certificates and keys: 2 SELECTs and 9 GET DATA, each DF
+// once and each object once.
+TEST(OpenscCardState, AnObjectReadAsAPinIsNotAskedForAgain)
+{
+    ClaimedSecondSuiteCard card("ReadOnceReader", cardInUseWithTheKeyActivated());
+    ASSERT_TRUE(card.claimed);
+    (void)card.h.plugin->readCertificates(*card.session);
+    (void)card.h.plugin->readKeys(*card.session);
+
+    const std::size_t from = card.script.log.size();
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    EXPECT_EQ(pins.size(), 3U);
+    EXPECT_EQ(stepsFrom(card.script.log, from), (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13",
+                                                       "SELECT 0DF5", "DOCP 12", "DOUP 12", "DOCP 2C", "DOCP 29"}));
+    EXPECT_TRUE(card.script.unexpected.empty())
+        << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
+}
+
+// A card that can no longer be reached is sent nothing more in that call:
+// not the PIN after it, not a key.
+TEST(OpenscCardState, NothingIsSentAfterAnUnreachableCard)
+{
+    ClaimedSecondSuiteCard card("UnreachableStateReader", cardInUseWithTheKeyActivated());
+    ASSERT_TRUE(card.claimed);
+    bool failed = false;
+    std::vector<APDUCommand> after;
+    LibreSCRS::SmartCard::Internal::connectionOf(*card.session)
+        .setDetachedRawResponder([&](std::span<const std::uint8_t> bytes)
+                                     -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+            const APDUCommand cmd = parseShortApdu(bytes);
+            if (failed) {
+                after.push_back(cmd);
+                return card.script(cmd);
+            }
+            if (cmd.ins == 0xCB && card.script.card.currentDf() == 0x0DF5) {
+                failed = true;
+                card.script.log.push_back(cmd);
+                return std::unexpected(
+                    LibreSCRS::SmartCard::TransportError{TransportKind::ProtocolError, "scripted failure"});
+            }
+            return card.script(cmd);
+        });
+
+    (void)card.h.plugin->readKeys(*card.session);
+    ASSERT_TRUE(failed) << "rig: no state read was asked in the signature DF";
+    for (const auto& cmd : after)
+        ADD_FAILURE() << "sent after the card could not be reached: " << OpenscScriptedSdoCard::hex(cmd);
 }

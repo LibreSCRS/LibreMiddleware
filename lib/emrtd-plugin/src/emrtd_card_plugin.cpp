@@ -141,7 +141,8 @@ struct CardAccessProbe
 //             >256-byte file); MF-selection failure; any other SW (incl. the
 //             6285 termination warning); empty data; any throw. Fails closed
 //             to PACE-CAN downstream.
-// The MF-scoped reader leaves the MF selected; the caller re-SELECTs the AID.
+// The MF-scoped reader leaves the MF selected; a caller that reads the
+// application afterwards selects it itself.
 CardAccessProbe probeCardAccess(LibreSCRS::SmartCard::IConnection& conn)
 {
     CardAccessProbe probe;
@@ -246,14 +247,6 @@ public:
                 capability = probeCardAccess(conn).capability;
             } catch (...) {
                 // verdict stays Unknown
-            }
-            // The probe reads at the master file and leaves it selected;
-            // restore the applet DF context the read path assumes.
-            try {
-                static_cast<void>(
-                    LibreSCRS::SmartCard::Internal::orThrow(conn.transmit(LibreSCRS::SmartCard::Internal::selectByAID(
-                        {emrtd::EMRTD_AID, emrtd::EMRTD_AID + emrtd::EMRTD_AID_LEN}, 0x0C))));
-            } catch (...) {
             }
 
             {

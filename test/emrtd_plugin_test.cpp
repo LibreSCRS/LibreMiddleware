@@ -2268,6 +2268,59 @@ TEST(EmrtdInterfaceActivation, ASecondPlainReadSelectsTheApplicationAgain)
     EXPECT_EQ(groupOf(*second.data, "auth_required"), nullptr);
 }
 
+// The probe selects the application once, at its start. What it leaves
+// selected after reading EF.CardAccess at the master file is not put back: a
+// read selects the application itself.
+TEST(EmrtdProbe, EndsWithoutReselectingItsApplication)
+{
+    CardPluginService registry{pluginDir()};
+    auto plugin = findEMRTD(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Scripted Contact Reader");
+    ASSERT_NE(session, nullptr);
+    auto rig = installLdsRig(*session, /*plainLds=*/true);
+    setCardAccessMode(*rig, CardAccessMode::PresentPace);
+
+    ASSERT_TRUE(plugin->canHandleConnection({}, *session));
+
+    const auto selectsOfTheApplication = std::count_if(rig->log.begin(), rig->log.end(), [](const APDUCommand& c) {
+        return c.ins == 0xA4 && c.p1 == 0x04 && c.data == kEmrtdAidBytes;
+    });
+    EXPECT_EQ(selectsOfTheApplication, 1);
+    ASSERT_FALSE(rig->log.empty());
+    EXPECT_TRUE(rig->log.front().ins == 0xA4 && rig->log.front().p1 == 0x04 && rig->log.front().data == kEmrtdAidBytes)
+        << "the probe starts with the selection of its application";
+    EXPECT_TRUE(logContainsMfScopedSelect(*rig, 0x011C)) << "rig: the probe read EF.CardAccess at the master file";
+}
+
+// After the probe the master file is current, and a file of the application
+// does not select there. The read selects the application before anything
+// else, and reads the document.
+TEST(EmrtdRead, SelectsItsApplicationFirst)
+{
+    CardPluginService registry{pluginDir()};
+    auto plugin = findEMRTD(registry);
+    ASSERT_NE(plugin, nullptr);
+
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Scripted Contact Reader");
+    ASSERT_NE(session, nullptr);
+    auto rig = installDfScopedLdsRig(*session);
+
+    ASSERT_TRUE(plugin->canHandleConnection({}, *session));
+    const std::size_t probed = rig->lds->log.size();
+
+    auto rr = plugin->readCard(*session);
+    ASSERT_EQ(rr.status, ReadResult::Status::Ok);
+    ASSERT_TRUE(rr.data.has_value());
+    ASSERT_GT(rig->lds->log.size(), probed);
+    const APDUCommand& first = rig->lds->log[probed];
+    EXPECT_TRUE(first.ins == 0xA4 && first.p1 == 0x04 && first.data == kEmrtdAidBytes)
+        << "the read did not start with the selection of the application";
+    EXPECT_NE(groupOf(*rr.data, "personal"), nullptr);
+    EXPECT_EQ(groupOf(*rr.data, "auth_required"), nullptr);
+}
+
 // ---------------------------------------------------------------------------
 // MF-scoped EF.CardAccess capability probe (tri-state) driving the
 // BAC-by-capability provider branch and the capability-gated deposit branch.
@@ -2526,9 +2579,10 @@ TEST(EmrtdInterfaceActivation, PreReadAuthReportsMrzForBacOnlyDocument)
     }
 }
 
-// The probe reads at the MASTER FILE, inside the discovery transaction, and
-// re-SELECTs the applet AID afterwards — the SELECT-3F00 assertion. A
-// probe reading inside the applet DF could never emit the MF chain.
+// The probe reads at the MASTER FILE, inside the discovery transaction, after
+// its selection of the applet AID and without selecting it again -- the
+// SELECT-3F00 assertion. A probe reading inside the applet DF could never
+// emit the MF chain; a read selects the applet itself.
 TEST(EmrtdInterfaceActivation, CapabilityProbeRunsInsideTheProbeTransaction)
 {
     CardPluginService registry{pluginDir()};
@@ -2555,7 +2609,7 @@ TEST(EmrtdInterfaceActivation, CapabilityProbeRunsInsideTheProbeTransaction)
         *rig, [](const APDUCommand& c) { return c.ins == 0xA4 && c.p1 == 0x04 && c.data == kEmrtdAidBytes; });
     ASSERT_TRUE(mfIdx.has_value());
     ASSERT_TRUE(lastAidIdx.has_value());
-    EXPECT_GT(*lastAidIdx, *mfIdx) << "the applet AID must be re-SELECTed after the MF-scoped probe";
+    EXPECT_LT(*lastAidIdx, *mfIdx) << "the applet AID is not selected again after the MF-scoped probe";
 }
 
 // A plain-readable contact interface stays plain even when EF.CardAccess is

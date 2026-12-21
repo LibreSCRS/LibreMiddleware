@@ -400,17 +400,34 @@ struct CardObjects
     std::span<sc_pkcs15_object_t* const> pins;         ///< SC_PKCS15_TYPE_AUTH_PIN
 };
 
+/// @brief The DF the card has current within one pass of state reads, in
+///        the form @ref dfBelowRoot gives; empty when it is not known.
+///
+/// It holds what the pass's own selections left current and nothing else: it
+/// is emptied before a selection is sent and filled only when the selection
+/// succeeded, and emptied when an exchange fails. A query for an object does
+/// not change it, also when the card refuses the query. The pass holds the
+/// card locked for as long as it keeps one, so no other command reaches the
+/// card in between, and lets it go when the pass ends: nothing is kept from
+/// one call to the next.
+using CurrentDf = std::optional<std::vector<std::uint8_t>>;
+
 /// @brief Signature of the read of one PIN's state from the card, without
 ///        presenting the PIN, as consumed by the listing and change seams.
 ///        The id is the one the PIN's table row carries; it names the DF.
 ///
-///        The last parameter, which may be nullptr, receives the PIN's object as
-///        the card holds it -- its control part, and its usage part where that
-///        was read -- whenever the card gave it, also for a PIN that is not
-///        active. A read that does not fill it gives nothing to ask the card
-///        about the PIN's conditions.
+///        The fifth parameter, which may be nullptr, receives the PIN's object
+///        as the card holds it -- its control part, and its usage part where
+///        that was read -- whenever the card gave it, also for a PIN that is
+///        not active. A read that does not fill it gives nothing to ask the
+///        card about the PIN's conditions.
+///
+///        The last, which may be nullptr, is the DF that is current in the
+///        pass the read belongs to (@ref CurrentDf): the DF of the PIN is not
+///        selected again when it is the one named there, and what the read
+///        leaves current is written back. With nullptr the DF is selected.
 using ReadPinStateFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const LibreSCRS::Plugin::PinId&,
-                               LibreSCRS::Plugin::Internal::PinCardFacts*, ::pkcs15::SdoObject*);
+                               LibreSCRS::Plugin::Internal::PinCardFacts*, ::pkcs15::SdoObject*, CurrentDf*);
 
 /// @brief What asking the card about one PIN came to.
 struct PinStateOutcome
@@ -437,9 +454,10 @@ struct PinStateOutcome
 /// @p lifeCycle holds the status byte as the card gives it, or -1 for a key
 /// that shows none; after any other code it holds nothing. @p object, which
 /// may be nullptr, receives the key's object as the card holds it whenever
-/// the card gave it.
+/// the card gave it. @p current, which may be nullptr, is the DF current in
+/// the pass the read belongs to, as for @ref ReadPinStateFn.
 using ReadKeyStateFn = int (*)(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigned int keyReference,
-                               int* lifeCycle, ::pkcs15::SdoObject* object);
+                               int* lifeCycle, ::pkcs15::SdoObject* object, CurrentDf* current);
 
 /// @brief Signature of one question for an authentication state: the control
 ///        part of the object @p number of the DF that is current, without a
@@ -600,13 +618,14 @@ struct PinListing
 /// The production @ref ReadPinStateFn: the state of one PIN, read from the
 /// card without presenting it, in the DF of the PIN's object.
 int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, const LibreSCRS::Plugin::PinId& id,
-                         LibreSCRS::Plugin::Internal::PinCardFacts* facts, ::pkcs15::SdoObject* object);
+                         LibreSCRS::Plugin::Internal::PinCardFacts* facts, ::pkcs15::SdoObject* object,
+                         CurrentDf* current);
 
 /// The production @ref ReadKeyStateFn: the life cycle status of one key,
 /// read through the driver without using the key; the driver hands back the
 /// card's answer, and the library's rules read it.
 int readKeyStateFromCard(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle,
-                         ::pkcs15::SdoObject* object);
+                         ::pkcs15::SdoObject* object, CurrentDf* current);
 
 /// The production @ref AskAuthStateFn, through the driver's control call.
 int askAuthStateOfCard(sc_card_t* card, std::uint8_t number, LibreSCRS::pkcs15::OwnNumberAnswer* answer);
