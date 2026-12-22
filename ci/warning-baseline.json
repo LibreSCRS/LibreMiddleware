@@ -1,13 +1,17 @@
 {
   "GNU-13": {
-    "min_compile_units": 323,
+    "min_compile_units": 394,
     "project": {
-      "-Wdangling-else": 12,
+      "-Wdangling-else": 11,
       "-Wfree-nonheap-object": 1,
-      "-Wstringop-overflow=": 8,
+      "-Wstringop-overflow=": 6,
       "-Wstringop-overread": 14
     },
-    "system": {},
-    "system_reasons": {}
+    "system": {
+      "-Wstringop-overread": 3
+    },
+    "system_reasons": {
+      "-Wstringop-overread@/usr/include/c++/13/bits/stl_algobase.h:1848": "GCC 13 raises it inside libstdc++'s std::lexicographical_compare_three_way, at the __builtin_memcmp(&*__first1, &*__first2, __blen) that std::vector<unsigned char>'s operator<=> (stl_vector.h:2061) reduces to, reached through std::pair's operator<=>, std::less (stl_function.h:408) and std::_Rb_tree::_M_get_insert_unique_pos: every inlined frame of the block is in /usr/include/c++/13 and not one is ours. The bound it reports, [9223372036854775808, 18446744073709551615], lies entirely above PTRDIFF_MAX, so it is a length the compiler derived for the iterator difference and not one any vector can have. The three blocks come from the key comparison of the std::map<std::pair<std::vector<std::uint8_t>, std::uint8_t>, SdoSearchOutcome> authStates in lib/pkcs15/src/pkcs15_types.h, inserted into by pkcs15_card.cpp, pkcs15_card_plugin.cpp and AuthStateSearchTests.cpp. The other diagnostics of this tag at the same location carry a frame of ours in their chain and are counted as ours, which is where they stay."
+    }
   }
 }
