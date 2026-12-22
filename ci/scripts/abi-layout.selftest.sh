@@ -188,7 +188,10 @@ read -r -d '' PY2 <<'PY' || true
 import sys, pathlib
 p = pathlib.Path(sys.argv[1]) / 'LibreSCRS' / 'Plugin' / 'CardPlugin.h'
 s = p.read_text(encoding='utf-8')
-anchor = '"doActivateSigningKey signPin parameter must be Secure::String const&");'
+# The class names its last virtual in a note; the append goes after the body
+# that follows it, so the case keeps up when a later virtual takes that place.
+anchor = 'Declared as the LAST virtual in the class'
+assert s.count(anchor) == 1, 'CardPlugin.h names no single last virtual'
 i = s.index(anchor)
 j = s.index('\n    }\n', i) + len('\n    }\n')
 s = s[:j] + ('\n    [[nodiscard]] virtual int selftestAppendedVirtual() const { return 0; }\n') + s[j:]
