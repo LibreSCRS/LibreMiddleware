@@ -730,7 +730,6 @@ CardRead readPublicKeySpki(sc_pkcs15_card_t* p15card, const sc_pkcs15_object_t& 
     // still the card's copy: left out, a certificate the copy contradicts
     // would be offered with the key. What follows is dropped, and that is
     // said.
-    const auto element = file[0] == 0x30 ? LibreSCRS::Plugin::Internal::firstObjectOf(file) : std::nullopt;
     const auto warnOfMore = [&] {
         if (file[0] == 0x30 && !LibreSCRS::Plugin::Internal::objectBeforeZeroFilling(file))
             LibreSCRS::log::warnf("opensc: key {:04X}: the file of the public key the card keeps for it holds more "
@@ -748,10 +747,15 @@ CardRead readPublicKeySpki(sc_pkcs15_card_t* p15card, const sc_pkcs15_object_t& 
     // element alone: whether it is a key is the canonical form's to say.
     // Only for an EC-family object: a file OpenSC refuses as the RSA key
     // its object says it is stays undecodable.
-    if (decodeOutcome(rc) == CardRead::Undecodable && ecFamily && element) {
-        warnOfMore();
-        out.assign(element->begin(), element->end());
-        return CardRead::Read;
+    // The element is taken here, where it is used, and not ahead of the read:
+    // an optional span carried across the OpenSC call is reported by GCC 13
+    // as maybe-uninitialized (-Werror) although every path sets it.
+    if (decodeOutcome(rc) == CardRead::Undecodable && ecFamily && file[0] == 0x30) {
+        if (const auto element = LibreSCRS::Plugin::Internal::firstObjectOf(file)) {
+            warnOfMore();
+            out.assign(element->begin(), element->end());
+            return CardRead::Read;
+        }
     }
     return decodeOutcome(rc);
 }
