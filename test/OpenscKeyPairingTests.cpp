@@ -29,7 +29,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <map>
 #include <optional>
@@ -67,7 +66,9 @@ namespace {
 sc_path_t pathOf(const std::vector<std::uint8_t>& bytes)
 {
     sc_path_t path{};
-    std::memcpy(path.value, bytes.data(), bytes.size());
+    // std::copy and not memcpy: an empty vector's data() may be null, and
+    // memcpy takes no null source even for zero bytes.
+    std::copy(bytes.begin(), bytes.end(), path.value);
     path.len = bytes.size();
     path.type = SC_PATH_TYPE_PATH;
     return path;
