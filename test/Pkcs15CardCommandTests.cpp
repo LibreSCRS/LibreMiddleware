@@ -794,7 +794,8 @@ TEST(Pkcs15ChangeAfterVerify, PinThatIsNotListedIsNotChanged)
     auto state = measuredShapeBCard();
     state.setPinLcs(kSignaturePinRef, 0x04);
     auto rig = measuredRig("Command Reader (inactive)", state);
-    ASSERT_EQ(entryOf(host.plugin->getPINList(*rig.session), kSignaturePinId), nullptr);
+    const auto entries = host.plugin->getPINList(*rig.session);
+    ASSERT_EQ(entryOf(entries, kSignaturePinId), nullptr);
     const std::size_t mark = rig.card->log.size();
 
     const auto byChange = host.plugin->changePIN(*rig.session, kSignaturePinId, kTransport, kNewValue);
@@ -1181,7 +1182,8 @@ TEST(Pkcs15UnblockAfterVerify, ExhaustedPukIsBlocked)
 
     // From then on the list offers no unblock, and the code is not presented again.
     const std::size_t mark = rig.card->log.size();
-    const auto* sign = entryOf(host.plugin->getPINList(*rig.session), kSignaturePinId);
+    const auto entries = host.plugin->getPINList(*rig.session);
+    const auto* sign = entryOf(entries, kSignaturePinId);
     ASSERT_NE(sign, nullptr);
     EXPECT_FALSE(sign->unblockable);
     const auto again =
@@ -1297,7 +1299,8 @@ TEST(Pkcs15UnblockAfterVerify, UnblockAndChangeWithNewValue)
         LoadedPlugin host;
         ASSERT_NE(host.plugin, nullptr);
         auto rig = measuredRig("Unblock Reader (new value)", cardWhoseUnblockingCodeAlsoChanges());
-        const auto* sign = entryOf(host.plugin->getPINList(*rig.session), kSignaturePinId);
+        const auto entries = host.plugin->getPINList(*rig.session);
+        const auto* sign = entryOf(entries, kSignaturePinId);
         ASSERT_NE(sign, nullptr);
         ASSERT_EQ(sign->unblockStyle, UnblockStyle::UnblockAndChange);
         const std::size_t mark = rig.card->log.size();
@@ -1607,7 +1610,8 @@ TEST(Pkcs15UnblockAfterVerify, PinThatIsNotListedIsNotUnblocked)
     auto state = cardWithTheSignaturePinBlocked();
     state.setPinLcs(kSignaturePinRef, 0x04);
     auto rig = measuredRig("Unblock Reader (inactive)", state);
-    ASSERT_EQ(entryOf(host.plugin->getPINList(*rig.session), kSignaturePinId), nullptr);
+    const auto entries = host.plugin->getPINList(*rig.session);
+    ASSERT_EQ(entryOf(entries, kSignaturePinId), nullptr);
     const std::size_t mark = rig.card->log.size();
 
     const auto result =

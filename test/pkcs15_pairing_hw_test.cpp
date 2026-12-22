@@ -112,6 +112,9 @@ const KeyData* keyById(const std::vector<KeyData>& keys, const KeyId& id)
     const auto it = std::ranges::find(keys, id, &KeyData::id);
     return it == keys.end() ? nullptr : &*it;
 }
+/// Refused for a list that dies with the call's full expression: the pointer
+/// would outlive it.
+const KeyData* keyById(std::vector<KeyData>&&, const KeyId&) = delete;
 
 // One plugin's claim on one card.
 struct Claim

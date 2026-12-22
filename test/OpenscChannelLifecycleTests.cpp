@@ -3183,6 +3183,10 @@ const LibreSCRS::Plugin::KeyData* keyOf(const std::vector<LibreSCRS::Plugin::Key
     const auto key = std::find_if(keys.begin(), keys.end(), [&](const auto& k) { return k.id == *cert.key; });
     return key == keys.end() ? nullptr : &*key;
 }
+/// Refused for a list that dies with the call's full expression: the pointer
+/// would outlive it.
+const LibreSCRS::Plugin::KeyData* keyOf(std::vector<LibreSCRS::Plugin::KeyData>&&,
+                                        const LibreSCRS::Plugin::CertificateData&) = delete;
 
 /// What a consumer reads: the key each certificate the plugin lists names,
 /// the certificates keyed by label.
@@ -6223,6 +6227,10 @@ const LibreSCRS::Plugin::PinStatusEntry* listedUnder(const std::vector<LibreSCRS
     const auto at = std::find_if(pins.begin(), pins.end(), [&](const auto& entry) { return entry.id == id; });
     return at == pins.end() ? nullptr : &*at;
 }
+/// Refused for a list that dies with the call's full expression: the pointer
+/// would outlive it.
+const LibreSCRS::Plugin::PinStatusEntry* listedUnder(std::vector<LibreSCRS::Plugin::PinStatusEntry>&&,
+                                                     const PinId&) = delete;
 
 } // namespace
 

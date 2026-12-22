@@ -165,6 +165,9 @@ inline const PinStatusEntry* pinById(const std::vector<PinStatusEntry>& pins, co
     const auto it = std::ranges::find(pins, id, &PinStatusEntry::id);
     return it == pins.end() ? nullptr : &*it;
 }
+/// Refused for a list that dies with the call's full expression: the pointer
+/// would outlive it.
+const PinStatusEntry* pinById(std::vector<PinStatusEntry>&&, const PinId&) = delete;
 
 // The readers a test looks at: every reader, or the one LIBRESCRS_TEST_READER
 // names exactly.

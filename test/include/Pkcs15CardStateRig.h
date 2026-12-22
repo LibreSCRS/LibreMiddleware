@@ -92,6 +92,10 @@ inline const LibreSCRS::Plugin::PinStatusEntry* entryOf(const std::vector<LibreS
                                  [&](const LibreSCRS::Plugin::PinStatusEntry& e) { return e.id == id; });
     return at == entries.end() ? nullptr : &*at;
 }
+/// Refused for a list that dies with the call's full expression: the pointer
+/// would outlive it.
+const LibreSCRS::Plugin::PinStatusEntry* entryOf(std::vector<LibreSCRS::Plugin::PinStatusEntry>&&,
+                                                 const LibreSCRS::Plugin::PinId&) = delete;
 
 inline const LibreSCRS::Plugin::KeyData* keyOf(const std::vector<LibreSCRS::Plugin::KeyData>& keys,
                                                const LibreSCRS::Plugin::KeyId& id)
@@ -100,6 +104,22 @@ inline const LibreSCRS::Plugin::KeyData* keyOf(const std::vector<LibreSCRS::Plug
         std::find_if(keys.begin(), keys.end(), [&](const LibreSCRS::Plugin::KeyData& k) { return k.id == id; });
     return at == keys.end() ? nullptr : &*at;
 }
+/// Refused for a list that dies with the call's full expression: the pointer
+/// would outlive it.
+const LibreSCRS::Plugin::KeyData* keyOf(std::vector<LibreSCRS::Plugin::KeyData>&&,
+                                        const LibreSCRS::Plugin::KeyId&) = delete;
+
+/// Whether a lookup accepts a list of type @p List: a named list yes, a
+/// temporary no, so a test written against the temporary does not compile.
+template <typename List>
+concept PinListLookup = requires(List&& list) { entryOf(std::forward<List>(list), kUserPinId); };
+template <typename List>
+concept KeyListLookup =
+    requires(List&& list, const LibreSCRS::Plugin::KeyId& id) { keyOf(std::forward<List>(list), id); };
+static_assert(PinListLookup<std::vector<LibreSCRS::Plugin::PinStatusEntry>&>);
+static_assert(!PinListLookup<std::vector<LibreSCRS::Plugin::PinStatusEntry>>);
+static_assert(KeyListLookup<std::vector<LibreSCRS::Plugin::KeyData>&>);
+static_assert(!KeyListLookup<std::vector<LibreSCRS::Plugin::KeyData>>);
 
 /// The place of a key's activation condition in its rule.
 inline constexpr std::size_t kActivationCondition = 11;
