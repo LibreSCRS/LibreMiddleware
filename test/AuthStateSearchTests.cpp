@@ -3,6 +3,7 @@
 #include "auth_state_search.h"
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <optional>
