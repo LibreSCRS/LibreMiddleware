@@ -1027,6 +1027,10 @@ Notable user-visible changes per release. Format follows
   now the signing certificate first and then only the certificates that
   verify as its issuers, so JAdES `x5c`, XAdES `KeyInfo` and the long-term
   chain no longer start with, or carry, the holder's other certificates.
+- **Long-term signatures with a Serbian card work again.** The ministry signed
+  its Trusted List of 2026-12-21 with a new certificate, the list no longer
+  verified, and B-LT and B-LTA signing failed for want of the issuing CA. Every
+  list signer the ministry publishes is now accepted, not one.
 - **A Trusted List is read only where its signature covers it.** The parser
   looked for providers and pointers anywhere in the document, including inside
   the signature element, whose object content an enveloped signature does not

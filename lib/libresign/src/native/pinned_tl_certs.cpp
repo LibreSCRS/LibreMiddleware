@@ -35,16 +35,16 @@ bool hostMatchesDomain(std::string_view host, std::string_view domain)
 }
 } // namespace
 
-std::span<const uint8_t> pinnedCertForUrl(std::string_view url)
+std::vector<std::span<const uint8_t>> pinnedCertsForUrl(std::string_view url)
 {
     auto host = extractHost(url);
     if (host.empty())
         return {};
 
     if (hostMatchesDomain(host, "ec.europa.eu"))
-        return kEuLotlSigningCert;
+        return {kEuLotlSigningCert};
     if (hostMatchesDomain(host, "mit.gov.rs"))
-        return kSerbianTlSigningCert;
+        return {kSerbianTlSigningCert, kSerbianTlSigningCert2, kSerbianEuTlSigningCert, kSerbianEuTlSigningCert2};
     return {};
 }
 

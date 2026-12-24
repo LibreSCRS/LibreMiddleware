@@ -129,7 +129,7 @@ std::expected<ListBytes, std::string> obtainListBytes(const TrustedListEntry& en
 }
 
 // The verification certificates: the caller's override, else the pinned
-// one, else those the pointing LOTL names.
+// ones, else those the pointing LOTL names.
 std::vector<std::vector<std::uint8_t>> verificationCandidates(const TrustedListEntry& entry)
 {
     std::vector<std::vector<std::uint8_t>> candidates;
@@ -139,8 +139,7 @@ std::vector<std::vector<std::uint8_t>> verificationCandidates(const TrustedListE
             candidates.push_back(std::move(owned));
     }
     if (candidates.empty()) {
-        auto pinnedCert = pinned_certs::pinnedCertForUrl(entry.url);
-        if (!pinnedCert.empty())
+        for (const auto pinnedCert : pinned_certs::pinnedCertsForUrl(entry.url))
             candidates.emplace_back(pinnedCert.begin(), pinnedCert.end());
     }
     if (candidates.empty()) {

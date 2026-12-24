@@ -79,8 +79,8 @@ struct FetchResult
 /// @par Verification cert resolution
 ///  - If @p entry.signingCertPath is non-empty, that file (DER or PEM)
 ///    is the verification anchor.
-///  - Otherwise the pinned-cert table (@ref pinned_certs::pinnedCertForUrl)
-///    is consulted.
+///  - Otherwise the pinned-cert table (@ref pinned_certs::pinnedCertsForUrl)
+///    is consulted, each of its certificates in order.
 ///  - Otherwise every certificate in @p entry.signingCertsDer (named by the
 ///    LOTL that pointed here) is tried in order; the first that verifies
 ///    the signature wins.

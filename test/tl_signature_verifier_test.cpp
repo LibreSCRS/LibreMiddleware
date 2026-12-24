@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <system_error>
@@ -80,9 +81,31 @@ TEST_F(TlSignatureVerifierTest, VerifyRealSerbianTl)
     if (tlXml.empty())
         GTEST_SKIP() << "Serbian TL not available (no network or cache)";
 
-    auto certSpan = pinned_certs::kSerbianTlSigningCert;
-    bool ok = verifier.verify(tlXml, certSpan);
+    bool ok = false;
+    for (const auto cert : pinned_certs::pinnedCertsForUrl("https://www.mit.gov.rs/TrustedList/TSL-RS.xml"))
+        ok = ok || verifier.verify(tlXml, cert);
     EXPECT_TRUE(ok) << "Verification failed: " << verifier.lastError();
+}
+
+// The SHA-256 fingerprints the ministry publishes for its list signers.
+TEST(PinnedCerts, SerbianListPinsEveryPublishedSigner)
+{
+    std::vector<std::string> fingerprints;
+    for (const auto cert : pinned_certs::pinnedCertsForUrl("https://www.mit.gov.rs/TrustedList/TSL-RS.xml")) {
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int size = 0;
+        ASSERT_EQ(EVP_Digest(cert.data(), cert.size(), digest, &size, EVP_sha256(), nullptr), 1);
+        std::string hex;
+        for (unsigned int i = 0; i < size; ++i)
+            hex += std::format("{:02x}", digest[i]);
+        fingerprints.push_back(hex);
+    }
+    EXPECT_EQ(fingerprints, (std::vector<std::string>{
+                                "cfd20b5a6696621266171c7cd3969bce23bbb2910ddf73bbf54e235d26b7e4b1",
+                                "397e057c6d818feaa4e17154aeb88c2071ade2077520de42e092853e73336d2d",
+                                "8ba4e8ba84d152c815bbec39c5c81bdb1987f30a82e743d31a7e8fc240371cc0",
+                                "36ed13f8421f4755b6eb94ef467d80296f80ab41ae3cb8ff7aa8057f712b94d6",
+                            }));
 }
 
 TEST_F(TlSignatureVerifierTest, TamperedContentFails)
@@ -96,9 +119,8 @@ TEST_F(TlSignatureVerifierTest, TamperedContentFails)
     size_t mid = tampered.size() / 2;
     tampered[mid] ^= 0xFF;
 
-    auto certSpan = pinned_certs::kSerbianTlSigningCert;
-    bool ok = verifier.verify(tampered, certSpan);
-    EXPECT_FALSE(ok) << "Tampered TL should not verify";
+    for (const auto cert : pinned_certs::pinnedCertsForUrl("https://www.mit.gov.rs/TrustedList/TSL-RS.xml"))
+        EXPECT_FALSE(verifier.verify(tampered, cert)) << "Tampered TL should not verify";
 }
 
 TEST_F(TlSignatureVerifierTest, WrongCertFails)
