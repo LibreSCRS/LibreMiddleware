@@ -31,8 +31,8 @@ namespace LibreSCRS::pkcs15 {
 /// in; proven impossible when nobody may, or the condition resolved without the target and without a user
 /// authentication nobody read. Otherwise it is not proven either way.
 ///
-/// The target is unblocked by another PIN when exactly one other PIN satisfies the unblock condition in its
-/// normal mode, no user authentication nobody read satisfies it too, and that PIN can be presented right now:
+/// The target is unblocked by another PIN when exactly one other PIN that was read satisfies the unblock
+/// condition in its normal mode, whatever else would satisfy it too, and that PIN can be presented right now:
 /// its usage part was read and it is in normal mode, it is not read as inactive, it has tries left and uses
 /// left, and the target has unblocks left. A counter the object does not carry does not limit, except the
 /// tries of the unblocking PIN, which must have been read. The unblock then also sets a new value when that

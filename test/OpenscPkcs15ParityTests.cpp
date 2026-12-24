@@ -358,12 +358,8 @@ TEST(OpenscPkcs15Parity, AChangeGrantedOnlyToAnotherPinIsTheRowsWhereOnlyItsNumb
 }
 
 // The unblock of the signature PIN asks for the unblocking code's identifier
-// alone. The pkcs15 plugin finds no state for it in the DF and takes the
-// unblocking code as the one that grants the unblock: the holder unblocks
-// with it. The opensc plugin, having asked only that number, cannot tell
-// that no state of the DF grants it: no unblock is offered and the recovery
-// is not known. Everything else is the same.
-TEST(OpenscPkcs15Parity, AnUnblockGrantedOnlyToTheUnblockingCodeIsNotOfferedWhereOnlyItsNumberWasAsked)
+// alone, and that code is enough whatever else would do: both plugins offer it.
+TEST(OpenscPkcs15Parity, AnUnblockGrantedOnlyToTheUnblockingCodeIsOfferedByBoth)
 {
     BothPlugins host;
     ASSERT_NE(host.opensc, nullptr);
@@ -371,34 +367,20 @@ TEST(OpenscPkcs15Parity, AnUnblockGrantedOnlyToTheUnblockingCodeIsNotOfferedWher
     const auto opensc = throughOpensc(host, state, {});
     const auto pkcs15 = throughPkcs15(host, state, {});
 
-    const auto& viaOpensc = pinOf(opensc, kScenarioSignaturePin);
-    EXPECT_FALSE(viaOpensc.unblockable);
-    EXPECT_EQ(viaOpensc.recovery, PinRecovery::Unknown);
-    EXPECT_FALSE(viaOpensc.unblockedBy.has_value());
-    const auto& viaPkcs15 = pinOf(pkcs15, kScenarioSignaturePin);
-    EXPECT_EQ(viaPkcs15.recovery, PinRecovery::HolderViaPuk);
-    EXPECT_EQ(viaPkcs15.unblockedBy, kScenarioUnblockingCode);
-
-    expectTheSamePins(opensc, pkcs15,
-                      {{kScenarioSignaturePin, PinField::Unblockable},
-                       {kScenarioSignaturePin, PinField::UnblockedBy},
-                       {kScenarioSignaturePin, PinField::UnblockStyle},
-                       {kScenarioSignaturePin, PinField::Recovery}});
+    const auto& signature = pinOf(opensc, kScenarioSignaturePin);
+    EXPECT_TRUE(signature.unblockable);
+    EXPECT_EQ(signature.recovery, PinRecovery::HolderViaPuk);
+    EXPECT_EQ(signature.unblockedBy, kScenarioUnblockingCode);
+    expectTheSamePins(opensc, pkcs15);
     expectTheSameKeys(opensc, pkcs15);
 }
 
-// The signature DF refuses to show the state 29, and does not hold 2C: the
-// refusal may hide any object of the DF, so nothing after it is asked there
-// for the PIN list -- not 22 -- and every open question of the DF stays open.
-// Both plugins publish the same counters, states and offers, but for two
-// fields that follow from each plugin's own rule:
-//  - leaving transport mode of the signature PIN: with its change condition
-//    open, that offer is the row's for the PIN's kind, and the opensc plugin
-//    names the signature PIN as a user PIN, which its row does not take out
-//    of transport mode;
-//  - the activation of the signature key: the opensc plugin lists the keys
-//    with a question of their own, the activation's 22, which the card
-//    answers; the pkcs15 plugin asks it in the one search the refusal ended.
+// The signature DF refuses to show the state 29: the unblock condition that
+// names it stays open. The opensc plugin asks nothing else there, and both
+// plugins publish the same PINs. They differ in one field, the activation of
+// the signature key: the opensc plugin takes it from the key's own PIN, which
+// grants it directly; the pkcs15 plugin asks for its number, 22, in the one
+// search the refusal ended.
 TEST(OpenscPkcs15Parity, ARefusalInADfLeavesItsQuestionsOpen)
 {
     BothPlugins host;
@@ -410,14 +392,13 @@ TEST(OpenscPkcs15Parity, ARefusalInADfLeavesItsQuestionsOpen)
     };
     const auto opensc = throughOpensc(host, state, refuse29);
     EXPECT_GT(*answered, 0U) << "the refusal was never given to the opensc plugin";
-    EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x22), 0U) << "a number was asked after the DF refused";
+    EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x22), 0U) << "a number a PIN grants was asked for";
     *answered = 0;
     const auto pkcs15 = throughPkcs15(host, state, refuse29);
     EXPECT_GT(*answered, 0U) << "the refusal was never given to the pkcs15 plugin";
 
-    EXPECT_FALSE(pinOf(opensc, kScenarioSignaturePin).activatable);
-    EXPECT_TRUE(pinOf(pkcs15, kScenarioSignaturePin).activatable);
-    expectTheSamePins(opensc, pkcs15, {{kScenarioSignaturePin, PinField::Activatable}});
+    EXPECT_TRUE(pinOf(opensc, kScenarioSignaturePin).activatable);
+    expectTheSamePins(opensc, pkcs15);
     const auto signatureKey = std::ranges::find(opensc.keys, std::vector<std::uint8_t>{0x46}, &KeyData::cardId);
     ASSERT_NE(signatureKey, opensc.keys.end());
     EXPECT_TRUE(signatureKey->activatable);
@@ -428,18 +409,26 @@ TEST(OpenscPkcs15Parity, ARefusalInADfLeavesItsQuestionsOpen)
 }
 
 // The state the signature PIN's unblock asks for is held under the number
-// its change asks for: the answer to 2C closes the question about 29, which
-// is not asked. Both plugins publish the same.
-TEST(OpenscPkcs15Parity, OneAnswerClosesAnotherQuestion)
+// its change asks for. The pkcs15 plugin finds it there. The opensc plugin
+// never asks for the number of a change, and under 29 the card holds nothing:
+// it offers no unblock and the recovery is not known. Everything else is the
+// same.
+TEST(OpenscPkcs15Parity, AStateHeldUnderTheNumberOfAChangeIsNotFound)
 {
     BothPlugins host;
     ASSERT_NE(host.opensc, nullptr);
     const auto state = LibreSCRS::TestSupport::cardWhoseStateOf29IsHeldUnder2C();
     const auto opensc = throughOpensc(host, state, {});
-    EXPECT_GT(controlQueriesOf(opensc.sentForPins, 0x2C), 0U) << "rig: the number 2C was not asked";
-    EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x29), 0U) << "a question was asked after an answer closed it";
+    EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x2C), 0U) << "the number of a change was asked for";
+    EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x29), 1U);
+    EXPECT_FALSE(pinOf(opensc, kScenarioSignaturePin).unblockable);
     const auto pkcs15 = throughPkcs15(host, state, {});
-    expectTheSamePins(opensc, pkcs15);
+    EXPECT_TRUE(pinOf(pkcs15, kScenarioSignaturePin).unblockable);
+    expectTheSamePins(opensc, pkcs15,
+                      {{kScenarioSignaturePin, PinField::Unblockable},
+                       {kScenarioSignaturePin, PinField::UnblockedBy},
+                       {kScenarioSignaturePin, PinField::UnblockStyle},
+                       {kScenarioSignaturePin, PinField::Recovery}});
     expectTheSameKeys(opensc, pkcs15);
 }
 

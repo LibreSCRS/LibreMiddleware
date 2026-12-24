@@ -325,6 +325,7 @@ TEST(PinCardFacts, UnblockByTwoOtherPinsIsUnknown)
 {
     const auto unblock = resolved({normal(kUnblockingCode), normal(kThirdPin)});
     expectNoUnblockOffer(Card{}.facts(kUnresolved, unblock), PinRecovery::Unknown);
+    expectNoUnblockOffer(Card{}.facts(kUnresolved, withUnreadReference(unblock)), PinRecovery::Unknown);
 }
 
 TEST(PinCardFacts, UnblockThatDidNotResolveIsUnknown)
@@ -342,14 +343,20 @@ TEST(PinCardFacts, UnblockWithNoPinAndNoOtherAuthenticationIsUnknown)
     expectNoUnblockOffer(Card{}.facts(kUnresolved, resolved({})), PinRecovery::Unknown);
 }
 
-TEST(PinCardFacts, UnblockWithAReferenceNobodyReadIsUnknown)
+// Any one alternative is enough: what else would do as well takes nothing from the PIN that was read.
+TEST(PinCardFacts, UnblockByOneOtherPinBesideAReferenceNobodyReadIsStillTheHolders)
 {
-    // The one PIN that was read is then not known to be the only one, and "no PIN of the holder" is not known
-    // either.
     const Card card;
-    const auto onePin = withUnreadReference(resolved({normal(kUnblockingCode)}));
-    expectNoUnblockOffer(card.facts(kUnresolved, onePin), PinRecovery::Unknown);
+    const PinCardFacts f = card.facts(kUnresolved, withUnreadReference(resolved({normal(kUnblockingCode)})));
+    ASSERT_TRUE(f.unblockedBy.has_value());
+    EXPECT_EQ(*f.unblockedBy, card.ids[kUnblockingCode]);
+    EXPECT_EQ(f.unblockStyle, UnblockStyle::ResetOnly);
+    EXPECT_EQ(f.recovery, PinRecovery::HolderViaPuk);
+}
 
+TEST(PinCardFacts, UnblockByNobodyReadIsUnknown)
+{
+    const Card card;
     const auto noPin = withOtherAuthentication(withUnreadReference(resolved({})));
     expectNoUnblockOffer(card.facts(kUnresolved, noPin), PinRecovery::Unknown);
     expectNoUnblockOffer(card.facts(kUnresolved, withUnreadReference(resolved({}))), PinRecovery::Unknown);

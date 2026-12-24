@@ -1963,10 +1963,12 @@ if(LIBRESCRS_VENDOR_OPENSC)
     target_include_directories(OpenscChannelLifecycleTests PRIVATE
         ${PROJECT_BINARY_DIR}/lib/opensc-plugin/generated
         ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}
         ${PROJECT_SOURCE_DIR}/lib/opensc-plugin/src
         ${PROJECT_SOURCE_DIR}/lib/smartcard/src
         ${PROJECT_SOURCE_DIR}/lib/plugin/src
         ${PROJECT_SOURCE_DIR}/lib/pkcs15/src
+        ${PROJECT_SOURCE_DIR}/lib/emrtd-crypto/src
         ${PROJECT_SOURCE_DIR}/lib/LibreSCRS/include
     )
     target_link_libraries(OpenscChannelLifecycleTests PRIVATE
@@ -1975,6 +1977,9 @@ if(LIBRESCRS_VENDOR_OPENSC)
         LibreSCRS_SmartCard
         LibreSCRS_SmartCard_RawDiagnostic
         LibreSCRS_SmartCard_TestHelpers
+        # A real channel to the scripted card, and the card's side of it.
+        LibreSCRS_SecureChannel_ForTests
+        EMRTDCrypto
         SmartCard_Impl
         PKCS15
         opensc_plugin_static_with_deps

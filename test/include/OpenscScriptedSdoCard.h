@@ -13,6 +13,7 @@
 #pragma once
 
 #include "ScriptedSdoCard.h"
+#include "ec_test_key.h"
 
 #include <apdu.h>
 
@@ -21,7 +22,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -140,6 +143,24 @@ struct OpenscScriptedSdoCard
     /// does not take the extended form answers it. The command is in `log`
     /// and never reaches the card; a read with a short Le is answered as ever.
     std::optional<std::uint16_t> refuseExtendedRead;
+    /// The commands arrive inside secure messaging. The card then answers
+    /// some of them outside it, as measured (@ref plainAnswerTo), and the
+    /// rig ends its channel when @ref answeredInPlain says so.
+    bool underSecureMessaging = false;
+    /// The last command was answered outside secure messaging: the card ended
+    /// the session.
+    bool answeredInPlain = false;
+    /// The keys the card signs with, by reference. A card without any does
+    /// not know MANAGE SECURITY ENVIRONMENT and PERFORM SECURITY OPERATION.
+    std::map<std::uint8_t, const EcTestKey*> signsWith;
+
+    /// A new secure messaging session with the card begins.
+    void beginSecureMessaging()
+    {
+        underSecureMessaging = true;
+        answeredInPlain = false;
+        entered.clear();
+    }
 
     /// Answers @p cmd: the card's answer to it, or to what it was rewritten
     /// into. A SELECT that asks for control parameters gets them added to the
@@ -159,6 +180,14 @@ struct OpenscScriptedSdoCard
                 return std::move(*answer);
             }
         }
+        if (underSecureMessaging) {
+            if (const auto plain = plainAnswerTo(cmd)) {
+                answeredInPlain = true;
+                return {{}, static_cast<std::uint8_t>(*plain >> 8), static_cast<std::uint8_t>(*plain)};
+            }
+        }
+        if (!signsWith.empty() && (cmd.ins == 0x22 || cmd.ins == 0x2A))
+            return cmd.ins == 0x22 ? chooseKey(cmd) : sign(cmd);
         if (cmd.ins == 0xA4 && cmd.p1 != 0x04) {
             const bool byIdentifier = cmd.p1 == 0x00 && cmd.data.size() == 2;
             const bool byPath = cmd.p1 == 0x08 && !cmd.data.empty() && cmd.data.size() % 2 == 0;
@@ -167,6 +196,8 @@ struct OpenscScriptedSdoCard
             if ((!byIdentifier && !byPath) || (!wantsNothing && !wantsControlParameters))
                 return refuse(cmd);
             APDUResponse answer = byPath ? selectFromRoot(cmd.data) : card(cmd);
+            if (answer.sw1 == 0x90 && card.dfs.contains(card.selectedFid))
+                entered.insert(card.selectedFid);
             if (answer.sw1 == 0x90 && wantsControlParameters)
                 answer.data = controlParametersOfSelected();
             return answer;
@@ -205,6 +236,66 @@ struct OpenscScriptedSdoCard
     }
 
 private:
+    /// What the card answers @p cmd with outside secure messaging, when it
+    /// does: a query for the card access number or for a number that holds no
+    /// object, the selection by path of a file in a DF other than the
+    /// application's that was not selected itself since the session began, and
+    /// a signature without the right to it.
+    std::optional<std::uint16_t> plainAnswerTo(const APDUCommand& cmd)
+    {
+        if (cmd.ins == 0xCB && cmd.data.size() >= 7) {
+            const std::uint8_t number = cmd.data[6];
+            const auto in = card.objects.find(card.currentDf());
+            if (number == 0x02 || in == card.objects.end() || !in->second.contains(number))
+                return 0x6A88;
+        }
+        if (cmd.ins == 0xA4 && cmd.p1 == 0x08 && cmd.data.size() >= 4) {
+            const auto df = static_cast<std::uint16_t>((cmd.data[0] << 8) | cmd.data[1]);
+            if (df != card.applicationDf && card.dfs.contains(df) && !entered.contains(df))
+                return 0x6F00;
+        }
+        if (cmd.ins == 0x2A && !signsWith.empty() && !mayUse(chosenKey))
+            return 0x6982;
+        return std::nullopt;
+    }
+
+    /// Whether the right the use of the key @p reference asks for was acquired.
+    bool mayUse(std::uint8_t reference)
+    {
+        const auto in = card.objects.find(card.currentDf());
+        if (in == card.objects.end() || !in->second.contains(reference))
+            return false;
+        const auto& rule = in->second.at(reference).acl;
+        return rule.size() > kUseCondition && card.satisfied(rule[kUseCondition], card.currentDf());
+    }
+
+    APDUResponse chooseKey(const APDUCommand& cmd)
+    {
+        chosenKey = cmd.data.empty() ? std::uint8_t{0} : cmd.data.back();
+        return {{}, 0x90, 0x00};
+    }
+
+    /// The signature of the key chosen last. The right to a key for
+    /// signatures of its own is used up by one.
+    APDUResponse sign(const APDUCommand& cmd)
+    {
+        const auto key = signsWith.find(chosenKey);
+        if (key == signsWith.end() || !mayUse(chosenKey))
+            return {{}, 0x69, 0x82};
+        const auto& object = card.objects.at(card.currentDf()).at(chosenKey);
+        if (object.nonRepudiation == 0x01)
+            std::erase_if(card.acquired, [&](const auto& one) {
+                return one.second == static_cast<std::uint8_t>(object.acl[kUseCondition] & 0x7F);
+            });
+        return {key->second->signDer(cmd.data), 0x90, 0x00};
+    }
+
+    /// Where the rule of a key carries the condition for its use.
+    static constexpr std::size_t kUseCondition = 8;
+    /// The DFs selected since secure messaging began.
+    std::set<std::uint16_t> entered;
+    std::uint8_t chosenKey = 0;
+
     APDUResponse refuse(const APDUCommand& cmd)
     {
         unexpected.push_back(cmd);

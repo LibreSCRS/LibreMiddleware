@@ -35,10 +35,7 @@
 #include <session_access.h>
 
 #include "OpenscScriptedSdoCard.h"
-#include "ScriptedSdoCard.h"
 #include "SecondSuiteStateScenarios.h"
-#include "ec_test_key.h"
-#include "test_certificate.h"
 
 #include <gtest/gtest.h>
 
@@ -63,100 +60,13 @@ using LibreSCRS::SmartCard::CardSession;
 using LibreSCRS::SmartCard::Internal::APDUCommand;
 using LibreSCRS::SmartCard::Internal::APDUResponse;
 using LibreSCRS::SmartCard::Testing::SessionAccess;
-using LibreSCRS::TestSupport::derTlv;
-using LibreSCRS::TestSupport::joined;
 using LibreSCRS::TestSupport::OpenscScriptedSdoCard;
-using LibreSCRS::TestSupport::ScriptedSdoCard;
 using Bytes = std::vector<std::uint8_t>;
 
 /// The answer to reset of the card on its contact interface: the platform's
 /// own string, which the first generation shares.
 const Bytes kContactAtr{0x3B, 0xDE, 0x97, 0x00, 0x80, 0x31, 0xFE, 0x45, 0x53, 0x43, 0x45, 0x20,
                         0x38, 0x2E, 0x30, 0x2D, 0x43, 0x32, 0x56, 0x30, 0x0D, 0x0A, 0x2D};
-
-/// The size of the files the certificates are kept in: the one certificate
-/// file measured on the card. The other three are taken to be as large.
-constexpr std::size_t kCertificateFileSize = 2187;
-/// The size of the file of the card's copy of a public key, as measured.
-constexpr std::size_t kPublicKeyFileSize = 592;
-
-/// One record of a certificate directory: certificate @p id in the file at
-/// @p path from the root.
-Bytes certificateRecordAt(std::uint8_t id, const Bytes& path)
-{
-    return derTlv(0x30, joined({derTlv(0x30, {0x0C, 0x04, 0x43, 0x65, 0x72, 0x74}), derTlv(0x30, derTlv(0x04, {id})),
-                                derTlv(0xA1, derTlv(0x30, derTlv(0x30, derTlv(0x04, path))))}));
-}
-
-/// One entry of the object directory: directory @p tag in file @p fid of the
-/// application.
-Bytes odfEntry(std::uint8_t tag, std::uint16_t fid)
-{
-    return derTlv(tag,
-                  derTlv(0x30, derTlv(0x04, {static_cast<std::uint8_t>(fid >> 8), static_cast<std::uint8_t>(fid)})));
-}
-
-/// A key made for this test, with its self-signed certificate: the issuers
-/// whose certificates the card keeps beside the holder's.
-const LibreSCRS::TestSupport::EcTestKey& issuer(int which)
-{
-    static const LibreSCRS::TestSupport::EcTestKey first = LibreSCRS::TestSupport::makeEcTestKey("P-384");
-    static const LibreSCRS::TestSupport::EcTestKey second = LibreSCRS::TestSupport::makeEcTestKey("P-384");
-    return which == 0 ? first : second;
-}
-
-/// The scripted card with the files a contact card of the second applet suite
-/// holds, as measured on such a card, each in its place:
-///  - in the application DF 5015: the object directory, the token
-///    information, the private key directory, two public key directories,
-///    three certificate directories, the authentication object directory, the
-///    card's copy of the application key's public key (440D) and three
-///    certificates (4409, 440A, 440C);
-///  - in the signature DF 0DF5: the certificate of the signature key (0115).
-/// Made up: which certificate is in which file and directory, the size of
-/// three of the certificate files, and the record of the second public key
-/// directory, which names the same copy of the key under an id no private key
-/// has.
-ScriptedSdoCard firstListingCard()
-{
-    const auto& signing = LibreSCRS::TestSupport::secondSuiteSignatureCertificateKey();
-    const auto& application = LibreSCRS::TestSupport::secondSuiteApplicationCertificateKey();
-    constexpr std::uint16_t odf = 0x5031, puKdf = 0x4401, trustedPuKdf = 0x4402, cdf = 0x4404, trustedCdf = 0x4405,
-                            usefulCdf = 0x4406, publicKey = 0x440D, applicationCertificate = 0x4409,
-                            firstIssuerCertificate = 0x440A, secondIssuerCertificate = 0x440C,
-                            signatureCertificate = 0x0115;
-    const auto inApplication = [](std::uint16_t fid) {
-        return Bytes{0x3F, 0x00, 0x50, 0x15, static_cast<std::uint8_t>(fid >> 8), static_cast<std::uint8_t>(fid)};
-    };
-    const Bytes inSignatureDf = {0x3F, 0x00, 0x0D, 0xF5, 0x01, 0x15};
-
-    ScriptedSdoCard card = LibreSCRS::TestSupport::measuredShapeBCard();
-    for (const std::uint16_t fid : {puKdf, trustedPuKdf, cdf, trustedCdf, usefulCdf, publicKey, applicationCertificate,
-                                    firstIssuerCertificate, secondIssuerCertificate})
-        card.parentOf[fid] = card.applicationDf;
-    card.parentOf[signatureCertificate] = 0x0DF5;
-
-    card.files[odf] = joined({card.files[odf], odfEntry(0xA1, puKdf), odfEntry(0xA2, trustedPuKdf), odfEntry(0xA4, cdf),
-                              odfEntry(0xA5, trustedCdf), odfEntry(0xA6, usefulCdf)});
-    card.files[cdf] = joined(
-        {certificateRecordAt(0x46, inSignatureDf), certificateRecordAt(0x47, inApplication(applicationCertificate))});
-    card.files[trustedCdf] = certificateRecordAt(0x81, inApplication(firstIssuerCertificate));
-    card.files[usefulCdf] = certificateRecordAt(0x82, inApplication(secondIssuerCertificate));
-    card.files[puKdf] = LibreSCRS::TestSupport::publicKeyRecord(
-        {0x47}, 0x47, LibreSCRS::TestSupport::PublicKeyAtPath{inApplication(publicKey)});
-    card.files[trustedPuKdf] = LibreSCRS::TestSupport::publicKeyRecord(
-        {0x91}, 0x11, LibreSCRS::TestSupport::PublicKeyAtPath{inApplication(publicKey)});
-
-    const auto filled = [](const Bytes& object, std::size_t size) {
-        return LibreSCRS::TestSupport::withFilling(object, size > object.size() ? size - object.size() : 0);
-    };
-    card.files[publicKey] = filled(LibreSCRS::TestSupport::spkiOf(application.certDer), kPublicKeyFileSize);
-    card.files[applicationCertificate] = filled(application.certDer, kCertificateFileSize);
-    card.files[firstIssuerCertificate] = filled(issuer(0).certDer, kCertificateFileSize);
-    card.files[secondIssuerCertificate] = filled(issuer(1).certDer, kCertificateFileSize);
-    card.files[signatureCertificate] = filled(signing.certDer, kCertificateFileSize);
-    return card;
-}
 
 enum class Step { Recognition, CertificateListing };
 
@@ -182,7 +92,7 @@ struct Sent
 /// typed or raw -- to it, recording who sent it in which step.
 struct FirstListingRig
 {
-    FirstListingRig() : script(OpenscScriptedSdoCard::onContact(firstListingCard()))
+    FirstListingRig() : script(OpenscScriptedSdoCard::onContact(LibreSCRS::TestSupport::secondSuiteCardWithItsFiles()))
     {
         session = SessionAccess::detached("first-listing-reader");
         auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*session);

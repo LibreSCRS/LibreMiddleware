@@ -127,6 +127,7 @@ struct ScriptedSdoCard : ScriptedPkcs15Card
 
         // PIN.
         std::optional<std::uint8_t> reference; ///< What the directory names it by, whole; empty: nothing does.
+        bool unnamed = false;                  ///< Its control part carries the identifier 0000.
         std::uint8_t transportAuthId = 0;      ///< Granted instead of authId; 00: not in transport mode.
         std::vector<std::uint8_t> value;
         std::optional<int> retriesMax, retriesLeft, unblocksLeft, usesMax, usesLeft;
@@ -628,7 +629,8 @@ private:
                 typeField.insert(typeField.end(), crt.begin(), crt.end());
         }
         std::vector<std::uint8_t> fields =
-            joined({derTlv(0x82, typeField), derTlv(0x83, {0x00, o.orf}), derTlv(0x86, o.acl)});
+            joined({derTlv(0x82, typeField), derTlv(0x83, {0x00, o.unnamed ? std::uint8_t{0x00} : o.orf}),
+                    derTlv(0x86, o.acl)});
         const auto add = [&fields](std::uint8_t tag, const std::vector<std::uint8_t>& value) {
             const auto field = derTlv(tag, value);
             fields.insert(fields.end(), field.begin(), field.end());

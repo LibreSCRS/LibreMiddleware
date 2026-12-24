@@ -20,7 +20,7 @@ Copyright: 2001-2026 OpenSC contributors
 License: LGPL-2.1-or-later
 
 Files: thirdparty/opensc-source/src/libopensc/*srbeid*
- thirdparty/opensc-source/src/tests/unittests/srbeid2-sdo.c
+ thirdparty/opensc-source/src/tests/unittests/srbeid2-driver.c
 Copyright: 2026 LibreSCRS contributors
 License: LGPL-2.1-or-later
 

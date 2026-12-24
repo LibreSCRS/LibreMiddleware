@@ -87,14 +87,15 @@ public:
 
         det::incrementSSC(ssc);
 
-        // MAC input: SSC || pad(header) || DO'87 || DO'97, padded to 16.
+        // MAC input: SSC || pad(header) || DO'87 || DO'97, padded to 16 when
+        // there is a data object to pad.
         const std::vector<std::uint8_t> header = {cla, ins, p1, p2};
         const auto paddedHeader = det::pad(header, 16);
         std::vector<std::uint8_t> macInput = ssc;
         macInput.insert(macInput.end(), paddedHeader.begin(), paddedHeader.end());
         macInput.insert(macInput.end(), do87.begin(), do87.end());
         macInput.insert(macInput.end(), do97.begin(), do97.end());
-        auto expected = det::aesCMAC(macKey, det::pad(macInput, 16));
+        auto expected = det::aesCMAC(macKey, do87.empty() && do97.empty() ? macInput : det::pad(macInput, 16));
         expected.resize(8);
 
         if (receivedMac.size() < 8 ||
@@ -129,8 +130,9 @@ public:
     }
 
 private:
-    // DO'87 = 87 len 01 <ciphertext>; IV = E(K_Enc, SSC) with the command's
-    // SSC (BSI TR-03110 E.1), ISO 9797-1 method 2 padding.
+    // DO'87 = 87 len 01 <ciphertext>, or DO'85 = 85 len <ciphertext>; IV =
+    // E(K_Enc, SSC) with the command's SSC (BSI TR-03110 E.1), ISO 9797-1
+    // method 2 padding.
     std::vector<std::uint8_t> decryptCommandData(const std::vector<std::uint8_t>& do87) const
     {
         namespace det = emrtd::crypto::detail;
@@ -145,10 +147,14 @@ private:
         } else {
             pos += 3;
         }
-        if (pos >= do87.size() || do87[pos] != 0x01) {
-            return {};
+        // DO'85, for an odd INS, has no padding indicator.
+        if (do87[0] == 0x87) {
+            if (pos >= do87.size() || do87[pos] != 0x01) {
+                return {};
+            }
+            ++pos;
         }
-        const std::vector<std::uint8_t> ct(do87.begin() + static_cast<std::ptrdiff_t>(pos + 1), do87.end());
+        const std::vector<std::uint8_t> ct(do87.begin() + static_cast<std::ptrdiff_t>(pos), do87.end());
         const auto iv = det::aesEncrypt(enc, ssc);
         return det::unpad(det::aesDecrypt(enc, ct, iv));
     }
@@ -196,7 +202,7 @@ private:
             if (pos + total > wrapped.size()) {
                 return false;
             }
-            if (tag == 0x87) {
+            if (tag == 0x87 || tag == 0x85) {
                 do87.assign(wrapped.begin() + static_cast<std::ptrdiff_t>(pos),
                             wrapped.begin() + static_cast<std::ptrdiff_t>(pos + total));
             } else if (tag == 0x97) {

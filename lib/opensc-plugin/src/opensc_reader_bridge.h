@@ -26,6 +26,20 @@ class ISecureChannel;
 
 namespace LibreSCRS::OpenSc::Bridge {
 
+/// How the last command given to the bridge ended. OpenSC reports a refusal by
+/// the card and a failure of its transport in the same code (6700 and a wrong
+/// length), so who has to tell them apart reads it here.
+struct LastExchange
+{
+    enum class Kind {
+        None,     ///< No command was given since this was reset.
+        Answered, ///< The card answered, with @ref statusWord.
+        Failed,   ///< The command got no answer.
+    };
+    Kind kind = Kind::None;
+    std::uint16_t statusWord = 0;
+};
+
 /// Per-reader private data (the libopensc @c reader->drv_data). Mirrors the
 /// role of @c struct pcsc_private_data in reader-pcsc.c, but holds only a
 /// non-owning pointer to the LM connection plus the bridge's transaction
@@ -49,6 +63,7 @@ struct BridgeData
     /// tunnel branch. Default-constructed (never-cancellable) until the
     /// plugin installs the running operation's token alongside @c channel.
     LibreSCRS::CancelToken token;
+    LastExchange last;
 };
 
 /// Heap-allocated block that keeps the @c sc_reader, its private data, and
@@ -93,6 +108,10 @@ private:
 /// and call @c sc_connect_card(&bridge.reader, &card).
 void initBridgeReader(sc_context_t* ctx, OpenScBridge& bridge, std::span<const std::uint8_t> atr);
 
+/// @ref BridgeData::last of the bridge reader @p card was connected on.
+/// @pre @p card was connected on a reader of @ref initBridgeReader.
+[[nodiscard]] LastExchange& lastExchangeOf(const sc_card_t& card) noexcept;
+
 /// The longest answer the bridge reader takes once it receives extended
 /// reads (@ref receiveExtendedReads).
 inline constexpr std::size_t kExtendedRecvSize = 65536;
@@ -104,7 +123,11 @@ void useShortApdus(OpenScBridge& bridge) noexcept;
 /// Lets @p bridge receive answers of up to @ref kExtendedRecvSize bytes. What
 /// it sends stays at 255 bytes: a longer send limit would change how every
 /// command with more than 255 bytes of data is encoded, and reading is all
-/// that needs the longer answer.
+/// that needs the longer answer. Under a channel, the channel fits each read
+/// to what the card announced. Without one, a READ BINARY refused for its
+/// length is repeated once with a short Le, and when that gives data the
+/// bridge is back at the short limit; OpenSC gets the outcome of the last read
+/// sent, a card reset included.
 void receiveExtendedReads(OpenScBridge& bridge) noexcept;
 
 } // namespace LibreSCRS::OpenSc::Bridge

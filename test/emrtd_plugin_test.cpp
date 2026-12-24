@@ -790,10 +790,12 @@ TEST(EMRTDHardwareTest, StreamingGroupOrder)
             << "presence should arrive before personal";
     }
 
-    // "security_status" should be the last group delivered
+    // "security_status" closes the document; only a national annex comes after it
     auto secIt = std::find(result.groupOrder.begin(), result.groupOrder.end(), "security_status");
     if (secIt != result.groupOrder.end()) {
-        EXPECT_EQ(secIt, result.groupOrder.end() - 1) << "security_status should be the last group delivered";
+        EXPECT_TRUE(std::all_of(secIt + 1, result.groupOrder.end(), [](const std::string& key) {
+            return key.starts_with("annex.");
+        })) << "only annex groups may follow security_status";
     }
 }
 

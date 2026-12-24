@@ -60,12 +60,34 @@ public:
     std::size_t perAnswer = std::numeric_limits<std::size_t>::max();
     /// Every READ BINARY seen: offset and Le.
     std::vector<std::pair<std::size_t, std::size_t>> reads;
+    /// As under PACE: a file named while its folder is not current ends the channel.
+    bool folderFirst{false};
+    bool channelLost{false};
+    std::size_t folderSelects{0};
 
     void install(FakePCSCConnection& conn)
     {
         conn.setResponder([this](const LibreSCRS::SmartCard::Internal::APDUCommand& cmd) {
             LibreSCRS::SmartCard::Internal::APDUResponse r;
+            if (channelLost) {
+                r.sw1 = 0x6F;
+                r.sw2 = 0x00;
+                return r;
+            }
+            if (cmd.ins == 0xA4 && cmd.data == std::vector<std::uint8_t>{0x0F, 0xF3}) {
+                ++folderSelects;
+                folderCurrent = !files.empty();
+                r.sw1 = folderCurrent ? 0x90 : 0x6A;
+                r.sw2 = folderCurrent ? 0x00 : 0x82;
+                return r;
+            }
             if (cmd.ins == 0xA4) {
+                if (folderFirst && !folderCurrent) {
+                    channelLost = true;
+                    r.sw1 = 0x6F;
+                    r.sw2 = 0x00;
+                    return r;
+                }
                 // Path is relative to the master file: <df><fid>, no leading 3F00.
                 if (cmd.data.size() < 4 || cmd.data[0] != 0x0F || cmd.data[1] != 0xF3) {
                     r.sw1 = 0x6A;
@@ -102,6 +124,7 @@ public:
 
 private:
     std::uint16_t selected{0};
+    bool folderCurrent{false};
 };
 
 std::vector<std::uint8_t> le(std::uint16_t v)
@@ -212,6 +235,20 @@ TEST(RsAnnexReader, EmitsDataGroupAndItsOwnVerdictGroup)
     EXPECT_EQ(textOf(groups[1].fields.at(1)), "NOT_PERFORMED");
 }
 
+// Under PACE the card answers a file of a folder that is not current in plain,
+// and the channel is gone for everything that follows.
+TEST(RsAnnexReader, SelectsTheFolderOnceBeforeItsFiles)
+{
+    auto card = goodCard();
+    card.folderFirst = true;
+    const auto groups = readWith(card, annexEntry());
+
+    EXPECT_FALSE(card.channelLost);
+    EXPECT_EQ(card.folderSelects, 1u);
+    ASSERT_EQ(groups.size(), 2u);
+    EXPECT_EQ(textOf(groups[1].fields.at(0)), "PASSED");
+}
+
 // Each file is asked for whole: the first body read asks for what the container
 // header says is left, and a card that answers less is read on from there.
 TEST(RsAnnexReader, ContainerIsAskedForWholeAndShortAnswersAreContinued)
@@ -233,6 +270,46 @@ TEST(RsAnnexReader, ContainerIsAskedForWholeAndShortAnswersAreContinued)
     };
     EXPECT_TRUE(seen({Core::kContainerHeaderSize, body}));
     EXPECT_TRUE(seen({Core::kContainerHeaderSize + 40, body - 40}));
+}
+
+// Without a folder there is nothing to select, and nothing is sent.
+TEST(RsAnnexReader, AnEntryWithoutAFolderSendsNothing)
+{
+    for (const auto& path : {std::vector<std::uint8_t>{}, std::vector<std::uint8_t>{0x3F, 0x00}}) {
+        FakePCSCConnection conn;
+        std::size_t sent = 0;
+        conn.setResponder([&sent](const LibreSCRS::SmartCard::Internal::APDUCommand&) {
+            ++sent;
+            LibreSCRS::SmartCard::Internal::APDUResponse r;
+            r.sw1 = 0x6F;
+            r.sw2 = 0x00;
+            return r;
+        });
+        EfDirEntry entry = annexEntry();
+        entry.path = path;
+        AnnexContext ctx;
+        ctx.conn = &conn;
+        EXPECT_TRUE(RsAnnexReader{}.read(entry, ctx).empty());
+        EXPECT_EQ(sent, 0U);
+    }
+}
+
+// A refused folder ends the read: no file of it is named.
+TEST(RsAnnexReader, ARefusedFolderIsNotReadFrom)
+{
+    FakePCSCConnection conn;
+    std::size_t sent = 0;
+    conn.setResponder([&sent](const LibreSCRS::SmartCard::Internal::APDUCommand&) {
+        ++sent;
+        LibreSCRS::SmartCard::Internal::APDUResponse r;
+        r.sw1 = 0x6A;
+        r.sw2 = 0x82;
+        return r;
+    });
+    AnnexContext ctx;
+    ctx.conn = &conn;
+    EXPECT_TRUE(RsAnnexReader{}.read(annexEntry(), ctx).empty());
+    EXPECT_EQ(sent, 1U);
 }
 
 // The contract that protects every other card in the field.

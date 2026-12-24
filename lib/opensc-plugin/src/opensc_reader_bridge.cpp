@@ -44,9 +44,9 @@ int failedExchange(const LibreSCRS::SmartCard::TransportError& error) noexcept
 }
 
 // Tunnel branch: forward one sc_apdu through the live LM secure channel.
-// The sc_apdu is mapped FIELD-BY-FIELD into an APDUCommand (short cases
-// only) — the channel does its own SM wire encoding, so the raw branch's
-// sc_apdu_get_octets serialisation must not run here. The channel unwraps
+// The sc_apdu is mapped FIELD-BY-FIELD into an APDUCommand (short cases and
+// an extended Le) — the channel does its own SM wire encoding, so the raw
+// branch's sc_apdu_get_octets serialisation must not run here. The channel unwraps
 // the response, so libopensc's GET RESPONSE (61xx) and 6Cxx retry logic
 // above this op keep operating on the raw SW exactly as on the raw branch.
 int tunnelTransmit(BridgeData& d, sc_apdu_t* apdu)
@@ -64,6 +64,12 @@ int tunnelTransmit(BridgeData& d, sc_apdu_t* apdu)
         cmd.hasLe = true;
         cmd.le = apdu->le == 256 ? 0 : static_cast<uint16_t>(apdu->le);
         break;
+    case SC_APDU_CASE_2_EXT:
+        // Only a READ BINARY comes here; the channel fits it to what the card
+        // takes under protection.
+        cmd.hasLe = true;
+        cmd.le = static_cast<uint16_t>(std::min<size_t>(apdu->le, 0xFFFF));
+        break;
     case SC_APDU_CASE_3_SHORT:
         cmd.data.assign(apdu->data, apdu->data + apdu->datalen);
         cmd.hasLe = false;
@@ -74,10 +80,7 @@ int tunnelTransmit(BridgeData& d, sc_apdu_t* apdu)
         cmd.le = apdu->le == 256 ? 0 : static_cast<uint16_t>(apdu->le);
         break;
     default:
-        // Extended APDUs cannot occur: the reader takes extended reads only
-        // on a run the ruling lets read the card's state, which no run under
-        // a secure channel is (connectAndBind), so the tunnel keeps the
-        // short-APDU sizes (255/256).
+        // Extended data cannot occur: the send limit is always the short one.
         return SC_ERROR_NOT_SUPPORTED;
     }
 
@@ -109,28 +112,6 @@ int tunnelTransmit(BridgeData& d, sc_apdu_t* apdu)
     }
 }
 
-// C-linkage reader-op callbacks. extern "C" makes them assignment-compatible
-// with the sc_reader_operations C function-pointer fields (no language-linkage
-// mismatch under -Wpedantic). All are noexcept at the C boundary: a C++
-// exception must never cross the libopensc C frames, so transmit/lock catch
-// everything and return an SC error code instead. The unique prefix + hidden
-// plugin visibility keep them off any export surface.
-extern "C" {
-
-int librescrs_opensc_bridge_connect(sc_reader_t* /*reader*/)
-{
-    // The LM CardSession owns connect/disconnect; the card is already open and
-    // reader->atr was pre-populated by initBridgeReader. Nothing to do.
-    return SC_SUCCESS;
-}
-
-int librescrs_opensc_bridge_disconnect(sc_reader_t* /*reader*/)
-{
-    return SC_SUCCESS; // LM owns the real connection lifecycle.
-}
-
-namespace {
-
 // Wipes a byte buffer when the scope ends, whichever way it ends.
 struct WipeOnExit
 {
@@ -141,17 +122,9 @@ struct WipeOnExit
     }
 };
 
-} // namespace
-
-int librescrs_opensc_bridge_transmit(sc_reader_t* reader, sc_apdu_t* apdu)
+// Raw branch: one exchange on the connection.
+int rawExchange(sc_reader_t* reader, BridgeData& d, sc_apdu_t* apdu)
 {
-    auto* d = static_cast<BridgeData*>(reader->drv_data);
-    if (d == nullptr || d->conn == nullptr)
-        return SC_ERROR_TRANSMIT_FAILED;
-
-    if (d->channel != nullptr)
-        return tunnelTransmit(*d, apdu);
-
     // Mirror reader-pcsc.c:pcsc_transmit so the bridge is byte-identical to the
     // real PC/SC reader op — only the wire call differs (the single LM
     // connection instead of SCardTransmit). OpenSC encodes the APDU (case / Lc /
@@ -181,7 +154,7 @@ int librescrs_opensc_bridge_transmit(sc_reader_t* reader, sc_apdu_t* apdu)
         }
     };
     try {
-        auto answer = d->conn->transmitRaw(std::span<const std::uint8_t>(sbuf, ssize));
+        auto answer = d.conn->transmitRaw(std::span<const std::uint8_t>(sbuf, ssize));
         releaseCommand();
         if (!answer)
             return failedExchange(answer.error());
@@ -200,6 +173,81 @@ int librescrs_opensc_bridge_transmit(sc_reader_t* reader, sc_apdu_t* apdu)
         releaseCommand();
         return SC_ERROR_TRANSMIT_FAILED;
     }
+}
+
+// Whether an extended READ BINARY that ended with @p r was refused for its
+// length, by the card or by a reader that does not carry it. A reset is not:
+// the card lost its state, and the caller has to know.
+bool refusedForItsLength(int r, const sc_apdu_t& apdu) noexcept
+{
+    if (r != SC_SUCCESS)
+        return r == SC_ERROR_TRANSMIT_FAILED;
+    switch ((apdu.sw1 << 8) | apdu.sw2) {
+    case 0x6700:
+    case 0x6A86:
+    case 0x6A87:
+    case 0x6B00:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Raw branch: the exchange, and for a refused extended READ BINARY the same
+// read once more with a short Le. When that gives data, the reader stays at
+// the short limit until the next binding. The outcome is that of the last
+// read sent.
+int rawTransmit(sc_reader_t* reader, BridgeData& d, sc_apdu_t* apdu)
+{
+    const size_t room = apdu->resplen;
+    const int r = rawExchange(reader, d, apdu);
+    // The macro has no parentheses of its own.
+    if (apdu->ins != 0xB0 || apdu->cse != (SC_APDU_CASE_2_EXT) || !refusedForItsLength(r, *apdu))
+        return r;
+
+    apdu->cse = SC_APDU_CASE_2_SHORT;
+    apdu->le = SC_READER_SHORT_APDU_MAX_RECV_SIZE;
+    apdu->resplen = room;
+    const int again = rawExchange(reader, d, apdu);
+    if (again == SC_SUCCESS && apdu->resplen > 0) {
+        reader->max_recv_size = SC_READER_SHORT_APDU_MAX_RECV_SIZE;
+        LibreSCRS::Internal::warnNoexcept("OpenSC bridge: extended read refused, reading short until the next binding");
+    }
+    return again;
+}
+
+// C-linkage reader-op callbacks. extern "C" makes them assignment-compatible
+// with the sc_reader_operations C function-pointer fields (no language-linkage
+// mismatch under -Wpedantic). All are noexcept at the C boundary: a C++
+// exception must never cross the libopensc C frames, so transmit/lock catch
+// everything and return an SC error code instead. The unique prefix + hidden
+// plugin visibility keep them off any export surface.
+extern "C" {
+
+int librescrs_opensc_bridge_connect(sc_reader_t* /*reader*/)
+{
+    // The LM CardSession owns connect/disconnect; the card is already open and
+    // reader->atr was pre-populated by initBridgeReader. Nothing to do.
+    return SC_SUCCESS;
+}
+
+int librescrs_opensc_bridge_disconnect(sc_reader_t* /*reader*/)
+{
+    return SC_SUCCESS; // LM owns the real connection lifecycle.
+}
+
+int librescrs_opensc_bridge_transmit(sc_reader_t* reader, sc_apdu_t* apdu)
+{
+    auto* d = static_cast<BridgeData*>(reader->drv_data);
+    if (d == nullptr)
+        return SC_ERROR_TRANSMIT_FAILED;
+    int r = SC_ERROR_TRANSMIT_FAILED;
+    if (d->conn != nullptr)
+        r = d->channel != nullptr ? tunnelTransmit(*d, apdu) : rawTransmit(reader, *d, apdu);
+    d->last = r == SC_SUCCESS
+                  ? LastExchange{LastExchange::Kind::Answered, static_cast<std::uint16_t>((apdu->sw1 << 8) | apdu->sw2)}
+                  : LastExchange{LastExchange::Kind::Failed, 0};
+    return r;
 }
 
 int librescrs_opensc_bridge_lock(sc_reader_t* reader)
@@ -272,6 +320,11 @@ void initBridgeReader(sc_context_t* ctx, OpenScBridge& bridge, std::span<const s
     if (n > 0)
         std::memcpy(reader.atr.value, atr.data(), n);
     reader.atr.len = n;
+}
+
+LastExchange& lastExchangeOf(const sc_card_t& card) noexcept
+{
+    return static_cast<BridgeData*>(card.reader->drv_data)->last;
 }
 
 void useShortApdus(OpenScBridge& bridge) noexcept

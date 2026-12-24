@@ -41,16 +41,13 @@ unset OPENSC_PIN_TREE OPENSC_PIN_UPSTREAM_BASE OPENSC_PIN_EXPECTED_DELTA
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=s GIT_AUTHOR_EMAIL=s@e GIT_COMMITTER_NAME=s GIT_COMMITTER_EMAIL=s@e
 
-# What the fixture layer is expected to differ from its base by: the five
+# What the fixture layer is expected to differ from its base by: the two
 # driver files the gate looks for, one header and one build file. It holds
 # every file of the gate's driver list, since a layer without one of them is
 # the case of a tree without the driver.
 delta='src/libopensc/Makefile.am
 src/libopensc/card-srbeid2.c
 src/libopensc/pkcs15-srbeid2.c
-src/libopensc/srbeid2-iface.c
-src/libopensc/srbeid2-pin.c
-src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.h'
 
 # The files the bound branch differs from upstream by: the set the gate ships
@@ -59,27 +56,21 @@ src/sm/sm-eac.h'
 # purpose: a pin bump that changes one and not the other turns this self-test
 # red.
 shipped_delta='.gitignore
+doc/files/files.html
+doc/files/opensc.conf.5.xml.in
 src/libopensc/Makefile.am
 src/libopensc/Makefile.mak
 src/libopensc/card-srbeid2.c
-src/libopensc/card-srbeid2.h
 src/libopensc/cardctl.h
 src/libopensc/cards.h
 src/libopensc/ctx.c
 src/libopensc/pkcs15-srbeid2.c
 src/libopensc/pkcs15-syn.c
 src/libopensc/pkcs15-syn.h
-src/libopensc/srbeid2-iface.c
-src/libopensc/srbeid2-pin.c
-src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.c
 src/sm/sm-eac.h
 src/tests/unittests/Makefile.am
-src/tests/unittests/Makefile.mak
-src/tests/unittests/srbeid2-driver.c
-src/tests/unittests/srbeid2-iface.c
-src/tests/unittests/srbeid2-pin.c
-src/tests/unittests/srbeid2-sdo.c'
+src/tests/unittests/srbeid2-driver.c'
 
 fatal() { echo "FATAL: $*" >&2; exit 2; }
 
@@ -172,16 +163,16 @@ verdict() {
 layer="$shipped_delta" tree "$work/case_1"
 pinned "case_1 the shipped layer on a clean tree passes" 0 "" "" "$work/case_1"
 
-# case_1a -- the shipped layer without the interface helpers of the driver,
-# which the driver cannot be linked without.
-layer="$shipped_delta" tree "$work/case_1a" without src/libopensc/srbeid2-iface.c
-pinned "case_1a a layer without src/libopensc/srbeid2-iface.c is reported" 1 \
-    "(b) src/libopensc/srbeid2-iface.c is an expected file" red "$work/case_1a"
+# case_1a -- the shipped layer without the PACE helpers of the driver, which
+# the driver cannot be linked without.
+layer="$shipped_delta" tree "$work/case_1a" without src/sm/sm-eac.c
+pinned "case_1a a layer without src/sm/sm-eac.c is reported" 1 \
+    "(b) src/sm/sm-eac.c is an expected file" red "$work/case_1a"
 
-# case_1b -- the shipped layer without the unit test of those helpers.
-layer="$shipped_delta" tree "$work/case_1b" without src/tests/unittests/srbeid2-iface.c
-pinned "case_1b a layer without src/tests/unittests/srbeid2-iface.c is reported" 1 \
-    "(b) src/tests/unittests/srbeid2-iface.c is an expected file" red "$work/case_1b"
+# case_1b -- the shipped layer without the unit test of the driver.
+layer="$shipped_delta" tree "$work/case_1b" without src/tests/unittests/srbeid2-driver.c
+pinned "case_1b a layer without src/tests/unittests/srbeid2-driver.c is reported" 1 \
+    "(b) src/tests/unittests/srbeid2-driver.c is an expected file" red "$work/case_1b"
 
 # case_2 -- the bound commit does not carry the driver.
 tree "$work/case_2" without src/libopensc/card-srbeid2.c

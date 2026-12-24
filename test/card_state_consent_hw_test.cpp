@@ -55,6 +55,8 @@
 //   * Right before the first presentation the state is read once more, by
 //     whatever is about to present, and the step SKIPs unless it is still
 //     the state that was judged.
+//   * The steps are for a card on contact: a session under secure messaging
+//     SKIPs.
 //   * After the step the state is read again and held to what the step is to
 //     leave behind.
 //   * Once anything was presented the card is reset before the step ends, on
@@ -502,6 +504,9 @@ void expectCounters(const State& before, const State& after, const Moves& moves 
 // states, for the reason of a SKIP: what was judged is not what is there.
 std::optional<std::string> movedSince(const State& before, const CardPlugin& plugin, CardSession& session)
 {
+    // The question after a step is a plain VERIFY, which would end the channel.
+    if (session.hasLiveSecureChannel())
+        return "the session is under secure messaging: these steps are for a card on contact";
     const State now = stateOf(plugin, session);
     if (now == before)
         return std::nullopt;

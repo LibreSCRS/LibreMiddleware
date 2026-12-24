@@ -594,7 +594,9 @@ public:
     ///       presents no PIN; the OpenSC plugin sends the operation to the
     ///       card without a VERIFY unless the key is
     ///       @ref KeyData::alwaysAuthenticate, and the card answers by the
-    ///       state the session is in.
+    ///       state the session is in. On a card whose PIN and key state it
+    ///       reads from the card's own objects it refuses, as the PKCS#15
+    ///       plugin does.
     /// @since 4.0
     /// @note NVI wrapper. Plugins override @ref doSign instead.
     [[nodiscard]] SignResult sign(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,

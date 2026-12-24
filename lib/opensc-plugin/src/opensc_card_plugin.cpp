@@ -930,10 +930,61 @@ using AfterDfFn = std::function<void(const std::vector<std::uint8_t>& df, const 
                                      bool answeredSoFar)>;
 
 std::vector<PinStateOutcome> readPinStatesIn(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
-                                             const char* driverShortName, bool stateReadAllowed, ReadPinStateFn readFn,
-                                             StatePass& pass, const AfterDfFn& afterDf);
+                                             const char* driverShortName, ReadPinStateFn readFn, StatePass& pass,
+                                             const AfterDfFn& afterDf);
 
 } // namespace
+
+namespace {
+
+/// Whether the commands of @p session go through a secure channel now.
+bool underChannel(const OpenSCSession& session) noexcept
+{
+    return session.bridge != nullptr && session.bridge->data.channel != nullptr;
+}
+
+/// Whether the channel @p session runs under ended. Nothing it was asked
+/// since says anything of the card.
+bool channelLost(const OpenSCSession& session) noexcept
+{
+    return underChannel(session) &&
+           session.bridge->data.channel->state() != LibreSCRS::SecureChannel::ChannelState::Open;
+}
+
+} // namespace
+
+bool selectDfsOfFiles(OpenSCSession& session)
+{
+    if (!session.rowReadsState || !underChannel(session) || session.p15card == nullptr)
+        return true;
+    sc_pkcs15_card_t& p15card = *session.p15card;
+    const auto application = p15card.file_app != nullptr ? dfBelowRoot(p15card, p15card.file_app->path) : std::nullopt;
+    std::vector<std::vector<std::uint8_t>> selected;
+    const auto selectDfOf = [&](const sc_path_t& file) {
+        // dfBelowRoot leaves any other path as written: it names no place below the root.
+        if (file.len < 2 || file.value[0] != 0x3F || (file.value[1] != 0x00 && file.value[1] != 0xFF))
+            return;
+        auto df = dfBelowRoot(p15card, file);
+        if (!df || df->size() <= 2)
+            return;
+        df->resize(df->size() - 2);
+        if (df == application || std::ranges::find(selected, *df) != selected.end())
+            return;
+        selected.push_back(*df);
+        sc_path_t path = *sc_get_mf_path();
+        int rc = sc_append_path_id(&path, df->data(), df->size());
+        if (rc == SC_SUCCESS)
+            rc = sc_select_file(session.card, &path, nullptr);
+        if (rc != SC_SUCCESS)
+            LibreSCRS::log::warnf("opensc: selecting the DF {} before its files failed ({})",
+                                  LibreSCRS::Internal::hexEncode(*df), rc);
+    };
+    for (const auto* object : allObjectsOfType(&p15card, SC_PKCS15_TYPE_PUBKEY))
+        selectDfOf(static_cast<const sc_pkcs15_pubkey_info_t*>(object->data)->path);
+    for (const auto* object : allObjectsOfType(&p15card, SC_PKCS15_TYPE_CERT_X509))
+        selectDfOf(static_cast<const sc_pkcs15_cert_info_t*>(object->data)->path);
+    return !channelLost(session);
+}
 
 namespace {
 
@@ -949,17 +1000,18 @@ KeyTableBuild keyTableOfIn(OpenSCSession& session, const KeyTableSources& source
     const auto publicKeys = allObjectsOfType(p15card, SC_PKCS15_TYPE_PUBKEY);
     const auto certificates = allObjectsOfType(p15card, SC_PKCS15_TYPE_CERT_X509);
     const auto pins = allObjectsOfType(p15card, SC_PKCS15_TYPE_AUTH_PIN);
+    if (!selectDfsOfFiles(session))
+        return {};
     auto build = buildKeyTable(*p15card, session.card, {keys, publicKeys, certificates, pins}, sources);
     // The reads of the table selected files of their own.
     pass.forget();
 
     // The state of the PINs, after every other read of the table. Nothing is
     // asked, and nothing below changes, off the row that reads state from
-    // the card's own objects and in a run that may not.
+    // the card's own objects.
     const auto pinRows = pinTableOf(*p15card, pins.data(), static_cast<int>(pins.size()));
-    const auto pinStates =
-        readPinStatesIn(*p15card, pins.data(), static_cast<int>(pins.size()), driverShortNameOf(session.card),
-                        session.stateReadAllowed, sources.readPinState, pass, {});
+    const auto pinStates = readPinStatesIn(*p15card, pins.data(), static_cast<int>(pins.size()),
+                                           driverShortNameOf(session.card), sources.readPinState, pass, {});
     std::vector<LibreSCRS::Plugin::PinId> inactivePins;
     bool everyPinAnswered = true;
     for (std::size_t i = 0; i < pinStates.size() && i < pinRows.size(); ++i) {
@@ -1234,21 +1286,13 @@ bool efDirAdvertisesAppletSuiteGen2(const std::function<std::expected<LibreSCRS:
     return false;
 }
 
-StateReadRuling ruleStateRead(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s) noexcept
+bool takesExtendedReads(const sc_card_t& card) noexcept
 {
-    s.stateReadAllowed = !s.requiresPace && !cardSession.activatedProtocol().has_value();
-    return StateReadRuling{s};
-}
-
-bool takesExtendedReads(const sc_card_t& card, bool stateReadAllowed) noexcept
-{
-    // The driver of the second suite reads with extended length where it
-    // runs without PACE; the bridge then has to take the longer answer.
-    // Under a secure channel the ruling says no, and the tunnel carries short
-    // APDUs only. Every other driver keeps the short sizes, whatever it
-    // declares, so the bytes it sends stay as they were.
-    return stateReadAllowed && (card.caps & SC_CARD_CAP_APDU_EXT) != 0 && card.driver != nullptr &&
-           card.driver->short_name != nullptr && std::string_view{card.driver->short_name} == "srbeid2";
+    // The driver of the second suite reads with extended length; the bridge
+    // then has to take the longer answer. Every other driver keeps the short
+    // sizes, whatever it declares, so the bytes it sends stay as they were.
+    return (card.caps & SC_CARD_CAP_APDU_EXT) != 0 && card.driver != nullptr && card.driver->short_name != nullptr &&
+           std::string_view{card.driver->short_name} == "srbeid2";
 }
 
 int connectAndBind(OpenSCSession& s) noexcept
@@ -1257,7 +1301,8 @@ int connectAndBind(OpenSCSession& s) noexcept
     const int r = sc_connect_card(&s.bridge->reader, &s.card);
     if (r != SC_SUCCESS)
         return r;
-    if (takesExtendedReads(*s.card, s.stateReadAllowed)) {
+    s.rowReadsState = readsStateFromCard(driverShortNameOf(s.card));
+    if (takesExtendedReads(*s.card)) {
         LibreSCRS::OpenSc::Bridge::receiveExtendedReads(*s.bridge);
         s.card->max_recv_size = LibreSCRS::OpenSc::Bridge::kExtendedRecvSize;
     }
@@ -1284,6 +1329,7 @@ ChannelRunReport runWithChannelPtr(OpenSCSession& s, LibreSCRS::SecureChannel::I
     if (!s.bound) {
         r = connectAndBind(s);
         s.bound = (r == SC_SUCCESS);
+        s.boundUnderChannel = channel != nullptr;
     }
     if (r == SC_SUCCESS) {
         report.ran = true;
@@ -1365,7 +1411,9 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
     std::optional<LibreSCRS::SmartCard::Internal::CardTransaction> rawTxn;
     std::optional<LibreSCRS::SecureChannel::SessionChannel> heldChannel;
     LibreSCRS::SecureChannel::ISecureChannel* channel = nullptr;
-    if (s.requiresPace) {
+    // On the row that reads state a contact session goes under the channel
+    // another plugin opened on it: a plain command would end that channel.
+    if (s.requiresPace || (s.rowReadsState && cardSession.activatedProtocol())) {
         // Ride the protocol that already holds a live SM tunnel on this
         // session (e.g. PACE from the emrtd display flow) rather than
         // assuming PACE-CAN (pkcs15-plugin precedent). The CAN itself flows
@@ -1390,6 +1438,9 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
             heldChannel.emplace(cardSession);
             channel = &*heldChannel;
         }
+        // Bound on the contact path: once more, under the channel.
+        if (!s.requiresPace && s.bound && !s.boundUnderChannel)
+            s.resetCardState();
     } else if (!connection.isTransactionHeld()) {
         // Guarded on isTransactionHeld(): CardTransaction is not re-entrant and
         // an outer owner (a host that already took one) must not be nested.
@@ -1405,11 +1456,28 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
             rawTxn.emplace(std::move(*began));
         }
     }
-    // For this body alone (ruleStateRead).
-    const StateReadRuling ruling = ruleStateRead(cardSession, s);
     return runWithChannelPtr(s, channel, token, fn, [&holder, &rawTxn]() {
         holder.reset();
         rawTxn.reset();
+    });
+}
+
+void listWithOneRepeat(const RunOperationFn& run, const std::function<void()>& discardChannel, const ListingFn& listing)
+{
+    const auto first = run([&](OpenSCSession& session) {
+        if (session.p15card != nullptr)
+            listing(session, keyTableSourcesOf(session.p15card));
+    });
+    if (!first.channelFatal)
+        return;
+    LibreSCRS::log::warnf("opensc: the secure channel ended in a listing; it is made once more without the questions");
+    discardChannel();
+    (void)run([&](OpenSCSession& session) {
+        if (session.p15card == nullptr)
+            return;
+        auto sources = keyTableSourcesOf(session.p15card);
+        sources.askAuthState = nullptr;
+        listing(session, sources);
     });
 }
 
@@ -1574,10 +1642,9 @@ bool pinCanBeAsked(const sc_pkcs15_card_t& card, const sc_pkcs15_auth_info_t& in
 
 namespace {
 
-/// The path the DF of an object is selected by for the driver's control
-/// call: @p df itself, or for a DF known by an AID alone, which that call
-/// does not select, the path from the root to @p below, its form below the
-/// root (@ref dfBelowRoot).
+/// The path the DF of an object is selected by before the object is read:
+/// @p df itself, or for a DF known by an AID alone the path from the root to
+/// @p below, its form below the root (@ref dfBelowRoot).
 sc_path_t selectionOf(const sc_path_t& df, const std::vector<std::uint8_t>& below)
 {
     if (df.len > 0)
@@ -1588,27 +1655,51 @@ sc_path_t selectionOf(const sc_path_t& df, const std::vector<std::uint8_t>& belo
     return path;
 }
 
-/// One part of the object @p orf through the driver's control call: after
-/// selecting @p df when it is not nullptr, in the DF that is current
-/// otherwise. @p answer receives the bytes and @p sw the status word.
-/// @return the code of the call: anything but SC_SUCCESS is a command that
-///         did not reach the card or a selection that failed.
-int dataObjectPart(sc_card_t* card, const sc_path_t* df, std::uint8_t orf, int part, std::vector<u8>& answer,
+/// The parts of a security data object, each by the tag the driver's
+/// @c sc_get_data takes for the object number 0.
+enum class DataObjectPart : unsigned int {
+    Control = 0xBF8000, ///< The control parameters, template 62.
+    Usage = 0x7F4100,   ///< The usage parameters, template 7F41.
+};
+
+/// One part of the object @p orf by @c sc_get_data, under one card lock:
+/// after selecting @p df when it is not nullptr, in the DF that is current
+/// otherwise. @p answer receives the bytes and @p sw the card's status word;
+/// 00 and 02, the numbers the driver never asks about, hold no object, which
+/// is 6A88. The status word comes from the bridge: OpenSC's code for a refusal
+/// may as well be one of its transport.
+/// @return SC_SUCCESS for every answer of the card. Anything else is a
+///         command that got no answer or a selection that failed.
+int dataObjectPart(sc_card_t* card, const sc_path_t* df, std::uint8_t orf, DataObjectPart part, std::vector<u8>& answer,
                    unsigned int& sw)
 {
+    using LibreSCRS::OpenSc::Bridge::LastExchange;
+
     answer.assign(SC_MAX_APDU_RESP_SIZE, 0);
-    sc_cardctl_srbeid2_data_object_t query{};
-    if (df != nullptr)
-        query.path = *df;
-    query.orf = orf;
-    query.part = part;
-    query.data = answer.data();
-    query.data_len = answer.size();
-    const int rc = sc_card_ctl(card, SC_CARDCTL_SRBEID2_GET_DATA_OBJECT, &query);
+    int rc = sc_lock(card);
     if (rc != SC_SUCCESS)
         return rc;
-    answer.resize(query.data_len);
-    sw = query.sw;
+    if (df != nullptr)
+        rc = sc_select_file(card, df, nullptr);
+    if (rc != SC_SUCCESS) {
+        sc_unlock(card);
+        return rc;
+    }
+    LastExchange& last = LibreSCRS::OpenSc::Bridge::lastExchangeOf(*card);
+    last = {};
+    rc = sc_get_data(card, static_cast<unsigned int>(part) | orf, answer.data(), answer.size());
+    const LastExchange exchange = last;
+    sc_unlock(card);
+
+    answer.resize(rc > 0 ? static_cast<std::size_t>(rc) : 0);
+    if (rc >= 0)
+        sw = 0x9000;
+    else if (exchange.kind == LastExchange::Kind::Answered)
+        sw = exchange.statusWord;
+    else if (exchange.kind == LastExchange::Kind::None && rc == SC_ERROR_NOT_SUPPORTED && (orf == 0x00 || orf == 0x02))
+        sw = 0x6A88;
+    else
+        return rc;
     return SC_SUCCESS;
 }
 
@@ -1681,7 +1772,7 @@ int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, 
     if (current != nullptr && !alreadyCurrent)
         current->reset();
     const sc_path_t selected = selectionOf(df, *below);
-    rc = dataObjectPart(card, alreadyCurrent ? nullptr : &selected, orf, SC_SRBEID2_DATA_OBJECT_CONTROL, controlBytes,
+    rc = dataObjectPart(card, alreadyCurrent ? nullptr : &selected, orf, DataObjectPart::Control, controlBytes,
                         controlSw);
     if (current != nullptr) {
         if (rc == SC_SUCCESS)
@@ -1702,7 +1793,7 @@ int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, 
     const bool usable = read && !::pkcs15::readAsInactive(*read);
     const bool usedUp = read && (read->counters.retriesLeft == 0 || read->counters.usesLeft == 0);
     if (usable) {
-        rc = dataObjectPart(card, nullptr, orf, SC_SRBEID2_DATA_OBJECT_USAGE, usageBytes, usageSw);
+        rc = dataObjectPart(card, nullptr, orf, DataObjectPart::Usage, usageBytes, usageSw);
         if (rc != SC_SUCCESS && current != nullptr)
             current->reset();
         if (rc == SC_SUCCESS) {
@@ -1743,13 +1834,13 @@ namespace {
 /// before it that is not asked yet is still asked. A card that can no longer
 /// be reached is sent nothing more, and a PIN not asked by then is Failed.
 std::vector<PinStateOutcome> readPinStatesIn(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
-                                             const char* driverShortName, bool stateReadAllowed, ReadPinStateFn readFn,
-                                             StatePass& pass, const AfterDfFn& afterDf)
+                                             const char* driverShortName, ReadPinStateFn readFn, StatePass& pass,
+                                             const AfterDfFn& afterDf)
 {
     namespace Internal = LibreSCRS::Plugin::Internal;
 
     std::vector<PinStateOutcome> outcomes;
-    if (!readsStateFromCard(driverShortName) || !stateReadAllowed || readFn == nullptr)
+    if (!readsStateFromCard(driverShortName) || readFn == nullptr)
         return outcomes;
 
     const auto pins = pinTableOf(card, pinObjs, pinCount);
@@ -1810,20 +1901,20 @@ std::vector<PinStateOutcome> readPinStatesIn(sc_pkcs15_card_t& card, sc_pkcs15_o
 ///
 /// Nothing is asked, and the result is empty, unless the family row of
 /// @p driverShortName says the state of its PINs is read from the card's own
-/// objects and @p stateReadAllowed says this run may read them. An object
-/// the card cannot be asked about -- not a PIN, a reference that is not one
-/// byte, no DF to be asked in -- is Failed without a call and the reads go
-/// on. The first read the card fails ends them: the PINs after it are Failed.
-/// A PIN the card says is not active is Inactive and ends nothing. The PINs
-/// are asked DF by DF, under one lock of the card (@ref readPinStatesIn).
+/// objects. An object the card cannot be asked about -- not a PIN, a
+/// reference that is not one byte, no DF to be asked in -- is Failed without a
+/// call and the reads go on. The first read the card fails ends them: the PINs
+/// after it are Failed. A PIN the card says is not active is Inactive and ends
+/// nothing. The PINs are asked DF by DF, under one lock of the card
+/// (@ref readPinStatesIn).
 ///
 /// Non-member seam (same rationale as @ref buildPinStatusEntries): a test
 /// injects @p readFn and counts its calls.
 std::vector<PinStateOutcome> readPinStates(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
-                                           const char* driverShortName, bool stateReadAllowed, ReadPinStateFn readFn)
+                                           const char* driverShortName, ReadPinStateFn readFn)
 {
     StatePass pass(card.card);
-    return readPinStatesIn(card, pinObjs, pinCount, driverShortName, stateReadAllowed, readFn, pass, {});
+    return readPinStatesIn(card, pinObjs, pinCount, driverShortName, readFn, pass, {});
 }
 
 /// @brief Builds lifecycle-classified PIN entries from parsed PKCS#15 auth
@@ -1982,22 +2073,19 @@ bool keyObjectDf(const sc_pkcs15_card_t& card, const sc_pkcs15_prkey_info_t& inf
 } // namespace
 
 /// @brief Reads the life cycle status of one key from the card without
-///        using the key, through the control call of the card's driver. The
-///        production @ref ReadKeyStateFn.
+///        using the key. The production @ref ReadKeyStateFn.
 ///
-/// The driver selects @p df and reads the control parameters of the key
-/// object under one card lock, and hands back the answer as the card gave
-/// it. The answer is read by the library's own rules (@ref
+/// @p df is selected and the control parameters of the key object are read
+/// under one card lock. The answer is read by the library's own rules (@ref
 /// LibreSCRS::pkcs15::sdoAnswer): it must be the object of the key
 /// reference, whole, and of a key type. The values of the status byte are
-/// the card's (SC_SRBEID2_LCS_*, in the header that declares the call); -1
-/// when the object shows none.
+/// the card's (::pkcs15::kSdoLifeCycle*); -1 when the object shows none.
 ///
-/// @return SC_SUCCESS, or an error: the driver's -- SC_ERROR_NOT_SUPPORTED
-///         from a driver that has no such call --, the one the card's status
-///         word maps to, or SC_ERROR_UNKNOWN_DATA_RECEIVED for an answer that
-///         is not such an object; SC_ERROR_INVALID_ARGUMENTS, without a
-///         command, for a DF that has no form below the root (@ref dfBelowRoot).
+/// @return SC_SUCCESS, or an error: of the selection or of a command without
+///         an answer, the one the card's status word maps to, or
+///         SC_ERROR_UNKNOWN_DATA_RECEIVED for an answer that is not such an
+///         object; SC_ERROR_INVALID_ARGUMENTS, without a command, for a DF
+///         that has no form below the root (@ref dfBelowRoot).
 ///
 /// @p current, which may be nullptr, is the DF current in the pass of the
 /// read, as for @ref readPinStateFromCard.
@@ -2018,8 +2106,7 @@ int readKeyStateFromCard(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigne
     if (current != nullptr && !alreadyCurrent)
         current->reset();
     const sc_path_t selected = selectionOf(df, *below);
-    const int rc =
-        dataObjectPart(card, alreadyCurrent ? nullptr : &selected, orf, SC_SRBEID2_DATA_OBJECT_CONTROL, answer, sw);
+    const int rc = dataObjectPart(card, alreadyCurrent ? nullptr : &selected, orf, DataObjectPart::Control, answer, sw);
     if (current != nullptr) {
         if (rc == SC_SUCCESS)
             *current = *below;
@@ -2042,16 +2129,15 @@ int readKeyStateFromCard(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigne
 }
 
 /// @brief One question for an authentication state: the control part of the
-///        object @p number of the DF that is current, through the driver's
-///        control call and without a selection. The production @ref
-///        AskAuthStateFn.
+///        object @p number of the DF that is current, without a selection.
+///        The production @ref AskAuthStateFn.
 int askAuthStateOfCard(sc_card_t* card, std::uint8_t number, LibreSCRS::pkcs15::OwnNumberAnswer* answer)
 {
     if (card == nullptr || answer == nullptr)
         return SC_ERROR_INVALID_ARGUMENTS;
     std::vector<u8> bytes;
     unsigned int sw = 0;
-    const int rc = dataObjectPart(card, nullptr, number, SC_SRBEID2_DATA_OBJECT_CONTROL, bytes, sw);
+    const int rc = dataObjectPart(card, nullptr, number, DataObjectPart::Control, bytes, sw);
     if (rc != SC_SUCCESS)
         return rc;
     auto said = LibreSCRS::pkcs15::sdoAnswer(static_cast<std::uint16_t>(sw), bytes, number);
@@ -2180,25 +2266,68 @@ std::optional<std::size_t> onePinRowOf(const LibreSCRS::Plugin::KeyData& key, st
     return static_cast<std::size_t>(std::ranges::find(rows, *key.pin, &PinTableRow::id) - rows.begin());
 }
 
-/// What the questions for authentication states came to, one outcome per
-/// question of @p questions: each condition's own number asked once in the
+/// The questions the conditions of the PINs @p pins and the keys @p keys bring
+/// that are sent: for a PIN whose usage part was read its unblock condition,
+/// for a key its activation condition. Never a change condition, and never
+/// one a PIN of @p read grants directly: the object of such a number says
+/// nothing the listing needs, and a number without an object ends a secure
+/// channel.
+std::vector<LibreSCRS::pkcs15::AuthStateQuestion> questionsToSend(std::span<const ::pkcs15::SdoObject* const> pins,
+                                                                  std::span<const ::pkcs15::SdoObject* const> keys,
+                                                                  std::span<const ::pkcs15::SdoObject> read)
+{
+    std::vector<LibreSCRS::pkcs15::AuthStateQuestion> questions;
+    const auto add = [&](const ::pkcs15::SdoObject& object, std::size_t index) {
+        if (index >= object.acl.size() || !LibreSCRS::pkcs15::namesIdentifier(object.acl[index]) ||
+            !LibreSCRS::pkcs15::resolveCondition(object.acl[index], object.df, read, {}).pins.empty())
+            return;
+        questions.emplace_back(object.df, static_cast<std::uint8_t>(object.acl[index] & 0x7F));
+    };
+    for (const auto* pin : pins) {
+        if (pin->usage)
+            add(*pin, LibreSCRS::pkcs15::kPinUnblockCondition);
+    }
+    for (const auto* key : keys)
+        add(*key, LibreSCRS::pkcs15::kKeyActivationCondition);
+    return questions;
+}
+
+/// What the questions a listing sent came to.
+struct AuthStateAnswers
+{
+    std::vector<LibreSCRS::pkcs15::AuthStateQuestion> questions;
+    std::vector<::pkcs15::SdoSearchOutcome> outcomes; ///< One per question.
+    /// No question that was sent failed. A condition without a question is then
+    /// judged by what the PINs grant directly; otherwise it stays unresolved.
+    bool complete = false;
+};
+
+/// Asks @p questions: each condition's own number once in the
 /// DF of its object, under one card lock, by the library's one rule for it
 /// (@ref LibreSCRS::pkcs15::askOwnNumbers), DF by DF in the order the DFs
 /// are first named. A DF is selected unless @p pass selected it last. A
 /// command that did not reach the card ends the questions; those without an
 /// answer stay unresolved. A search of @p ahead for the same DF and the same
 /// identifiers stands for the search of that DF and is not asked again.
-std::vector<::pkcs15::SdoSearchOutcome>
-askAuthStatesIn(sc_card_t* card, const std::vector<LibreSCRS::pkcs15::AuthStateQuestion>& questions, AskAuthStateFn ask,
-                StatePass& pass, std::span<const SearchAhead> ahead = {}, std::span<const ControlPartRead> read = {})
+AuthStateAnswers askAuthStatesIn(sc_card_t* card, std::vector<LibreSCRS::pkcs15::AuthStateQuestion> questions,
+                                 AskAuthStateFn ask, StatePass& pass, std::span<const SearchAhead> ahead = {},
+                                 std::span<const ControlPartRead> read = {})
 {
-    std::vector<::pkcs15::SdoSearchOutcome> outcomes(questions.size());
-    if (card == nullptr || ask == nullptr || questions.empty())
-        return outcomes;
+    AuthStateAnswers answers;
+    answers.questions = std::move(questions);
+    answers.outcomes.resize(answers.questions.size());
+    // Without questions, or with nothing to send them, each one there is stays
+    // unresolved and every other condition is decided.
+    if (answers.questions.empty() || ask == nullptr) {
+        answers.complete = true;
+        return answers;
+    }
+    if (card == nullptr)
+        return answers;
     auto searches = LibreSCRS::pkcs15::groupAuthStateQuestions(
-        questions, [](const LibreSCRS::pkcs15::AuthStateQuestion&) { return false; });
+        answers.questions, [](const LibreSCRS::pkcs15::AuthStateQuestion&) { return false; });
     if (sc_lock(card) != SC_SUCCESS)
-        return outcomes;
+        return answers;
     bool failed = false;
     for (auto& search : searches) {
         // After a failure the DFs that follow are not entered.
@@ -2214,28 +2343,32 @@ askAuthStatesIn(sc_card_t* card, const std::vector<LibreSCRS::pkcs15::AuthStateQ
         failed = askSearchIn(card, search, ask, pass, read);
     }
     sc_unlock(card);
-    for (std::size_t i = 0; i < questions.size(); ++i) {
-        const auto search = std::ranges::find(searches, questions[i].first, &LibreSCRS::pkcs15::AuthStateDfSearch::df);
+    for (std::size_t i = 0; i < answers.questions.size(); ++i) {
+        const auto& [df, authId] = answers.questions[i];
+        const auto search = std::ranges::find(searches, df, &LibreSCRS::pkcs15::AuthStateDfSearch::df);
         if (search != searches.end())
-            outcomes[i] = LibreSCRS::pkcs15::outcomeAfterOwnNumbers(*search, questions[i].second);
+            answers.outcomes[i] = LibreSCRS::pkcs15::outcomeAfterOwnNumbers(*search, authId);
     }
-    return outcomes;
+    answers.complete = !failed;
+    return answers;
 }
 
 /// One condition byte at @p index of @p object, resolved against the PINs
 /// @p read with what the question for it came to.
 LibreSCRS::pkcs15::ResolvedCondition resolvedAt(const ::pkcs15::SdoObject& object, std::size_t index,
                                                 std::span<const ::pkcs15::SdoObject> read,
-                                                const std::vector<LibreSCRS::pkcs15::AuthStateQuestion>& questions,
-                                                const std::vector<::pkcs15::SdoSearchOutcome>& outcomes)
+                                                const AuthStateAnswers& answers)
 {
     if (index >= object.acl.size())
         return {};
     const std::uint8_t condition = object.acl[index];
     const LibreSCRS::pkcs15::AuthStateQuestion question{object.df, static_cast<std::uint8_t>(condition & 0x7F)};
-    const auto asked = std::ranges::find(questions, question);
-    const ::pkcs15::SdoSearchOutcome* outcome =
-        asked == questions.end() ? nullptr : &outcomes[static_cast<std::size_t>(asked - questions.begin())];
+    const ::pkcs15::SdoSearchOutcome notSent{.kind = ::pkcs15::SdoSearchOutcome::Kind::OwnNumberOnly,
+                                             .object = std::nullopt};
+    const auto asked = std::ranges::find(answers.questions, question);
+    const ::pkcs15::SdoSearchOutcome* outcome = answers.complete ? &notSent : nullptr;
+    if (asked != answers.questions.end())
+        outcome = &answers.outcomes[static_cast<std::size_t>(asked - answers.questions.begin())];
     return LibreSCRS::pkcs15::resolveFromSearch(condition, object.df, read, outcome);
 }
 
@@ -2290,8 +2423,8 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
     listing.keys = build.table.keys;
     listing.pinEntries.assign(listing.keys.size(), std::nullopt);
     auto& keys = listing.keys;
-    if (!readsStateFromCard(driverShortNameOf(session.card)) || !session.stateReadAllowed ||
-        sources.readKeyState == nullptr || session.card == nullptr || session.p15card == nullptr)
+    if (!readsStateFromCard(driverShortNameOf(session.card)) || sources.readKeyState == nullptr ||
+        session.card == nullptr || session.p15card == nullptr)
         return listing;
 
     // The keys' own objects, DF by DF. What they come to is what reading them
@@ -2310,10 +2443,9 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
     std::vector<std::optional<KeyRead>> keyReads(places.size());
     auto pinObjsAll = allObjectsOfType(session.p15card, SC_PKCS15_TYPE_AUTH_PIN);
     const auto rows = pinTableOf(*session.p15card, pinObjsAll.data(), static_cast<int>(pinObjsAll.size()));
-    // What the reads below take, read and asked ahead while the DF was
-    // current: for a key of the DF that waits for its activation, the PIN its
-    // record names where that PIN is in the same DF, then the questions of
-    // the DF. Dropped where a read before them fails.
+    // What the reads below take, read ahead while the DF was current: for a
+    // key of the DF that waits for its activation, the PIN its record names
+    // where that PIN is in the same DF. Dropped where a read before it fails.
     struct PinReadAhead
     {
         int rc = SC_SUCCESS;
@@ -2321,14 +2453,12 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
         ::pkcs15::SdoObject object;
     };
     std::map<std::size_t, PinReadAhead> pinsAhead; // by row
-    std::vector<SearchAhead> searchesAhead;
     bool aheadStopped = false;
     const auto readAhead = [&](const std::vector<std::uint8_t>& df) {
         if (aheadStopped || pass.current() == nullptr || sources.readPinState == nullptr)
             return;
-        std::vector<const ::pkcs15::SdoObject*> keysHere;
         for (std::size_t p = 0; p < places.size(); ++p) {
-            if (placeDfs[p] != df || !keyReads[p] || keyReads[p]->lifeCycle != SC_SRBEID2_LCS_DEACTIVATED ||
+            if (placeDfs[p] != df || !keyReads[p] || keyReads[p]->lifeCycle != ::pkcs15::kSdoLifeCycleDeactivated ||
                 keyReads[p]->object.type == 0)
                 continue;
             const auto row = onePinRowOf(keys[places[p].index], rows);
@@ -2340,25 +2470,16 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
             if (!pinCanBeAsked(*session.p15card, *info, rows[r].id) ||
                 !pinObjectDf(*session.p15card, *info, rows[r].id, pinDf) || dfBelowRoot(*session.p15card, pinDf) != df)
                 continue;
-            auto ahead = pinsAhead.find(r);
-            if (ahead == pinsAhead.end()) {
-                PinReadAhead pinRead;
-                pinRead.rc = sources.readPinState(session.p15card, rows[r].object, rows[r].id, &pinRead.facts,
-                                                  &pinRead.object, pass.current());
-                pass.saw(pinRead.rc);
-                ahead = pinsAhead.emplace(r, std::move(pinRead)).first;
-                if (ahead->second.rc != SC_SUCCESS && ahead->second.rc != SC_ERROR_REF_DATA_NOT_USABLE) {
-                    aheadStopped = true;
-                    return;
-                }
-            }
-            if (ahead->second.rc == SC_SUCCESS && ahead->second.object.type != 0)
-                keysHere.push_back(&keyReads[p]->object);
+            if (pinsAhead.contains(r))
+                continue;
+            PinReadAhead& ahead = pinsAhead[r];
+            ahead.rc = sources.readPinState(session.p15card, rows[r].object, rows[r].id, &ahead.facts, &ahead.object,
+                                            pass.current());
+            pass.saw(ahead.rc);
+            aheadStopped = ahead.rc != SC_SUCCESS && ahead.rc != SC_ERROR_REF_DATA_NOT_USABLE;
+            if (aheadStopped)
+                return;
         }
-        if (keysHere.empty() || sources.askAuthState == nullptr)
-            return;
-        aheadStopped = askAheadIn(session.card, LibreSCRS::pkcs15::authStateQuestions({}, keysHere), df,
-                                  sources.askAuthState, pass, searchesAhead);
     };
     std::optional<std::size_t> firstFailed;
     for (const auto& df : visitOrder(placeDfs, places.empty() ? nullptr : pass.current())) {
@@ -2389,11 +2510,11 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
         const int lifeCycle = keyReads[p]->lifeCycle;
         auto& object = keyReads[p]->object;
         auto& key = keys[place.index];
-        if (lifeCycle == SC_SRBEID2_LCS_DEACTIVATED) {
+        if (lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated) {
             key.activationPending = true;
             if (object.type != 0)
                 keyObjects[place.index] = std::move(object);
-        } else if (lifeCycle == SC_SRBEID2_LCS_INITIALISATION || lifeCycle == SC_SRBEID2_LCS_TERMINATED) {
+        } else if (lifeCycle == ::pkcs15::kSdoLifeCycleInitialising || lifeCycle == ::pkcs15::kSdoLifeCycleTerminated) {
             // The card refuses every use of such a key.
             key.canSign = false;
             key.canDecipher = false;
@@ -2409,43 +2530,37 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
     std::vector<std::optional<std::size_t>> pinRowOfKey(keys.size());
     std::vector<bool> rowAsked(rows.size(), false);
     std::vector<std::optional<LibreSCRS::Plugin::Internal::PinCardFacts>> factsAtRow(rows.size());
-    for (std::size_t k = 0; k < keys.size() && !stopped && sources.readPinState != nullptr; ++k) {
-        if (!keyObjects[k] || !keys[k].pin)
-            continue;
-        const auto named = std::ranges::count(rows, *keys[k].pin, &PinTableRow::id);
-        const auto row = std::ranges::find(rows, *keys[k].pin, &PinTableRow::id);
-        if (named != 1)
-            continue;
-        const auto r = static_cast<std::size_t>(row - rows.begin());
-        const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(row->object->data);
-        if (!rowAsked[r] && pinCanBeAsked(*session.p15card, *info, row->id)) {
-            if (pass.unreachable()) {
-                stopped = true;
-                break;
-            }
-            rowAsked[r] = true;
-            LibreSCRS::Plugin::Internal::PinCardFacts facts;
-            ::pkcs15::SdoObject object;
-            int rc = SC_SUCCESS;
-            if (const auto ahead = pinsAhead.find(r); ahead != pinsAhead.end()) {
-                rc = ahead->second.rc;
-                facts = ahead->second.facts;
-                object = ahead->second.object;
-            } else {
-                rc = sources.readPinState(session.p15card, row->object, row->id, &facts, &object, pass.current());
-                pass.saw(rc);
-            }
-            if (rc == SC_SUCCESS && object.type != 0) {
-                readAtRow[r] = read.size();
-                read.push_back(std::move(object));
-                factsAtRow[r] = std::move(facts);
-            } else if (rc != SC_SUCCESS && rc != SC_ERROR_REF_DATA_NOT_USABLE) {
-                stopped = true;
-                break;
-            }
+    // One PIN, by its row, from the read made ahead where there is one.
+    // Returns false when that ends the reads.
+    const auto readPin = [&](std::size_t r) {
+        if (rowAsked[r] || !pinCanBeAsked(*session.p15card,
+                                          *static_cast<const sc_pkcs15_auth_info_t*>(rows[r].object->data), rows[r].id))
+            return true;
+        if (pass.unreachable())
+            return false;
+        rowAsked[r] = true;
+        PinReadAhead pin;
+        if (const auto ahead = pinsAhead.find(r); ahead != pinsAhead.end()) {
+            pin = ahead->second;
+        } else {
+            pin.rc = sources.readPinState(session.p15card, rows[r].object, rows[r].id, &pin.facts, &pin.object,
+                                          pass.current());
+            pass.saw(pin.rc);
         }
-        if (readAtRow[r])
-            pinRowOfKey[k] = r;
+        if (pin.rc == SC_SUCCESS && pin.object.type != 0) {
+            readAtRow[r] = read.size();
+            read.push_back(std::move(pin.object));
+            factsAtRow[r] = std::move(pin.facts);
+        }
+        return pin.rc == SC_SUCCESS || pin.rc == SC_ERROR_REF_DATA_NOT_USABLE;
+    };
+    for (std::size_t k = 0; k < keys.size() && !stopped && sources.readPinState != nullptr; ++k) {
+        const auto row = keyObjects[k] ? onePinRowOf(keys[k], rows) : std::nullopt;
+        if (!row)
+            continue;
+        stopped = !readPin(*row);
+        if (!stopped && readAtRow[*row])
+            pinRowOfKey[k] = *row;
     }
     // Each of those PINs as the PIN list derives it from that read.
     std::vector<PinStateOutcome> rowStates(rows.size());
@@ -2477,14 +2592,20 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
     }
     if (keysAsked.empty())
         return listing;
-    const auto questions = LibreSCRS::pkcs15::authStateQuestions({}, keysAsked);
-    const auto outcomes = stopped ? std::vector<::pkcs15::SdoSearchOutcome>(questions.size())
-                                  : askAuthStatesIn(session.card, questions, sources.askAuthState, pass, searchesAhead);
+    // A question is sent only once every PIN was read: one of another DF may
+    // grant the condition directly.
+    auto questions = questionsToSend({}, keysAsked, read);
+    if (!stopped && sources.askAuthState != nullptr && !questions.empty()) {
+        for (std::size_t r = 0; r < rows.size() && !stopped; ++r)
+            stopped = !readPin(r);
+        questions = questionsToSend({}, keysAsked, read);
+    }
+    const auto answers =
+        stopped ? AuthStateAnswers{} : askAuthStatesIn(session.card, std::move(questions), sources.askAuthState, pass);
     for (std::size_t k = 0; k < keys.size(); ++k) {
         if (!pinRowOfKey[k])
             continue;
-        const auto activation =
-            resolvedAt(*keyObjects[k], LibreSCRS::pkcs15::kKeyActivationCondition, read, questions, outcomes);
+        const auto activation = resolvedAt(*keyObjects[k], LibreSCRS::pkcs15::kKeyActivationCondition, read, answers);
         const bool inNormalMode = activationModes(activation, *readAtRow[*pinRowOfKey[k]]).first;
         keys[k].activatable = keys[k].protection == LibreSCRS::Plugin::KeyProtection::Pin && inNormalMode;
     }
@@ -2555,7 +2676,8 @@ std::vector<ControlPartRead> controlPartsReadOf(std::span<const PinTableRow> row
 /// The reads and questions of @p df that @ref resolvePinConditions makes,
 /// made ahead into @p ahead while @p df is current in @p pass, from what
 /// @p states read so far: the keys of @p df whose PIN was read in transport
-/// mode, then the questions the PINs and those keys of @p df bring.
+/// mode, then, once every PIN was read, the questions the PINs and those keys
+/// of @p df bring (@ref questionsToSend).
 void readAheadIn(OpenSCSession& session, const KeyTableSources& sources, const KeyTableBuild& build,
                  std::span<const PinTableRow> rows, const std::vector<std::uint8_t>& df,
                  const std::vector<PinStateOutcome>& states, StatePass& pass, ReadAhead& ahead)
@@ -2579,20 +2701,27 @@ void readAheadIn(OpenSCSession& session, const KeyTableSources& sources, const K
                 ahead.stopped = true;
                 return;
             }
-            if (kept.lifeCycle == SC_SRBEID2_LCS_DEACTIVATED && kept.object.type != 0)
+            if (kept.lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated && kept.object.type != 0)
                 keysHere.push_back(&kept.object);
         }
     }
     if (sources.askAuthState == nullptr)
         return;
     std::vector<const ::pkcs15::SdoObject*> pinsHere;
+    std::vector<::pkcs15::SdoObject> read;
     for (std::size_t i = 0; i < rows.size() && i < states.size(); ++i) {
-        if (states[i].object && (states[i].kind == Kind::Read || states[i].kind == Kind::Inactive) &&
-            states[i].object->df == df)
+        if (states[i].kind == Kind::Failed &&
+            pinCanBeAsked(*session.p15card, *static_cast<const sc_pkcs15_auth_info_t*>(rows[i].object->data),
+                          rows[i].id))
+            return; // not read yet
+        if (!states[i].object || (states[i].kind != Kind::Read && states[i].kind != Kind::Inactive))
+            continue;
+        read.push_back(*states[i].object);
+        if (states[i].object->df == df)
             pinsHere.push_back(&*states[i].object);
     }
-    ahead.stopped = askAheadIn(session.card, LibreSCRS::pkcs15::authStateQuestions(pinsHere, keysHere), df,
-                               sources.askAuthState, pass, ahead.searches, controlPartsReadOf(rows, states));
+    ahead.stopped = askAheadIn(session.card, questionsToSend(pinsHere, keysHere, read), df, sources.askAuthState, pass,
+                               ahead.searches, controlPartsReadOf(rows, states));
 }
 
 /// What the card says of the conditions of the PINs @p states read: each
@@ -2654,7 +2783,7 @@ void resolvePinConditions(OpenSCSession& session, const KeyTableSources& sources
             stopped = true;
             break;
         }
-        if (lifeCycle == SC_SRBEID2_LCS_DEACTIVATED && object.type != 0) {
+        if (lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated && object.type != 0) {
             pendingKeys.push_back(std::move(object));
             pinOfPendingKey.push_back(*r);
         }
@@ -2666,25 +2795,24 @@ void resolvePinConditions(OpenSCSession& session, const KeyTableSources& sources
     std::vector<const ::pkcs15::SdoObject*> keysAsked;
     for (const auto& object : pendingKeys)
         keysAsked.push_back(&object);
-    const auto questions = LibreSCRS::pkcs15::authStateQuestions(pinsAsked, keysAsked);
-    const auto outcomes = stopped ? std::vector<::pkcs15::SdoSearchOutcome>(questions.size())
-                                  : askAuthStatesIn(session.card, questions, sources.askAuthState, pass, ahead.searches,
-                                                    controlPartsReadOf(rows, states));
+    const auto answers =
+        stopped ? AuthStateAnswers{}
+                : askAuthStatesIn(session.card, questionsToSend(pinsAsked, keysAsked, read), sources.askAuthState, pass,
+                                  ahead.searches, controlPartsReadOf(rows, states));
 
     for (std::size_t i = 0; i < rows.size() && i < states.size(); ++i) {
         if (states[i].kind != Kind::Read || !readAt[i] || !read[*readAt[i]].usage)
             continue;
         const auto& object = read[*readAt[i]];
-        const auto change = resolvedAt(object, LibreSCRS::pkcs15::kPinChangeCondition, read, questions, outcomes);
-        const auto unblock = resolvedAt(object, LibreSCRS::pkcs15::kPinUnblockCondition, read, questions, outcomes);
+        const auto change = resolvedAt(object, LibreSCRS::pkcs15::kPinChangeCondition, read, answers);
+        const auto unblock = resolvedAt(object, LibreSCRS::pkcs15::kPinUnblockCondition, read, answers);
         states[i].facts = LibreSCRS::pkcs15::pinCardFacts(*readAt[i], read, readIds, change, unblock);
     }
     for (std::size_t k = 0; k < pendingKeys.size(); ++k) {
         const std::size_t r = pinOfPendingKey[k];
         if (!read[*readAt[r]].usage)
             continue;
-        const auto activation =
-            resolvedAt(pendingKeys[k], LibreSCRS::pkcs15::kKeyActivationCondition, read, questions, outcomes);
+        const auto activation = resolvedAt(pendingKeys[k], LibreSCRS::pkcs15::kKeyActivationCondition, read, answers);
         const auto [inNormalMode, inTransportMode] = activationModes(activation, *readAt[r]);
         if (inTransportMode && !inNormalMode)
             states[r].facts.strandsAKey = true;
@@ -2721,10 +2849,10 @@ PinListing pinListingOf(OpenSCSession& session, const KeyTableSources& sources)
         if (answeredSoFar)
             readAheadIn(session, sources, build, listing.rows, df, outcomes, pass, ahead);
     };
-    // On the row that reads PIN state from the card's own objects, and where
-    // this run may: still no PIN presented.
-    auto states = readPinStatesIn(*session.p15card, pinObjs, pinCount, driverShortName, session.stateReadAllowed,
-                                  sources.readPinState, pass, readAhead);
+    // On the row that reads PIN state from the card's own objects: still no
+    // PIN presented.
+    auto states =
+        readPinStatesIn(*session.p15card, pinObjs, pinCount, driverShortName, sources.readPinState, pass, readAhead);
     if (!states.empty())
         resolvePinConditions(session, sources, build, listing.rows, states, pass, ahead);
     listing.entries =
@@ -2765,7 +2893,7 @@ namespace {
 /// outcome.
 LibreSCRS::Plugin::PINResult changeOutcomeOf(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* target,
                                              const LibreSCRS::Plugin::PinId& pin, int rc, RefreshPinInfoFn refreshFn,
-                                             ReadPinStateFn readStateFn, bool stateReadAllowed)
+                                             ReadPinStateFn readStateFn)
 {
     LibreSCRS::Plugin::PINResult result;
     const auto* authInfo = static_cast<const sc_pkcs15_auth_info_t*>(target->data);
@@ -2774,7 +2902,7 @@ LibreSCRS::Plugin::PINResult changeOutcomeOf(sc_pkcs15_card_t* p15card, sc_pkcs1
         // Refresh tries_left from card (change may not update auth_info on all
         // drivers).
         refreshFn(p15card, target);
-    } else if (stateReadAllowed && pinCanBeAsked(*p15card, *authInfo, pin)) {
+    } else if (pinCanBeAsked(*p15card, *authInfo, pin)) {
         LibreSCRS::Plugin::Internal::PinCardFacts facts;
         if (readStateFn(p15card, target, pin, &facts, nullptr, nullptr) == SC_SUCCESS)
             read = std::move(facts);
@@ -2816,17 +2944,16 @@ LibreSCRS::Plugin::PINResult changeOutcomeOf(sc_pkcs15_card_t* p15card, sc_pkcs1
 /// read (@p readStateFn is nullptr) @p refreshFn refreshes the directory
 /// object and the counter is read from it. With one -- a row whose PIN state
 /// is read from the card's own objects -- @p refreshFn is never called:
-/// @p readStateFn is asked when @p stateReadAllowed says this run may read,
-/// and its answer is the counter only when it succeeded; otherwise the
-/// counter is what the change itself left in the directory object.
+/// @p readStateFn is asked, and its answer is the counter only when it
+/// succeeded; otherwise the counter is what the change itself left in the
+/// directory object.
 ///
 /// @param refreshFn  Used only without a state read; may then not be nullptr.
 LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* pinObjs,
                                                    int pinCount, const LibreSCRS::Plugin::PinId& pin,
                                                    const LibreSCRS::Secure::String& oldPin,
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
-                                                   RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn,
-                                                   bool stateReadAllowed)
+                                                   RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn)
 {
     static_assert(LibreSCRS::Auth::SecretParameter<decltype(oldPin)>,
                   "changePIN oldPin parameter must be Secure::String const&");
@@ -2860,7 +2987,7 @@ LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc
     auto newView = newPin.view();
     const int rc = changeFn(p15card, target, reinterpret_cast<const unsigned char*>(oldView.data()), oldView.size(),
                             reinterpret_cast<const unsigned char*>(newView.data()), newView.size());
-    return changeOutcomeOf(p15card, target, pin, rc, refreshFn, readStateFn, stateReadAllowed);
+    return changeOutcomeOf(p15card, target, pin, rc, refreshFn, readStateFn);
 }
 
 namespace {
@@ -3005,9 +3132,16 @@ int declaredValueOf(const ::pkcs15::PinInfo& record, std::string_view value,
 }
 
 /// Clears what the commands of a step granted (@c sc_logout). A failure is
-/// only logged: the step the card accepted is done.
-void clearWhatTheStepGranted(sc_card_t* card)
+/// only logged: the step the card accepted is done. Under a secure channel
+/// nothing is cleared: over PACE the card of this row keeps the grants through
+/// the selection of the application, until the channel ends. On either
+/// interface no key operation is sent without its PIN
+/// (@ref verifyDepositedPinThenRun).
+void clearWhatTheStepGranted(const OpenSCSession& session)
 {
+    if (underChannel(session))
+        return;
+    sc_card_t* card = session.card;
     if (const int cleared = sc_logout(card); cleared != SC_SUCCESS && cleared != SC_ERROR_NOT_SUPPORTED)
         LibreSCRS::log::warnf("opensc: clearing what a PIN step granted failed ({})", cleared);
 }
@@ -3019,15 +3153,16 @@ void clearWhatTheStepGranted(sc_card_t* card)
 /// granted. The outcome is that of @p commands, or of the selection when it
 /// failed.
 template <typename Commands>
-int runPinSequence(sc_card_t* card, const sc_path_t& df, Commands&& commands)
+int runPinSequence(const OpenSCSession& session, const sc_path_t& df, Commands&& commands)
 {
+    sc_card_t* card = session.card;
     int rc = sc_lock(card);
     if (rc != SC_SUCCESS)
         return rc;
     rc = sc_select_file(card, &df, nullptr);
     if (rc == SC_SUCCESS)
         rc = std::forward<Commands>(commands)();
-    clearWhatTheStepGranted(card);
+    clearWhatTheStepGranted(session);
     sc_unlock(card);
     return rc;
 }
@@ -3095,11 +3230,13 @@ PINResult changeStep(OpenSCSession& session, const KeyTableSources& sources, con
                      const LibreSCRS::Secure::String& current, const LibreSCRS::Secure::String& next,
                      bool leavingTransportMode)
 {
-    if (!readsStateFromCard(driverShortNameOf(session.card)) || !session.stateReadAllowed)
+    if (!readsStateFromCard(driverShortNameOf(session.card)))
         return outcomeOf(PINResultOutcome::Unsupported);
     if (auto refused = LibreSCRS::Plugin::Internal::refuseEmptySecret({&current, &next}))
         return *refused;
     const auto listing = pinListingOf(session, sources);
+    if (channelLost(session))
+        return outcomeOf(PINResultOutcome::PluginError);
     const auto fresh = freshPinOf(listing, pin);
     if (fresh.object == nullptr || !readWhole(fresh))
         return outcomeOf(PINResultOutcome::PluginError);
@@ -3144,11 +3281,10 @@ PINResult changeStep(OpenSCSession& session, const KeyTableSources& sources, con
         data.pin1.len = currentData.size();
         data.pin2.data = nextData.data();
         data.pin2.len = nextData.size();
-        rc = runPinSequence(card, df, [&] { return sc_pin_cmd(card, &data); });
+        rc = runPinSequence(session, df, [&] { return sc_pin_cmd(card, &data); });
     }
     sc_unlock(card);
-    return changeOutcomeOf(session.p15card, fresh.object, pin, rc, nullptr, sources.readPinState,
-                           session.stateReadAllowed);
+    return changeOutcomeOf(session.p15card, fresh.object, pin, rc, nullptr, sources.readPinState);
 }
 
 /// What a VERIFY that is the first of a step answered, when the card did
@@ -3192,11 +3328,13 @@ PINResult unblockPinOnTheCard(OpenSCSession& session, const KeyTableSources& sou
                               const LibreSCRS::Plugin::PinId& pin, const LibreSCRS::Plugin::PinId& puk,
                               const LibreSCRS::Secure::String& pukValue, const LibreSCRS::Secure::String& newPin)
 {
-    if (!readsStateFromCard(driverShortNameOf(session.card)) || !session.stateReadAllowed)
+    if (!readsStateFromCard(driverShortNameOf(session.card)))
         return outcomeOf(PINResultOutcome::Unsupported);
     if (auto refused = LibreSCRS::Plugin::Internal::refuseEmptySecret({&pukValue}))
         return *refused;
     const auto listing = pinListingOf(session, sources);
+    if (channelLost(session))
+        return outcomeOf(PINResultOutcome::PluginError);
     const auto target = freshPinOf(listing, pin);
     if (target.object == nullptr)
         return outcomeOf(PINResultOutcome::PluginError);
@@ -3259,7 +3397,7 @@ PINResult unblockPinOnTheCard(OpenSCSession& session, const KeyTableSources& sou
         data.pin2.len = newData.size();
     }
     data.pin1.tries_left = -1;
-    rc = runPinSequence(card, df, [&] { return sc_pin_cmd(card, &data); });
+    rc = runPinSequence(session, df, [&] { return sc_pin_cmd(card, &data); });
     sc_unlock(card);
     if (rc == SC_SUCCESS)
         return outcomeOf(PINResultOutcome::Ok);
@@ -3271,11 +3409,13 @@ PINResult unblockPinOnTheCard(OpenSCSession& session, const KeyTableSources& sou
 PINResult activateSigningKeyOnTheCard(OpenSCSession& session, const KeyTableSources& sources,
                                       const LibreSCRS::Plugin::KeyId& key, const LibreSCRS::Secure::String& signPin)
 {
-    if (!readsStateFromCard(driverShortNameOf(session.card)) || !session.stateReadAllowed)
+    if (!readsStateFromCard(driverShortNameOf(session.card)))
         return outcomeOf(PINResultOutcome::Unsupported);
     if (auto refused = LibreSCRS::Plugin::Internal::refuseEmptySecret({&signPin}))
         return *refused;
     const auto listing = keyListingOf(session, sources);
+    if (channelLost(session))
+        return outcomeOf(PINResultOutcome::PluginError);
     const auto entry = std::ranges::find(listing.keys, key, &LibreSCRS::Plugin::KeyData::id);
     if (entry == listing.keys.end())
         return outcomeOf(PINResultOutcome::PluginError);
@@ -3329,14 +3469,15 @@ PINResult activateSigningKeyOnTheCard(OpenSCSession& session, const KeyTableSour
     // the PIN's path itself and writes into the directory object and the PIN
     // cache -- neither of which this row lets the card's answers reach.
     PINResult result = outcomeOf(PINResultOutcome::PluginError);
-    (void)runPinSequence(card, df, [&] {
+    (void)runPinSequence(session, df, [&] {
         std::vector<u8> answer;
         unsigned int sw = 0;
-        int rc = dataObjectPart(card, nullptr, orf, SC_SRBEID2_DATA_OBJECT_CONTROL, answer, sw);
+        int rc = dataObjectPart(card, nullptr, orf, DataObjectPart::Control, answer, sw);
         if (rc != SC_SUCCESS)
             return rc;
-        // The key must still wait for its activation, and name the
-        // identifier the activation is for.
+        // The key must still wait for its activation: the driver checks it
+        // too, but after the PIN was presented. An object whose identifier is
+        // not its number, 0000 among them, does not read as one.
         const auto read = LibreSCRS::pkcs15::sdoAnswer(static_cast<std::uint16_t>(sw), answer, orf);
         const bool waiting = read.object && LibreSCRS::pkcs15::isSdoKeyType(read.object->type) &&
                              read.object->lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated;
@@ -3346,14 +3487,18 @@ PINResult activateSigningKeyOnTheCard(OpenSCSession& session, const KeyTableSour
         }
         rc = sc_pin_cmd(card, &data);
         if (rc == SC_SUCCESS) {
-            sc_cardctl_srbeid2_activate_key_t activation{};
+            // The driver reads the key itself, before the command and after
+            // it. A refusal by the card, or by the driver over what it read,
+            // is a verdict; a command without an answer is none.
+            using LibreSCRS::OpenSc::Bridge::LastExchange;
+            LastExchange& last = LibreSCRS::OpenSc::Bridge::lastExchangeOf(*card);
+            last = {};
+            sc_cardctl_activate_key_t activation{};
             activation.key_reference = orf;
-            activation.sdo_id[0] = read.object->sdoId[0];
-            activation.sdo_id[1] = read.object->sdoId[1];
-            rc = sc_card_ctl(card, SC_CARDCTL_SRBEID2_ACTIVATE_KEY, &activation);
-            result = outcomeOf(rc == SC_SUCCESS                 ? PINResultOutcome::Ok
-                               : rc == SC_ERROR_CARD_CMD_FAILED ? PINResultOutcome::KeyActivationFailed
-                                                                : PINResultOutcome::PluginError);
+            rc = sc_card_ctl(card, SC_CARDCTL_ACTIVATE_KEY, &activation);
+            result = outcomeOf(rc == SC_SUCCESS                            ? PINResultOutcome::Ok
+                               : last.kind == LastExchange::Kind::Answered ? PINResultOutcome::KeyActivationFailed
+                                                                           : PINResultOutcome::PluginError);
         } else if (auto refused = verifyRefusal(rc, data.pin1)) {
             result = *refused;
         }
@@ -3372,7 +3517,7 @@ LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
                                                    RefreshPinInfoFn refreshFn)
 {
-    return changePinWithSelector(p15card, pinObjs, pinCount, pin, oldPin, newPin, changeFn, refreshFn, nullptr, false);
+    return changePinWithSelector(p15card, pinObjs, pinCount, pin, oldPin, newPin, changeFn, refreshFn, nullptr);
 }
 
 } // namespace LibreSCRS::OpenSc
@@ -3543,18 +3688,11 @@ public:
                 return publishClaim();
             }
 
-            // The binding rules as an operation does, for itself alone: the
-            // ruling ends before the session is published.
-            int rc = SC_SUCCESS;
-            {
-                const auto ruling = LibreSCRS::OpenSc::ruleStateRead(cardSession, *session);
-                // Only an application selected with nothing in its answer,
-                // under the probe's own transaction, is selected again for
-                // nothing.
-                if (rawTxn && resp->statusWord() == 0x9000 && resp->data.empty())
-                    primed.prime(applicationSelection.toBytes());
-                rc = LibreSCRS::OpenSc::connectAndBind(*session);
-            }
+            // Only an application selected with nothing in its answer, under
+            // the probe's own transaction, is selected again for nothing.
+            if (rawTxn && resp->statusWord() == 0x9000 && resp->data.empty())
+                primed.prime(applicationSelection.toBytes());
+            const int rc = LibreSCRS::OpenSc::connectAndBind(*session);
             if (rc < 0) {
                 // ~OpenSCSession runs on scope exit and releases the bridge.
                 return false;
@@ -3683,6 +3821,7 @@ public:
             int certCount = static_cast<int>(certObjsAll.size());
 
             if (certCount > 0) {
+                (void)LibreSCRS::OpenSc::selectDfsOfFiles(session);
                 LibreSCRS::Plugin::CardFieldGroup certGroup;
                 certGroup.groupKey = "certificates";
                 certGroup.groupLabel = "Certificates";
@@ -3805,12 +3944,9 @@ public:
         auto s = pinnedSession(cardSession);
         if (!s)
             return result;
-        (void)LibreSCRS::OpenSc::runUnderChannel(
-            cardSession, *s, LibreSCRS::CancelToken{}, [&](OpenSCSession& session) {
-                if (!session.p15card)
-                    return;
-                result = LibreSCRS::OpenSc::readKeysOf(session, LibreSCRS::OpenSc::keyTableSourcesOf(session.p15card));
-            });
+        listOnCard(cardSession, *s, [&](OpenSCSession& session, const LibreSCRS::OpenSc::KeyTableSources& sources) {
+            result = LibreSCRS::OpenSc::readKeysOf(session, sources);
+        });
         return result;
     }
 
@@ -3828,12 +3964,9 @@ public:
         // empty result, and the generic pkcs15 plugin would then prompt the
         // CAN itself AND expose the CAN record. (When activation fails, empty
         // is the only representable outcome on this surface.)
-        (void)LibreSCRS::OpenSc::runUnderChannel(
-            cardSession, *s, LibreSCRS::CancelToken{}, [&](OpenSCSession& session) {
-                if (!session.p15card)
-                    return;
-                result = LibreSCRS::OpenSc::pinListOf(session, LibreSCRS::OpenSc::keyTableSourcesOf(session.p15card));
-            });
+        listOnCard(cardSession, *s, [&](OpenSCSession& session, const LibreSCRS::OpenSc::KeyTableSources& sources) {
+            result = LibreSCRS::OpenSc::pinListOf(session, sources);
+        });
         return result;
     }
 
@@ -3862,14 +3995,6 @@ public:
                     return; // maps to PluginError below
 
                 if (LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(session.card))) {
-                    // Without the read of the PIN's state -- a run under a
-                    // secure channel -- the change is refused before any
-                    // command, as the listing offers none.
-                    if (!session.stateReadAllowed) {
-                        result.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported;
-                        completed = true;
-                        return;
-                    }
                     // The card's own two commands, after a fresh read; the
                     // counter is read by the plugin's own state read.
                     result = LibreSCRS::OpenSc::changePinOnTheCard(
@@ -4126,7 +4251,7 @@ private:
             std::lock_guard lock(s->opMutex);
             const bool thisRow =
                 s->bound ? LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(s->card))
-                         : s->requiresPace;
+                         : s->requiresPace || s->rowReadsState;
             if (!thisRow)
                 return otherwise();
         }
@@ -4149,6 +4274,17 @@ private:
             return r;
         }
         return result;
+    }
+
+    /// One listing of the card of @p s (@ref LibreSCRS::OpenSc::listWithOneRepeat).
+    static void listOnCard(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s,
+                           const LibreSCRS::OpenSc::ListingFn& listing)
+    {
+        LibreSCRS::OpenSc::listWithOneRepeat(
+            [&](const std::function<void(OpenSCSession&)>& body) {
+                return LibreSCRS::OpenSc::runUnderChannel(cardSession, s, LibreSCRS::CancelToken{}, body);
+            },
+            [&] { (void)cardSession.discardFailedChannel(); }, listing);
     }
 
     /// Pin the session for @p cardSession under the map lock; the lock is

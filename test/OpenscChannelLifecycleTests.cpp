@@ -58,16 +58,20 @@
 #include <fake_channel.h>
 #include <pcsc_connection.h>
 #include <session_access.h>
+#include <smartcard/read_length_policy.h>
 #include <smartcard/session_connection.h>
 
 #include <LibreSCRS_internal/Crypto/DigestInfo.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
+#include <LibreSCRS_internal/SecureChannel/PaceChannel.h>
+#include <LibreSCRS_internal/SecureChannel/SessionKeys.h>
 
 #include <openssl/evp.h>
 #include <openssl/rsa.h>
 
 #include <OpenscScriptedSdoCard.h>
 #include <SecondSuiteStateScenarios.h>
+#include <chip_auth_card_oracle.h>
 #include <ec_test_key.h>
 #include <key_identity_helpers.h>
 #include <opensc_sm_mode.h>
@@ -673,6 +677,29 @@ TEST(OpenscOperationPin, KeyWithoutAPinRunsWithADepositedPinAndNoVerify)
     EXPECT_TRUE(operated);
     ASSERT_EQ(session.pinDeposits.size(), 1U) << "the deposit is the host's to erase";
     EXPECT_EQ(session.pinDeposits.begin()->second.view(), std::string_view{"1234"});
+}
+
+// On the row that reads state from the card an ordinary key too runs only with
+// its PIN deposited; on every other row it runs without one. The channel does
+// not matter to either.
+TEST(OpenscOperationPin, AnOrdinaryKeyWithoutADepositedPinRunsByTheRow)
+{
+    for (const bool rowReadsState : {false, true}) {
+        for (const bool underChannel : {false, true}) {
+            SCOPED_TRACE(std::format("row {}, channel {}", rowReadsState, underChannel));
+            RawSessionFixture f;
+            FakeChannel channel{pkcs15Aid(), ChannelState::Open, /*carriesSm=*/true};
+            f.s->rowReadsState = rowReadsState;
+            f.s->bridge->data.channel = underChannel ? &channel : nullptr;
+            sc_pkcs15_object_t key{};
+            bool operated = false;
+            const auto refused =
+                LibreSCRS::OpenSc::verifyDepositedPinThenRun(*f.s, pinRow(), key, [&] { operated = true; });
+            f.s->bridge->data.channel = nullptr;
+            EXPECT_EQ(operated, !rowReadsState);
+            EXPECT_EQ(refused.has_value(), rowReadsState);
+        }
+    }
 }
 
 namespace {
@@ -2513,6 +2540,27 @@ TEST(OpenscRsaDecipher, AnErrorOrACountTheBufferCannotHoldIsNeverOk)
             [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) { return answer; });
         EXPECT_FALSE(result.ok());
         EXPECT_TRUE(result.plaintext.empty());
+    }
+}
+
+TEST(OpenscRsaDecipher, OnTheRowThatReadsStateAnOrdinaryKeyWithoutAPinNeverDeciphers)
+{
+    for (const bool rowReadsState : {false, true}) {
+        SCOPED_TRACE(rowReadsState);
+        RsaKeyObject key(2048);
+        OpenSCSession session; // no PIN deposited
+        session.rowReadsState = rowReadsState;
+        bool called = false;
+        LibreSCRS::Plugin::DecipherResult result;
+        const auto refused = LibreSCRS::OpenSc::decipherRsaBound(
+            session, pinRow(), key.object, std::vector<std::uint8_t>(256, 0x6B), result,
+            [&](unsigned long, const std::uint8_t*, std::size_t, std::uint8_t*, std::size_t) {
+                called = true;
+                return 16;
+            });
+        EXPECT_EQ(called, !rowReadsState);
+        EXPECT_EQ(refused.has_value(), rowReadsState);
+        EXPECT_EQ(result.ok(), !rowReadsState);
     }
 }
 
@@ -4986,113 +5034,14 @@ TEST(OpenscSecondSuiteRecognition, TheAppletTemplateAloneIsNotEnough)
                                                      kSelectPkcs15Application}));
 }
 
-// ── whether a run may read PIN state from the card ──────────────────────────
-//
-// One place rules on it, before the body of an operation runs and around the
-// probe's binding, and the rest only reads the ruling: yes on the raw branch
-// of a session on which no protocol of a secure channel is active, no
-// everywhere else. Under a secure channel the state objects of the card are
-// not asked for.
-
-TEST(OpenscCardStateUnderSm, ASessionThatDefersToPaceMayNotRead)
-{
-    // The channel rides the protocol recorded on the card session, so the
-    // body runs under secure messaging the session itself asked for.
-    LiveSmSession live;
-    DeferredSessionFixture f;
-    f.s->bound = true; // bind already done; the body is reached directly
-
-    bool ran = false;
-    bool allowedInside = true;
-    const ChannelRunReport report =
-        LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
-            ran = true;
-            allowedInside = session.stateReadAllowed;
-        });
-    EXPECT_FALSE(report.activationFailed);
-    ASSERT_TRUE(ran);
-    EXPECT_FALSE(allowedInside);
-    EXPECT_FALSE(f.s->stateReadAllowed);
-}
-
-// The session itself needs no channel, but another provider activated a
-// protocol on the card session it runs over.
-TEST(OpenscCardStateUnderSm, AProtocolActivatedOnTheSessionForbidsTheRead)
-{
-    LiveSmSession live;
-    ASSERT_TRUE(live.session->activatedProtocol().has_value());
-    RawSessionFixture f;
-
-    bool ran = false;
-    bool allowedInside = true;
-    (void)LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
-        ran = true;
-        allowedInside = session.stateReadAllowed;
-    });
-    ASSERT_TRUE(ran);
-    EXPECT_FALSE(allowedInside);
-    EXPECT_FALSE(f.s->stateReadAllowed);
-}
-
-// A body that is run past the place that rules gets no permission, with a
-// channel and without one.
-TEST(OpenscCardStateUnderSm, ABodyRunPastTheRulingMayNotRead)
-{
-    RawSessionFixture f;
-    bool ran = false;
-    bool allowedInside = true;
-    (void)LibreSCRS::OpenSc::runWithChannelPtr(
-        *f.s, nullptr, CancelToken{},
-        [&](OpenSCSession& session) {
-            ran = true;
-            allowedInside = session.stateReadAllowed;
-        },
-        kNoHolderRelease);
-    ASSERT_TRUE(ran);
-    EXPECT_FALSE(allowedInside);
-
-    FakeChannel channel{pkcs15Aid(), ChannelState::Open, /*carriesSm=*/true};
-    allowedInside = true;
-    (void)LibreSCRS::OpenSc::runWithChannelPtr(
-        *f.s, &channel, CancelToken{}, [&](OpenSCSession& session) { allowedInside = session.stateReadAllowed; },
-        kNoHolderRelease);
-    EXPECT_FALSE(allowedInside);
-}
-
-// The raw branch with no protocol active is the one run that may read, for
-// as long as its body runs: after it -- returned or thrown -- the permission
-// is gone again.
-TEST(OpenscCardStateUnderSm, OnlyTheRawBranchWithoutAProtocolMayRead)
-{
-    RawSessionFixture f;
-    ASSERT_FALSE(f.session->activatedProtocol().has_value());
-    EXPECT_FALSE(f.s->stateReadAllowed) << "no by default";
-
-    bool allowedInside = false;
-    (void)LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{},
-                                             [&](OpenSCSession& session) { allowedInside = session.stateReadAllowed; });
-    EXPECT_TRUE(allowedInside);
-    EXPECT_FALSE(f.s->stateReadAllowed);
-
-    allowedInside = false;
-    const ChannelRunReport thrown =
-        LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
-            allowedInside = session.stateReadAllowed;
-            throw std::runtime_error("the body failed");
-        });
-    EXPECT_TRUE(allowedInside);
-    EXPECT_TRUE(thrown.bindFailed);
-    EXPECT_FALSE(f.s->stateReadAllowed);
-}
-
 // ── an inactive PIN, and the state of a key ─────────────────────────────────
 //
-// On the row that reads state from the card's own objects, and in a run that
-// may: a PIN the card says is not active is not listed, and the key that
-// names it has no PIN this plugin could present; the life cycle of a key is
-// asked of the driver on every listing of the keys. Both reads are injected
-// here, so what is proved is what the plugin does with their answers and
-// when it asks at all -- not what the driver sends.
+// On the row that reads state from the card's own objects: a PIN the card says
+// is not active is not listed, and the key that names it has no PIN this
+// plugin could present; the life cycle of a key is asked of the driver on
+// every listing of the keys. Both reads are injected here, so what is proved
+// is what the plugin does with their answers and when it asks at all -- not
+// what the driver sends.
 
 namespace {
 
@@ -5190,7 +5139,14 @@ struct SecondSuiteKeys : BoundSecondSuiteCard
         };
         sources.readPinState = &InjectedStateReads::readPin;
         sources.readKeyState = &InjectedStateReads::readKey;
-        s->stateReadAllowed = true;
+    }
+
+    /// The keys of a table built without a read of a PIN's state.
+    [[nodiscard]] std::vector<KeyData> tableKeysWithoutAState()
+    {
+        auto without = sources;
+        without.readPinState = nullptr;
+        return LibreSCRS::OpenSc::keyTableOf(*s, without).table.keys;
     }
 
     /// What readKeys answers.
@@ -5353,29 +5309,6 @@ TEST(OpenscCardState, OnlyTheRowThatReadsStateIsAsked)
     EXPECT_EQ(InjectedStateReads::keysAsked.size(), 2U) << "the listing of the PINs asks about no key";
 }
 
-// A run that may not read state asks nothing on the row of the second suite
-// either, and keeps its table as it always did.
-TEST(OpenscCardState, ARunThatMayNotReadAsksAboutNoPinAndNoKey)
-{
-    SecondSuiteKeys card;
-    ASSERT_EQ(card.bindRc, SC_SUCCESS);
-    InjectedStateReads::keyAnswers[0x46] = {SC_SUCCESS, 0x04};
-    InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
-    card.s->stateReadAllowed = false;
-
-    const auto keys = card.readKeys();
-    const auto pins = card.pinList();
-
-    EXPECT_TRUE(InjectedStateReads::pinsAsked.empty());
-    EXPECT_TRUE(InjectedStateReads::keysAsked.empty());
-    ASSERT_EQ(keys.size(), 2U);
-    const auto signature = keyUnder(keys, kSignatureKeyId);
-    EXPECT_EQ(signature.protection, KeyProtection::Pin);
-    EXPECT_FALSE(signature.activationPending);
-    EXPECT_EQ(pins.size(), 3U);
-    EXPECT_TRUE(card.s->keyTable.has_value());
-}
-
 // The PIN a key names is not active: which PIN would open the key is not
 // known, so the key is offered for nothing and names no PIN. The same key
 // whose PIN was read, or whose read failed, is the key it always was -- a
@@ -5384,11 +5317,9 @@ TEST(OpenscCardState, AKeyOfAnInactivePinHasUnknownProtection)
 {
     SecondSuiteKeys card;
     ASSERT_EQ(card.bindRc, SC_SUCCESS);
-    card.s->stateReadAllowed = false;
-    const auto asToday = card.tableKeys();
+    const auto asToday = card.tableKeysWithoutAState();
     ASSERT_EQ(asToday.size(), 2U);
     ASSERT_EQ(keyUnder(asToday, kSignatureKeyId).protection, KeyProtection::Pin);
-    card.s->stateReadAllowed = true;
 
     card.forgetTheTable();
     InjectedStateReads::pinAnswers[0x92] = SC_ERROR_REF_DATA_NOT_USABLE;
@@ -5515,9 +5446,7 @@ TEST(OpenscCardState, AKeyTableBuiltOnAFailedReadIsNotKept)
 {
     SecondSuiteKeys card;
     ASSERT_EQ(card.bindRc, SC_SUCCESS);
-    card.s->stateReadAllowed = false;
-    const auto asToday = card.tableKeys();
-    card.s->stateReadAllowed = true;
+    const auto asToday = card.tableKeysWithoutAState();
     card.forgetTheTable();
 
     InjectedStateReads::pinAnswers[0x86] = SC_ERROR_CARD_CMD_FAILED;
@@ -5554,9 +5483,7 @@ TEST(OpenscCardState, AKeyTableWithAPinThatCannotBeAskedAboutIsKept)
 {
     SecondSuiteKeys card;
     ASSERT_EQ(card.bindRc, SC_SUCCESS);
-    card.s->stateReadAllowed = false;
-    const auto asToday = card.tableKeys();
-    card.s->stateReadAllowed = true;
+    const auto asToday = card.tableKeysWithoutAState();
     card.forgetTheTable();
     // The unblocking code stops being a PIN object: there is no state query for it.
     sc_pkcs15_auth_info_t* unblocking = nullptr;
@@ -5840,11 +5767,10 @@ OpenscScriptedSdoCard scriptOf(const StateScenario& scenario, std::shared_ptr<st
 /// in, by the second byte of the object's identifier: the user PIN and the
 /// unblocking code in the root, the signature PIN and its key in the
 /// signature DF, the key of the application in the application's DF. The
-/// numbers the conditions of the signature PIN and its key name are asked
-/// in the signature DF, where those objects are.
+/// number of the signature PIN's unblock condition is asked in the signature
+/// DF, where that object is.
 const std::map<std::uint8_t, std::uint16_t> kHomeOfObject{{0x06, 0x3F00}, {0x13, 0x3F00}, {0x12, 0x0DF5},
-                                                          {0x46, 0x0DF5}, {0x47, 0x5015}, {0x2C, 0x0DF5},
-                                                          {0x29, 0x0DF5}, {0x22, 0x0DF5}};
+                                                          {0x46, 0x0DF5}, {0x47, 0x5015}, {0x29, 0x0DF5}};
 /// The object of the card access number, in the root.
 constexpr std::uint8_t kCardAccessNumberObject = 0x02;
 
@@ -5914,6 +5840,19 @@ INSTANTIATE_TEST_SUITE_P(, OpenscSecondSuiteScenarios, testing::ValuesIn(secondS
 
 namespace {
 
+/// @p channel carries a new secure messaging session with the card of
+/// @p script: an answer outside it ends the channel.
+void answerUnder(FakeChannel* channel, OpenscScriptedSdoCard& script)
+{
+    script.beginSecureMessaging();
+    channel->transmitHandler = [channel, &script](const APDUCommand& cmd) {
+        auto answer = script(cmd);
+        if (script.answeredInPlain)
+            channel->setState(ChannelState::Failed);
+        return answer;
+    };
+}
+
 /// The scripted card of the second suite behind a secure channel that is
 /// already open on the card session: the plugin claims it without binding,
 /// and the first operation binds it inside the channel.
@@ -5922,7 +5861,7 @@ struct ClaimedUnderSecureMessaging
     ClaimedUnderSecureMessaging(const char* reader, OpenscScriptedSdoCard initial)
         : live(reader), script(std::move(initial))
     {
-        live.channel->transmitHandler = [this](const APDUCommand& cmd) { return script(cmd); };
+        answerUnder(live.channel, script);
     }
 
     [[nodiscard]] bool claim()
@@ -5959,42 +5898,19 @@ const LibreSCRS::Secure::String kNewUserPin{"135790"};
 
 } // namespace
 
-// Under a secure channel the card is asked about no object: the PIN list is
-// the one the directory alone gives -- every PIN as the directory describes
-// it, no counter -- and no key waits for activation, whatever its object
-// says. The card is the one of the first scenario, whose signature PIN is in
-// transport mode and whose signature key is deactivated.
-TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingNothingIsRead)
+// Under a secure channel the card is asked, and the listings say, what they
+// do on the contact interface.
+TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingTheSameIsPublished)
 {
     const StateScenario& measured = secondSuiteStateScenarios().front();
     ClaimedUnderSecureMessaging card("SecondSuiteSmReader", scriptOf(measured));
     ASSERT_TRUE(card.claim());
-
-    const auto pins = card.h.plugin->getPINList(*card.live.session);
-    const auto keys = card.h.plugin->readKeys(*card.live.session);
-
-    EXPECT_GT(countOfInstruction(card.script.log, 0, 0xB0), 0U) << "rig: the card was not read at all";
-    EXPECT_EQ(countOfInstruction(card.script.log, 0, 0xCB), 0U) << "an object was asked for under the channel";
-    EXPECT_EQ(countOfInstruction(card.script.log, 0, 0x20), 0U);
-
-    ASSERT_EQ(pins.size(), 3U);
-    for (const auto& pin : pins) {
-        SCOPED_TRACE(pin.label);
-        EXPECT_EQ(pin.state, LibreSCRS::Plugin::PinState::Operational);
-        EXPECT_FALSE(pin.retriesLeft.has_value());
-    }
-    ASSERT_EQ(keys.size(), 2U);
-    for (const auto& key : keys)
-        EXPECT_FALSE(key.activationPending);
+    expectPinsOf(measured, card.h.plugin->getPINList(*card.live.session));
+    expectKeysOf(measured, card.h.plugin->readKeys(*card.live.session));
+    EXPECT_GT(expectOnlyReadsEachObjectInItsDf(card.script, 0), 0U);
+    EXPECT_TRUE(card.live.session->hasLiveSecureChannel());
     EXPECT_TRUE(card.script.unexpected.empty())
         << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
-
-    // The same card with no channel on its session is asked, and says otherwise.
-    ClaimedScriptedCard<OpenscScriptedSdoCard> plain("SecondSuiteNoSmReader", scriptOf(measured));
-    ASSERT_TRUE(plain.claim(OpenscScriptedSdoCard::atr()));
-    const std::size_t claimed = plain.script.log.size();
-    expectPinsOf(measured, plain.h.plugin->getPINList(*plain.session));
-    EXPECT_GT(countOfInstruction(plain.script.log, claimed, 0xCB), 0U);
 }
 
 // The state read by a listing is published and kept nowhere else: the three
@@ -6027,10 +5943,8 @@ TEST_F(OpenscSecondSuiteScenarios, AfterAReadTheObjectsAreAsBound)
 
     const auto sources = LibreSCRS::OpenSc::keyTableSourcesOf(card.s->p15card);
     const std::size_t from = card.script.log.size();
-    card.s->stateReadAllowed = true;
     const auto pins = LibreSCRS::OpenSc::pinListOf(*card.s, sources);
     const auto keys = LibreSCRS::OpenSc::readKeysOf(*card.s, sources);
-    card.s->stateReadAllowed = false;
 
     // The read happened and was published.
     expectPinsOf(measured, pins);
@@ -6050,56 +5964,22 @@ TEST_F(OpenscSecondSuiteScenarios, AfterAReadTheObjectsAreAsBound)
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }
 
-// A change of a PIN under a secure channel is refused before any command of
-// the change is sent: the session may not read the PIN's state there, and
-// the change needs it. The same change with no channel on the session is
-// VERIFY of the current value, then CHANGE REFERENCE DATA with only the new
-// value (P1 01), followed by the read of the PIN's object.
-TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingAChangeAsksTheCardNothing)
+// A change of a PIN, under a secure channel and without one, is VERIFY of
+// the current value, then CHANGE REFERENCE DATA with only the new value (P1
+// 01), followed by the read of the PIN's object.
+TEST_F(OpenscSecondSuiteScenarios, AChangeIsVerifyThenChangeOnBothInterfaces)
 {
     using LibreSCRS::TestSupport::kScenarioUserPin;
     using LibreSCRS::TestSupport::kUserPin;
     const LibreSCRS::Secure::String oldPin{std::string{kUserPin}};
-    const auto changeAt = [](const std::vector<APDUCommand>& log) {
-        return static_cast<std::size_t>(
-            std::find_if(log.begin(), log.end(), [](const APDUCommand& cmd) { return cmd.ins == 0x24; }) - log.begin());
-    };
-
-    {
-        ClaimedUnderSecureMessaging card("SecondSuiteSmChangeReader",
-                                         OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
-        ASSERT_TRUE(card.claim());
-        const auto& log = card.script.log;
-        // The first call binds the session, which reads the card's directory: SELECT, READ BINARY and GET
-        // RESPONSE, and nothing else. Nothing of the change is sent.
-        const auto result = card.h.plugin->changePIN(*card.live.session, kScenarioUserPin, oldPin, kNewUserPin);
-        EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
-        EXPECT_FALSE(result.retriesLeft.has_value());
-        for (const auto& cmd : log)
-            EXPECT_TRUE(cmd.ins == 0xA4 || cmd.ins == 0xB0 || cmd.ins == 0xC0) << OpenscScriptedSdoCard::hex(cmd);
-
-        // On the bound session the card gets only what every run under the channel sends first, the channel's
-        // SELECT of the application: the change itself sends nothing.
-        const std::size_t before = log.size();
-        const auto again = card.h.plugin->changePIN(*card.live.session, kScenarioUserPin, oldPin, kNewUserPin);
-        EXPECT_EQ(again.outcome, LibreSCRS::Plugin::PINResultOutcome::Unsupported);
-        for (std::size_t i = before; i < log.size(); ++i)
-            EXPECT_TRUE(log[i].ins == 0xA4 && log[i].p1 == 0x04) << OpenscScriptedSdoCard::hex(log[i]);
-        EXPECT_LE(log.size(), before + 1);
-        EXPECT_TRUE(card.script.unexpected.empty())
-            << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
-    }
-
-    {
-        ClaimedScriptedCard<OpenscScriptedSdoCard> card("SecondSuiteNoSmChangeReader",
-                                                        OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
-        ASSERT_TRUE(card.claim(OpenscScriptedSdoCard::atr()));
-        const auto result = card.h.plugin->changePIN(*card.session, kScenarioUserPin, oldPin, kNewUserPin);
+    const auto expectTheChange = [&](LibreSCRS::Plugin::CardPlugin& plugin, CardSession& session,
+                                     const std::vector<APDUCommand>& log) {
+        const auto result = plugin.changePIN(session, kScenarioUserPin, oldPin, kNewUserPin);
         EXPECT_EQ(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
         EXPECT_EQ(result.retriesLeft, 3);
 
-        const auto& log = card.script.log;
-        const std::size_t change = changeAt(log);
+        const auto change = static_cast<std::size_t>(
+            std::find_if(log.begin(), log.end(), [](const APDUCommand& cmd) { return cmd.ins == 0x24; }) - log.begin());
         ASSERT_LT(change, log.size()) << "the change was not sent";
         ASSERT_GT(change, 0U);
         EXPECT_EQ(countOfInstruction(log, 0, 0x24), 1U);
@@ -6115,6 +5995,21 @@ TEST_F(OpenscSecondSuiteScenarios, UnderSecureMessagingAChangeAsksTheCardNothing
         EXPECT_GT(countOfInstruction(log, change + 1, 0xCB), 0U) << "the PIN's object was not read after the change";
         for (std::size_t i = change + 1; i < log.size(); ++i)
             EXPECT_FALSE(log[i].ins == 0x20 && log[i].data.empty()) << OpenscScriptedSdoCard::hex(log[i]);
+    };
+    {
+        SCOPED_TRACE("under a secure channel");
+        ClaimedUnderSecureMessaging card("SecondSuiteSmChangeReader",
+                                         OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
+        ASSERT_TRUE(card.claim());
+        expectTheChange(*card.h.plugin, *card.live.session, card.script.log);
+        EXPECT_TRUE(card.live.session->hasLiveSecureChannel());
+    }
+    {
+        SCOPED_TRACE("without one");
+        ClaimedScriptedCard<OpenscScriptedSdoCard> card("SecondSuiteNoSmChangeReader",
+                                                        OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
+        ASSERT_TRUE(card.claim(OpenscScriptedSdoCard::atr()));
+        expectTheChange(*card.h.plugin, *card.session, card.script.log);
     }
 }
 
@@ -6148,6 +6043,7 @@ struct PinDirectory
 };
 
 constexpr std::uint16_t kAuthenticationObjectDirectory = 0x4408;
+constexpr std::uint16_t kPrivateKeyDirectory = 0x4400;
 
 /// The records above are a copy of the measured card's: a case that replaces
 /// one of them changes nothing else only for as long as the copy is exact.
@@ -6168,15 +6064,33 @@ const sc_pkcs15_auth_info_t* pinInfoOf(const BoundSecondSuiteCard& card, int ref
     return nullptr;
 }
 
-/// The PIN list of @p card as a run that may read state gives it, with the
-/// plugin's own state reads.
+/// The PIN list of @p card with the plugin's own state reads.
 std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListReadingState(BoundSecondSuiteCard& card)
 {
-    card.s->stateReadAllowed = true;
-    auto pins = LibreSCRS::OpenSc::pinListOf(*card.s, LibreSCRS::OpenSc::keyTableSourcesOf(card.s->p15card));
-    card.s->stateReadAllowed = false;
-    return pins;
+    return LibreSCRS::OpenSc::pinListOf(*card.s, LibreSCRS::OpenSc::keyTableSourcesOf(card.s->p15card));
 }
+
+/// The operations of @p card's driver changed by @p change for as long as
+/// this lives.
+struct ReplacedOperations
+{
+    template <typename Change>
+    ReplacedOperations(sc_card_t* c, Change&& change) : card(c), original(c->ops), replaced(*c->ops)
+    {
+        change(replaced);
+        card->ops = &replaced;
+    }
+    ~ReplacedOperations()
+    {
+        card->ops = original;
+    }
+    ReplacedOperations(const ReplacedOperations&) = delete;
+    ReplacedOperations& operator=(const ReplacedOperations&) = delete;
+
+    sc_card_t* card;
+    sc_card_operations* original;
+    sc_card_operations replaced;
+};
 
 /// Every read of the control part of the object @p object among the commands
 /// of @p script from @p from on stands right after a SELECT that is
@@ -6341,13 +6255,13 @@ TEST(OpenscSecondSuiteCard, APinOfAnotherDfIsReadInThatDf)
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }
 
-// ── extended reads on the contact interface ─────────────────────────────────
+// ── extended reads ──────────────────────────────────────────────────────────
 //
-// The driver of the second suite reads with extended length where it runs
-// without PACE. The bridge takes the longer answer only from a binding the
-// ruling lets read the card's state, and only for that driver. A refused
-// extended read is the driver's to fall back from, to short reads for the
-// rest of the card session.
+// The driver of the second suite reads with extended length, on the contact
+// interface and through a secure channel alike, and the bridge takes the
+// longer answer for that driver only. Under the channel, the channel fits
+// each read to what the card announced. Without one, a refused extended read
+// is the bridge's to fall back from, to short reads until the next binding.
 
 namespace {
 
@@ -6540,57 +6454,35 @@ std::optional<CertificateFile> selectFirstCertificate(OpenSCSession& session)
     return certificate;
 }
 
-/// What OpenSC logs on @p ctx while this lives.
-class OpenscLog
+/// The lines the library logs while this lives.
+class LoggedLines
 {
 public:
-    explicit OpenscLog(sc_context_t* ctx) : ctx(ctx), file(std::tmpfile()), debug(ctx->debug), before(ctx->debug_file)
+    LoggedLines()
     {
-        if (file != nullptr) {
-            ctx->debug = SC_LOG_DEBUG_NORMAL;
-            ctx->debug_file = file;
-        }
+        LibreSCRS::log::init([this](LibreSCRS::log::Level, std::string_view line) { lines.emplace_back(line); },
+                             "test.opensc.read");
     }
-    ~OpenscLog()
+    ~LoggedLines()
     {
-        ctx->debug = debug;
-        ctx->debug_file = before;
-        if (file != nullptr)
-            std::fclose(file);
+        LibreSCRS::log::resetForTest();
     }
-    OpenscLog(const OpenscLog&) = delete;
-    OpenscLog& operator=(const OpenscLog&) = delete;
+    LoggedLines(const LoggedLines&) = delete;
+    LoggedLines& operator=(const LoggedLines&) = delete;
 
     /// How many lines logged so far carry @p text.
-    [[nodiscard]] std::size_t linesWith(std::string_view text)
+    [[nodiscard]] std::size_t with(std::string_view text) const
     {
-        if (file == nullptr)
-            return 0;
-        std::fflush(file);
-        std::rewind(file);
-        std::size_t lines = 0;
-        std::string line;
-        for (int c = std::fgetc(file); c != EOF; c = std::fgetc(file)) {
-            if (c != '\n') {
-                line.push_back(static_cast<char>(c));
-                continue;
-            }
-            lines += line.find(text) != std::string::npos ? 1 : 0;
-            line.clear();
-        }
-        std::fseek(file, 0, SEEK_END);
-        return lines;
+        return static_cast<std::size_t>(std::ranges::count_if(
+            lines, [text](const std::string& line) { return line.find(text) != std::string::npos; }));
     }
 
 private:
-    sc_context_t* ctx;
-    std::FILE* file;
-    int debug;
-    std::FILE* before;
+    std::vector<std::string> lines;
 };
 
-/// What the driver logs when it gives extended reads up for the session.
-constexpr std::string_view kShortFromNowOn = "Extended length refused, using short APDUs";
+/// What the bridge logs when it gives extended reads up for the binding.
+constexpr std::string_view kShortFromNowOn = "extended read refused, reading short";
 
 /// One way an extended READ BINARY is refused: a status word of the card,
 /// or a failure of the transport.
@@ -6616,7 +6508,7 @@ std::vector<Refusal> refusals()
         {"IncorrectParameters6A86", 0x6A86, std::nullopt},
     };
     // Every failure of the transport but a reset of the card, which the
-    // bridge reports as a reset and the driver does not retry.
+    // bridge does not repeat.
     for (const auto& [kind, name] : std::initializer_list<std::pair<TransportKind, const char*>>{
              {TransportKind::ReaderUnavailable, "ReaderUnavailable"},
              {TransportKind::NoCardPresent, "NoCardPresent"},
@@ -6700,12 +6592,13 @@ TEST_P(OpenscExtendedReadRefused, ThePluginListsTheSameCertificates)
 }
 
 // The same through the deferred bind of an operation, where the driver is in
-// reach: the read returns the whole file, the card is back to short sizes
-// for the session, the driver says so once, and the next read is short.
-TEST_P(OpenscExtendedReadRefused, TheDriverFallsBackForTheSession)
+// reach: the read returns the whole file, the reader is back to the short
+// receive limit, the bridge says so once, and the next read is short. The
+// driver's own sizes stay; the reader's limit is the lower one.
+TEST_P(OpenscExtendedReadRefused, TheBridgeFallsBackForTheBinding)
 {
     UnboundSession<> f;
-    OpenscLog log(f.owner.context());
+    const LoggedLines log;
     GetParam().armOn(f.script, f.wire);
 
     int rc = SC_ERROR_INTERNAL;
@@ -6723,7 +6616,7 @@ TEST_P(OpenscExtendedReadRefused, TheDriverFallsBackForTheSession)
             extendedBefore = f.wire.count(isExtendedReadBinary);
             rc = sc_read_binary(session.card, 0, bytes.data(), bytes.size(), 0);
             after = limitsOf(session);
-            logged = log.linesWith(kShortFromNowOn);
+            logged = log.with(kShortFromNowOn);
             again = f.wire.sent.size();
             std::vector<std::uint8_t> second(certificate->size);
             EXPECT_EQ(sc_read_binary(session.card, 0, second.data(), second.size(), 0),
@@ -6736,8 +6629,10 @@ TEST_P(OpenscExtendedReadRefused, TheDriverFallsBackForTheSession)
     EXPECT_FALSE(bytes.empty());
     EXPECT_EQ(extendedBefore, 0U) << "the bind already met the refusal";
     EXPECT_EQ(f.wire.count(isExtendedReadBinary), 1U);
-    EXPECT_FALSE(after.extended);
-    EXPECT_EQ(after.cardReceive, 256U);
+    EXPECT_EQ(after.readerReceive, 256U);
+    EXPECT_EQ(after.readerSend, 255U);
+    EXPECT_TRUE(after.extended);
+    EXPECT_EQ(after.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
     EXPECT_EQ(after.cardSend, 255U);
     EXPECT_EQ(logged, 1U);
     EXPECT_EQ(f.wire.count(isExtendedReadBinary, again), 0U) << "the next read was extended again";
@@ -6776,11 +6671,11 @@ TEST(OpenscExtendedRead, AResetOnAnExtendedReadReachesTheCaller)
 }
 
 // The end of a file is not a refusal: an extended read there gives nothing,
-// so does the short read the driver tries once, and the extended mode stays.
+// is not repeated, and the extended mode stays.
 TEST(OpenscExtendedRead, TheEndOfAFileKeepsExtendedReads)
 {
     UnboundSession<> f;
-    OpenscLog log(f.owner.context());
+    const LoggedLines log;
     std::size_t from = 0;
     Limits after;
     std::size_t logged = 0;
@@ -6793,14 +6688,14 @@ TEST(OpenscExtendedRead, TheEndOfAFileKeepsExtendedReads)
             (void)sc_read_binary(session.card, static_cast<unsigned int>(certificate->size), bytes.data(), bytes.size(),
                                  0);
             after = limitsOf(session);
-            logged = log.linesWith(kShortFromNowOn);
+            logged = log.with(kShortFromNowOn);
         });
     ASSERT_TRUE(report.ran);
     const std::size_t extended = f.wire.first(isExtendedReadBinary, from);
     ASSERT_LT(extended, f.wire.sent.size());
-    ASSERT_LT(extended + 1, f.wire.sent.size());
-    EXPECT_TRUE(isShortReadBinary(f.wire.sent[extended + 1])) << bytesText(f.wire.sent[extended + 1]);
+    EXPECT_EQ(extended + 1, f.wire.sent.size()) << "the read at the end of the file was repeated";
     EXPECT_TRUE(after.extended);
+    EXPECT_EQ(after.readerReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
     EXPECT_EQ(after.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
     EXPECT_EQ(logged, 0U);
 }
@@ -6840,10 +6735,8 @@ TEST(OpenscExtendedRead, TheDeferredBindDecidesAgainAfterAReset)
     EXPECT_EQ(second.readerSend, 255U);
 }
 
-// The same bind run past the ruling has no permission, so the bridge stays
-// short: no extended read leaves it, and the card keeps the short limit the
-// driver took from the reader.
-TEST(OpenscExtendedRead, ABindPastTheRulingStaysShort)
+// A bind without a channel takes extended reads, whoever runs it.
+TEST(OpenscExtendedRead, ABindWithoutAChannelReadsExtended)
 {
     UnboundSession<> f;
     Limits limits;
@@ -6860,48 +6753,163 @@ TEST(OpenscExtendedRead, ABindPastTheRulingStaysShort)
         kNoHolderRelease);
     ASSERT_TRUE(report.ran);
     EXPECT_EQ(limits.driver, "srbeid2");
-    EXPECT_TRUE(limits.extended) << "the driver did not take the extended mode: the case shows nothing";
-    EXPECT_EQ(limits.readerReceive, 256U);
-    EXPECT_EQ(limits.cardReceive, 256U);
+    EXPECT_TRUE(limits.extended);
+    EXPECT_EQ(limits.readerReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(limits.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
     EXPECT_GT(rc, 256);
-    EXPECT_EQ(f.wire.count(isExtendedForm), 0U);
+    EXPECT_EQ(f.wire.count(isExtendedReadBinary), 1U);
 }
 
-// Under PACE the bind rides the channel, which carries short APDUs only, and
-// the ruling says no: the bridge stays short, though the driver -- whose
-// SELECT went through -- takes the extended mode, and no extended read
-// leaves.
-TEST(OpenscExtendedRead, UnderPaceTheBridgeStaysShort)
+// Under PACE the bind rides the channel, and the bridge hands the channel the
+// same extended reads it sends on the contact interface.
+TEST(OpenscExtendedRead, UnderPaceTheBridgeReadsExtended)
 {
     LiveSmSession live;
     DeferredSessionFixture f;
     LibreSCRS::OpenSc::Bridge::initBridgeReader(f.owner.context(), *f.s->bridge, kBarePlatformAtr);
     OpenscScriptedSdoCard script = contactCard();
-    live.channel->transmitHandler = [&script](const APDUCommand& cmd) { return script(cmd); };
+    answerUnder(live.channel, script);
 
     Limits limits;
     int rc = SC_ERROR_INTERNAL;
+    std::size_t size = 0;
+    std::size_t from = 0;
     const ChannelRunReport report =
         LibreSCRS::OpenSc::runUnderChannel(*live.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
             limits = limitsOf(session);
             const auto certificate = selectFirstCertificate(session);
             ASSERT_TRUE(certificate.has_value());
-            std::vector<std::uint8_t> bytes(certificate->size);
+            size = certificate->size;
+            std::vector<std::uint8_t> bytes(size);
+            from = script.log.size();
             rc = sc_read_binary(session.card, 0, bytes.data(), bytes.size(), 0);
         });
     ASSERT_TRUE(report.ran);
     EXPECT_EQ(limits.driver, "srbeid2");
-    EXPECT_EQ(limits.readerReceive, 256U);
-    EXPECT_EQ(limits.cardReceive, 256U);
-    EXPECT_GT(rc, 256);
-    for (const auto& cmd : script.log)
-        EXPECT_LE(cmd.le, 256) << OpenscScriptedSdoCard::hex(cmd);
+    EXPECT_EQ(limits.readerReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    EXPECT_EQ(limits.cardReceive, LibreSCRS::OpenSc::Bridge::kExtendedRecvSize);
+    ASSERT_GT(size, 256U);
+    EXPECT_EQ(rc, static_cast<int>(size));
+    ASSERT_EQ(script.log.size(), from + 1);
+    EXPECT_EQ(script.log.back().ins, 0xB0);
+    EXPECT_EQ(script.log.back().le, size);
+}
+
+namespace {
+
+/// The contact card with each certificate file longer than one protected read
+/// of the card gives, as a card fills a file of a fixed size.
+OpenscScriptedSdoCard cardWithLongCertificateFiles()
+{
+    auto state = secondSuiteCardWithCertificates();
+    for (const std::uint16_t file : {0xC146, 0xC147})
+        state.files.at(file) = LibreSCRS::TestSupport::withFilling(state.files.at(file), 1500);
+    return OpenscScriptedSdoCard::onContact(std::move(state));
+}
+
+/// The Le the card is asked for inside a protected frame with a short or an
+/// extended Lc and no data; nothing when it carries none.
+std::optional<std::size_t> innerLe(std::span<const std::uint8_t> frame)
+{
+    std::size_t at = 4;
+    if (at >= frame.size())
+        return std::nullopt;
+    at += frame[at] == 0x00 ? 3 : 1;
+    if (at + 2 > frame.size() || frame[at] != 0x97 || at + 2 + frame[at + 1] > frame.size())
+        return std::nullopt;
+    std::size_t le = 0;
+    for (std::size_t i = 0; i < frame[at + 1]; ++i)
+        le = (le << 8) | frame[at + 2 + i];
+    return le == 0 ? 256 : le;
+}
+
+/// A card session over a real PACE channel to @ref script, claimed through
+/// the plugin: every command is protected, and the card's side opens it,
+/// answers and protects the answer.
+struct ClaimedUnderPace
+{
+    explicit ClaimedUnderPace(OpenscScriptedSdoCard initial)
+        : session(LibreSCRS::SmartCard::Testing::makeDetachedCardSession("PaceReader")), script(std::move(initial))
+    {
+        auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*session);
+        conn.setDetachedRawResponder([this](std::span<const std::uint8_t> frame)
+                                         -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+            if ((frame[0] & 0x0C) != 0x0C)
+                ++plainCommands;
+            const auto le = innerLe(frame);
+            if (frame[1] == 0xB0)
+                readLengths.push_back(le.value_or(0));
+            std::optional<APDUResponse> answered;
+            auto wrapped = oracle.respond(
+                frame, [&](std::uint8_t ins, std::uint8_t p1, std::uint8_t p2, const std::vector<std::uint8_t>& data) {
+                    answered = script(APDUCommand{static_cast<std::uint8_t>(frame[0] & 0xF0), ins, p1, p2, data,
+                                                  static_cast<std::uint16_t>(le.value_or(0)), le.has_value()});
+                    return *answered;
+                });
+            return script.answeredInPlain && answered ? *answered : wrapped;
+        });
+        script.beginSecureMessaging();
+        LibreSCRS::SecureChannel::SessionKeys keys;
+        keys.encKey = LibreSCRS::Secure::Buffer{std::vector<std::uint8_t>(16, 0x11)};
+        keys.macKey = LibreSCRS::Secure::Buffer{std::vector<std::uint8_t>(16, 0x22)};
+        keys.ssc = LibreSCRS::Secure::Buffer{std::vector<std::uint8_t>(16, 0x00)};
+        keys.cipher = LibreSCRS::SecureChannel::SmCipher::Aes;
+        LibreSCRS::SmartCard::detail::ChannelInjector::installForTesting(
+            *session, std::make_unique<LibreSCRS::SecureChannel::PaceChannel>(conn, pkcs15Aid(), std::move(keys)),
+            SmProtocolRequest{PaceRequest{LibreSCRS::Auth::PaceSecretKind::Can}});
+    }
+
+    /// What the card said it accepts, as the session learns it before PACE.
+    void announce(std::size_t responseMax)
+    {
+        LibreSCRS::SmartCard::Internal::connectionOf(*session).readLengthPolicy()->learn(
+            LibreSCRS::SmartCard::Internal::ReadLengthState::Declared, responseMax);
+    }
+
+    PluginHandle h;
+    std::shared_ptr<CardSession> session;
+    OpenscScriptedSdoCard script;
+    LibreSCRS::Test::AesSmCardOracle oracle{std::vector<std::uint8_t>(16, 0x11), std::vector<std::uint8_t>(16, 0x22),
+                                            std::vector<std::uint8_t>(16, 0x00)};
+    std::vector<std::size_t> readLengths; ///< The inner Le of every READ BINARY, in order.
+    std::size_t plainCommands = 0;
+};
+
+} // namespace
+
+// Through a real channel the card is asked, inside the protection, for what
+// fits the answer it announced: 927 bytes of 960. Without an announcement it
+// is asked for 256. The certificates are those of the contact interface.
+TEST(OpenscExtendedRead, UnderPaceAReadAsksForWhatTheCardAnnounced)
+{
+    ClaimedScriptedCard<OpenscScriptedSdoCard> contact("LongContactReader", cardWithLongCertificateFiles());
+    ASSERT_TRUE(contact.claim(kBarePlatformAtr));
+    std::vector<std::vector<std::uint8_t>> expected;
+    for (const auto& certificate : contact.h.plugin->readCertificates(*contact.session))
+        expected.push_back(certificate.derBytes);
+    ASSERT_EQ(expected.size(), 2U);
+
+    for (const auto& [announced, longest] : {std::pair<std::size_t, std::size_t>{960, 927}, {0, 256}}) {
+        SCOPED_TRACE(announced);
+        ClaimedUnderPace card(cardWithLongCertificateFiles());
+        if (announced > 0)
+            card.announce(announced);
+        ASSERT_TRUE(card.h.plugin->canHandleConnection(kBarePlatformAtr, *card.session));
+        std::vector<std::vector<std::uint8_t>> read;
+        for (const auto& certificate : card.h.plugin->readCertificates(*card.session))
+            read.push_back(certificate.derBytes);
+        EXPECT_EQ(read, expected);
+        ASSERT_FALSE(card.readLengths.empty());
+        EXPECT_EQ(std::ranges::max(card.readLengths), longest);
+        EXPECT_EQ(card.plainCommands, 0U);
+        EXPECT_TRUE(card.session->hasLiveSecureChannel());
+        EXPECT_TRUE(card.script.unexpected.empty());
+    }
 }
 
 // A protocol another provider activated on the card session: the raw bind is
 // refused under that channel altogether, so nothing reaches the decision to
-// raise the bridge, and the bridge stays short. What the ruling says under
-// such a protocol rests on the OpenscCardStateUnderSm tests.
+// raise the bridge, and the bridge stays short.
 TEST(OpenscExtendedRead, AProtocolActivatedOnTheSessionRefusesTheRawBind)
 {
     LiveSmSession live;
@@ -6931,9 +6939,9 @@ TEST(OpenscExtendedRead, AFirstGenerationCardStaysShort)
 }
 
 // Which bound card takes extended reads, over the card's own fields: the
-// driver of the second suite with the capability, on a run the ruling lets
-// read the card's state, and no other. Drivers of other cards that declare
-// the capability keep the short sizes, so what they send is unchanged.
+// driver of the second suite with the capability, and no other. Drivers of
+// other cards that declare the capability keep the short sizes, so what they
+// send is unchanged.
 namespace {
 
 struct FakeBoundCard
@@ -6948,47 +6956,42 @@ struct FakeBoundCard
     sc_card_t card{};
 };
 
-bool takes(const char* shortName, bool extended, bool stateReadAllowed)
+bool takes(const char* shortName, bool extended)
 {
     const FakeBoundCard fake(shortName, extended);
-    return LibreSCRS::OpenSc::takesExtendedReads(fake.card, stateReadAllowed);
+    return LibreSCRS::OpenSc::takesExtendedReads(fake.card);
 }
 
 } // namespace
 
-TEST(OpenscExtendedReadDecision, TheSecondSuiteWithTheCapabilityOnARunThatMayReadState)
+TEST(OpenscExtendedReadDecision, TheSecondSuiteWithTheCapability)
 {
-    EXPECT_TRUE(takes("srbeid2", true, true));
+    EXPECT_TRUE(takes("srbeid2", true));
 }
 
 TEST(OpenscExtendedReadDecision, APivCardStaysShortWithOrWithoutTheCapability)
 {
-    EXPECT_FALSE(takes("PIV-II", true, true));
-    EXPECT_FALSE(takes("PIV-II", false, true));
+    EXPECT_FALSE(takes("PIV-II", true));
+    EXPECT_FALSE(takes("PIV-II", false));
 }
 
 TEST(OpenscExtendedReadDecision, AnotherDriverWithTheCapabilityStaysShort)
 {
-    EXPECT_FALSE(takes("cardos", true, true));
-    EXPECT_FALSE(takes("srbeid", true, true));
+    EXPECT_FALSE(takes("cardos", true));
+    EXPECT_FALSE(takes("srbeid", true));
 }
 
 TEST(OpenscExtendedReadDecision, TheSecondSuiteWithoutTheCapabilityStaysShort)
 {
-    EXPECT_FALSE(takes("srbeid2", false, true));
-}
-
-TEST(OpenscExtendedReadDecision, TheSecondSuiteOnARunThatMayNotReadStateStaysShort)
-{
-    EXPECT_FALSE(takes("srbeid2", true, false));
+    EXPECT_FALSE(takes("srbeid2", false));
 }
 
 TEST(OpenscExtendedReadDecision, ACardWithoutADriverNameStaysShort)
 {
-    EXPECT_FALSE(takes(nullptr, true, true));
+    EXPECT_FALSE(takes(nullptr, true));
     FakeBoundCard unnamed("srbeid2", true);
     unnamed.driver.short_name = nullptr;
-    EXPECT_FALSE(LibreSCRS::OpenSc::takesExtendedReads(unnamed.card, true));
+    EXPECT_FALSE(LibreSCRS::OpenSc::takesExtendedReads(unnamed.card));
 }
 
 // ── the steps of a PIN's and a key's life on the second suite ───────────────
@@ -7199,8 +7202,8 @@ Steps stepAround(const std::vector<APDUCommand>& log, std::size_t from, std::siz
 
 const std::string kSelectSignatureDf = "00A4080C 02 0DF5";
 
-/// The listings of the measured card as a run that may read state gives
-/// them, with the key table already built: what each asks the card.
+/// The listings of the measured card with the key table already built: what
+/// each asks the card.
 struct BoundAndListed : BoundSecondSuiteCard
 {
     explicit BoundAndListed(LibreSCRS::TestSupport::ScriptedSdoCard state = secondSuiteCardWithCertificates())
@@ -7209,7 +7212,6 @@ struct BoundAndListed : BoundSecondSuiteCard
         if (bindRc != SC_SUCCESS)
             return;
         sources = LibreSCRS::OpenSc::keyTableSourcesOf(s->p15card);
-        s->stateReadAllowed = true;
         (void)LibreSCRS::OpenSc::keyTableOf(*s, sources);
     }
 
@@ -7219,12 +7221,11 @@ struct BoundAndListed : BoundSecondSuiteCard
 } // namespace
 
 // The PIN list reads each PIN in its own DF, then the key whose PIN is in
-// transport mode, then asks each condition's own number once in the DF of
-// its object: the root's 13 -- answered from the read of the unblocking
-// code's own object a moment before, so not asked again -- and 2C, 29 and 22
-// of the signature DF. The keys
-// are read the same way, then the PIN of the key that waits for its
-// activation, then the number of its activation. Each DF is selected once:
+// transport mode, then asks the one number a condition of theirs needs: 29
+// of the signature DF. The numbers of the change conditions, and those a PIN
+// just read grants directly -- the root's 13 and the key's 22 -- are not
+// asked for. The keys are read the same way, then the PIN of the key that
+// waits for its activation, which grants it directly. Each DF is selected once:
 // what is read or asked in a DF is read and asked while it is current.
 // Nothing else is asked: no scan of a DF, and no GET DATA with a path of its
 // own.
@@ -7236,21 +7237,20 @@ TEST(OpenscSecondSuiteSteps, EachListingAsksEachObjectAndEachNumberOnce)
 
     std::size_t from = card.script.log.size();
     (void)LibreSCRS::OpenSc::pinListOf(*card.s, card.sources);
-    EXPECT_EQ(stepsFrom(card.script.log, from),
-              (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13", "SELECT 0DF5", "DOCP 12", "DOUP 12",
-                     "DOCP 46", "DOCP 2C", "DOCP 29", "DOCP 22"}));
+    EXPECT_EQ(stepsFrom(card.script.log, from), (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13",
+                                                       "SELECT 0DF5", "DOCP 12", "DOUP 12", "DOCP 46", "DOCP 29"}));
     // By kind, what the time of the listing is reckoned from: SELECT and GET DATA, and nothing else.
     EXPECT_EQ(countOfInstruction(card.script.log, from, 0xA4), 2U);
-    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 10U);
-    EXPECT_EQ(card.script.log.size() - from, 12U);
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 8U);
+    EXPECT_EQ(card.script.log.size() - from, 10U);
 
     from = card.script.log.size();
     (void)LibreSCRS::OpenSc::readKeysOf(*card.s, card.sources);
     EXPECT_EQ(stepsFrom(card.script.log, from),
-              (Steps{"SELECT 0DF5", "DOCP 46", "DOCP 12", "DOUP 12", "DOCP 22", "SELECT 5015", "DOCP 47"}));
+              (Steps{"SELECT 0DF5", "DOCP 46", "DOCP 12", "DOUP 12", "SELECT 5015", "DOCP 47"}));
     EXPECT_EQ(countOfInstruction(card.script.log, from, 0xA4), 2U);
-    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 5U);
-    EXPECT_EQ(card.script.log.size() - from, 7U);
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0xCB), 4U);
+    EXPECT_EQ(card.script.log.size() - from, 6U);
     EXPECT_TRUE(card.script.unexpected.empty()) << "first command without a rewriting: " << card.firstUnexpected();
 }
 
@@ -7481,27 +7481,27 @@ TEST(OpenscSecondSuiteSteps, AnUnblockingCodeOfAnotherDfThanTheRootIsNotPresente
 
 namespace {
 
-/// Answers the @p nth control query about the key 46 from now on with 6982,
-/// in the card's place; the others go to the card.
-void refuseTheKeysControlPart(ClaimedSecondSuiteCard& card, std::size_t nth)
+/// Answers the @p nth control query about the key 46 from now on with
+/// @p refusal, in the card's place; the others go to the card.
+void refuseTheKeysControlPart(ClaimedSecondSuiteCard& card, std::size_t nth, std::uint16_t refusal = 0x6982)
 {
-    card.script.answerInstead = [nth,
+    card.script.answerInstead = [nth, refusal,
                                  seen = std::size_t{0}](const APDUCommand& cmd) mutable -> std::optional<APDUResponse> {
         if (stepOf(cmd) != "DOCP 46" || ++seen != nth)
             return std::nullopt;
-        return APDUResponse{{}, 0x69, 0x82};
+        return APDUResponse{{}, static_cast<std::uint8_t>(refusal >> 8), static_cast<std::uint8_t>(refusal)};
     };
 }
 
 } // namespace
 
 // The activation of the signature key: the DF of the key, its control part
-// (it must still wait for its activation, and gives the identifier the
-// activation names), VERIFY of its PIN, the activation, the control part
-// again (it must now be active), and the selection of the application. A
-// key that does not read as waiting is not activated and its PIN not
-// presented; one that does not read as active after the command was not
-// activated.
+// (it must still wait for its activation: the PIN is presented only when the
+// key reads as waiting), VERIFY of its PIN, the activation, which the driver
+// sends between two reads of the control part of its own, and the selection
+// of the application. A key that does not read as waiting is not activated and
+// its PIN not presented. After the VERIFY every refusal by the card, and a key
+// that does not read as active in the end, is an activation that failed.
 TEST(OpenscSecondSuiteSteps, AnActivationReadsTheKeyBeforeAndAfter)
 {
     {
@@ -7511,14 +7511,16 @@ TEST(OpenscSecondSuiteSteps, AnActivationReadsTheKeyBeforeAndAfter)
         const std::size_t from = card.script.log.size();
         const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
         EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
-        const Steps sent = stepAround(card.script.log, from, 2, 4);
-        ASSERT_EQ(sent.size(), 6U);
+        const Steps sent = stepAround(card.script.log, from, 2, 5);
+        ASSERT_EQ(sent.size(), 7U);
+        const std::size_t verify = firstOf(card.script.log, from, 0x20);
         EXPECT_EQ(sent[0], kSelectSignatureDf);
-        EXPECT_EQ(stepOf(card.script.log[firstOf(card.script.log, from, 0x20) - 1]), "DOCP 46");
+        EXPECT_EQ(stepOf(card.script.log[verify - 1]), "DOCP 46");
         EXPECT_EQ(sent[2], "00200092 06 393735333130");
-        EXPECT_EQ(sent[3], "80440007 02 0046");
-        EXPECT_EQ(stepOf(card.script.log[firstOf(card.script.log, from, 0x20) + 2]), "DOCP 46");
-        EXPECT_EQ(sent[5], kSelectPkcs15Application);
+        EXPECT_EQ(stepOf(card.script.log[verify + 1]), "DOCP 46");
+        EXPECT_EQ(sent[4], "80440007 02 0046");
+        EXPECT_EQ(stepOf(card.script.log[verify + 3]), "DOCP 46");
+        EXPECT_EQ(sent[6], kSelectPkcs15Application);
         EXPECT_EQ(card.script.card.object(0x0DF5, 0x46).lifeCycle, 0x05);
     }
     {
@@ -7537,13 +7539,151 @@ TEST(OpenscSecondSuiteSteps, AnActivationReadsTheKeyBeforeAndAfter)
         ClaimedSecondSuiteCard card("StepsActivationNotActiveReader", cardWithTheSignaturePinInUse());
         ASSERT_TRUE(card.claimed);
         const KeyId key = card.keyUnder(0x46);
-        refuseTheKeysControlPart(card, 3);
+        refuseTheKeysControlPart(card, 4);
         const std::size_t from = card.script.log.size();
         const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
         EXPECT_EQ(result.outcome, PINResultOutcome::KeyActivationFailed);
         EXPECT_FALSE(result.retriesLeft.has_value());
         EXPECT_EQ(card.count(0x44, from), 1U);
     }
+}
+
+// A refusal after the VERIFY is a failed activation whatever the card's status
+// word, also one OpenSC maps to a code its transport reports too (6700, 6F00).
+TEST(OpenscSecondSuiteSteps, ARefusedActivationIsAFailedActivation)
+{
+    for (const std::uint16_t refusal : {0x6982, 0x6985, 0x6A88, 0x6A80, 0x6700, 0x6F00, 0x6D00}) {
+        SCOPED_TRACE(std::format("{:04X}", refusal));
+        {
+            ClaimedSecondSuiteCard card("StepsActivationRefusedReader", cardWithTheSignaturePinInUse());
+            ASSERT_TRUE(card.claimed);
+            const KeyId key = card.keyUnder(0x46);
+            card.script.card.refuseNext(0x44, refusal);
+            const std::size_t from = card.script.log.size();
+            const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
+            EXPECT_EQ(result.outcome, PINResultOutcome::KeyActivationFailed);
+            EXPECT_FALSE(result.retriesLeft.has_value());
+            EXPECT_FALSE(result.blocked);
+            EXPECT_EQ(card.count(0x20, from), 1U);
+            EXPECT_EQ(card.count(0x44, from), 1U);
+        }
+        {
+            // The driver's own read before the command: the listing reads the
+            // key once and the step once before the VERIFY.
+            ClaimedSecondSuiteCard card("StepsActivationReadRefusedReader", cardWithTheSignaturePinInUse());
+            ASSERT_TRUE(card.claimed);
+            const KeyId key = card.keyUnder(0x46);
+            refuseTheKeysControlPart(card, 3, refusal);
+            const std::size_t from = card.script.log.size();
+            const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
+            EXPECT_EQ(result.outcome, PINResultOutcome::KeyActivationFailed);
+            EXPECT_EQ(card.count(0x20, from), 1U);
+            EXPECT_EQ(card.count(0x44, from), 0U);
+        }
+    }
+}
+
+// A key that is no longer deactivated once its PIN was verified is refused by
+// the driver without the command, and one the command left as it was is not
+// activated: both are failed activations.
+TEST(OpenscSecondSuiteSteps, AKeyThatDoesNotEndActiveIsAFailedActivation)
+{
+    {
+        ClaimedSecondSuiteCard card("StepsActivationOvertakenReader", cardWithTheSignaturePinInUse());
+        ASSERT_TRUE(card.claimed);
+        const KeyId key = card.keyUnder(0x46);
+        card.script.answerInstead = [&card,
+                                     verified = false](const APDUCommand& cmd) mutable -> std::optional<APDUResponse> {
+            if (verified && cmd.ins == 0xCB)
+                card.script.card.object(0x0DF5, 0x46).lifeCycle = ::pkcs15::kSdoLifeCycleTerminated;
+            verified = verified || (cmd.ins == 0x20 && !cmd.data.empty());
+            return std::nullopt;
+        };
+        const std::size_t from = card.script.log.size();
+        const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
+        EXPECT_EQ(result.outcome, PINResultOutcome::KeyActivationFailed);
+        EXPECT_EQ(card.count(0x20, from), 1U);
+        EXPECT_EQ(card.count(0x44, from), 0U);
+    }
+    {
+        ClaimedSecondSuiteCard card("StepsActivationWithoutEffectReader", cardWithTheSignaturePinInUse());
+        ASSERT_TRUE(card.claimed);
+        const KeyId key = card.keyUnder(0x46);
+        card.script.answerInstead = [](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+            if (cmd.ins != 0x44)
+                return std::nullopt;
+            return APDUResponse{{}, 0x90, 0x00};
+        };
+        const std::size_t from = card.script.log.size();
+        const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
+        EXPECT_EQ(result.outcome, PINResultOutcome::KeyActivationFailed);
+        EXPECT_EQ(card.count(0x44, from), 1U);
+    }
+}
+
+// Every command of the driver's activation that gets no answer leaves the
+// activation without a verdict, whatever broke the exchange.
+TEST(OpenscSecondSuiteSteps, AnActivationWithoutAnAnswerIsNoVerdict)
+{
+    for (const auto kind : {TransportKind::ProtocolError, TransportKind::CardReset}) {
+        for (const std::size_t unanswered : {1U, 2U, 3U}) {
+            SCOPED_TRACE(unanswered);
+            ClaimedSecondSuiteCard card("StepsActivationBrokenReader", cardWithTheSignaturePinInUse());
+            ASSERT_TRUE(card.claimed);
+            const KeyId key = card.keyUnder(0x46);
+            std::size_t afterVerify = 0;
+            LibreSCRS::SmartCard::Internal::connectionOf(*card.session)
+                .setDetachedRawResponder([&](std::span<const std::uint8_t> bytes)
+                                             -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+                    const APDUCommand cmd = parseShortApdu(bytes);
+                    if (afterVerify > 0 && afterVerify++ == unanswered) {
+                        card.script.log.push_back(cmd);
+                        return std::unexpected(LibreSCRS::SmartCard::TransportError{kind, "scripted failure"});
+                    }
+                    if (cmd.ins == 0x20 && !cmd.data.empty())
+                        afterVerify = 1;
+                    return card.script(cmd);
+                });
+            const PINResult result = card.h.plugin->activateSigningKey(*card.session, key, kSignaturePinInUse);
+            EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+            EXPECT_FALSE(result.retriesLeft.has_value());
+            EXPECT_GT(afterVerify, unanswered) << "rig: the exchange was not reached";
+        }
+    }
+}
+
+// Neither is a driver that fails without a command: what the card answered
+// before it is not the answer to the activation.
+TEST(OpenscSecondSuiteSteps, AnActivationThatSendsNothingIsNoVerdict)
+{
+    BoundAndListed card(cardWithTheSignaturePinInUse());
+    ASSERT_EQ(card.bindRc, SC_SUCCESS);
+    const KeyId key = keyUnder(LibreSCRS::OpenSc::readKeysOf(*card.s, card.sources), kSignatureKeyId).id;
+    const ReplacedOperations replaced(card.s->card, [](sc_card_operations& ops) {
+        ops.card_ctl = [](sc_card_t*, unsigned long, void*) { return SC_ERROR_INTERNAL; };
+    });
+    const std::size_t from = card.script.log.size();
+    EXPECT_EQ(LibreSCRS::OpenSc::activateSigningKeyOnTheCard(*card.s, card.sources, key, kSignaturePinInUse).outcome,
+              PINResultOutcome::PluginError);
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0x20), 1U) << "rig: the step did not come to the activation";
+    EXPECT_EQ(countOfInstruction(card.script.log, from, 0x44), 0U);
+}
+
+// A key whose object carries the identifier 0000 cannot be named in the
+// activation: refused before the PIN is presented, so a wrong value spends no
+// try.
+TEST(OpenscSecondSuiteSteps, AKeyWithoutAnIdentifierIsRefusedBeforeThePin)
+{
+    auto state = cardWithTheSignaturePinInUse();
+    state.key(0x46).unnamed = true;
+    ClaimedSecondSuiteCard card("StepsUnnamedKeyReader", state);
+    ASSERT_TRUE(card.claimed);
+    const KeyId key = card.keyUnder(0x46);
+    const std::size_t from = card.script.log.size();
+    EXPECT_EQ(card.h.plugin->activateSigningKey(*card.session, key, kNewSignaturePin).outcome,
+              PINResultOutcome::Unsupported);
+    EXPECT_EQ(card.count(0x20, from), 0U);
+    EXPECT_EQ(card.script.card.pin(0x92).retriesLeft, 3);
 }
 
 // After the VERIFY was accepted, a refusal of the step is no verdict on the
@@ -7644,55 +7784,6 @@ TEST(OpenscSecondSuiteSteps, AFailedClearingAfterADoneStepIsStillDone)
         EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
         EXPECT_EQ(card.script.card.object(0x0DF5, 0x46).lifeCycle, 0x05);
     }
-}
-
-// Under a secure channel no step is offered and none is run: the listings
-// offer nothing, and every entry is refused with nothing of a step sent.
-TEST(OpenscSecondSuiteSteps, UnderSecureMessagingNoStepIsOfferedOrRun)
-{
-    ClaimedUnderSecureMessaging card("StepsSmReader", OpenscScriptedSdoCard{cardWithTheSignaturePinBlocked()});
-    ASSERT_TRUE(card.claim());
-    const auto pins = card.h.plugin->getPINList(*card.live.session);
-    ASSERT_EQ(pins.size(), 3U);
-    for (const auto& pin : pins) {
-        SCOPED_TRACE(pin.label);
-        EXPECT_FALSE(pin.canChange);
-        EXPECT_FALSE(pin.activatable);
-        EXPECT_FALSE(pin.unblockable);
-    }
-    const auto keys = card.h.plugin->readKeys(*card.live.session);
-    ASSERT_FALSE(keys.empty());
-    for (const auto& key : keys)
-        EXPECT_FALSE(key.activatable);
-
-    const auto& log = card.script.log;
-    const auto expectNothingOfAStep = [&log](std::size_t before) {
-        for (std::size_t i = before; i < log.size(); ++i)
-            EXPECT_TRUE(log[i].ins == 0xA4 && log[i].p1 == 0x04) << OpenscScriptedSdoCard::hex(log[i]);
-        EXPECT_LE(log.size(), before + 1);
-    };
-    std::size_t before = log.size();
-    EXPECT_EQ(card.h.plugin
-                  ->unblockPIN(*card.live.session, LibreSCRS::TestSupport::kScenarioSignaturePin,
-                               LibreSCRS::TestSupport::kScenarioUnblockingCode, unblockingCode(), {})
-                  .outcome,
-              PINResultOutcome::Unsupported);
-    expectNothingOfAStep(before);
-    before = log.size();
-    EXPECT_EQ(card.h.plugin
-                  ->activateTransportPin(*card.live.session, LibreSCRS::TestSupport::kScenarioSignaturePin,
-                                         transportValue(), kNewSignaturePin)
-                  .outcome,
-              PINResultOutcome::Unsupported);
-    expectNothingOfAStep(before);
-    for (const auto& key : keys) {
-        before = log.size();
-        EXPECT_EQ(card.h.plugin->activateSigningKey(*card.live.session, key.id, kSignaturePinInUse).outcome,
-                  PINResultOutcome::Unsupported);
-        expectNothingOfAStep(before);
-    }
-    EXPECT_TRUE(card.script.unexpected.empty())
-        << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
 }
 
 // Every step the plugin offers on this row is one it runs: on the measured
@@ -7807,31 +7898,27 @@ TEST(OpenscSecondSuiteSteps, AChangeWithoutThePinsWholeObjectSendsNothing)
     EXPECT_EQ(card.count(0x24, from), 0U);
 }
 
-// The driver ends a run of steps by selecting the application again, which
-// clears what a VERIFY granted -- but not on a card that has, or had, a
-// secure channel: that card gets no plain command. A run under the channel
-// sends nothing; the second, after the channel was dropped, nothing either;
-// a card that never had one gets the selection alone.
-TEST(OpenscSecondSuiteSteps, TheClearingIsNoPlainCommandAfterASecureChannel)
+// A step ends by the driver's logout, which selects the application again and
+// so clears what a VERIFY granted -- on the contact interface. Under a secure
+// channel that selection clears nothing, and it is not sent.
+TEST(OpenscSecondSuiteSteps, TheClearingIsForTheContactInterfaceAlone)
 {
-    {
-        BoundSecondSuiteCard card;
-        ASSERT_EQ(card.bindRc, SC_SUCCESS);
-        LibreSCRS::TestSupport::setSecureMessaging(card.s->card, true);
-        const std::size_t from = card.script.log.size();
-        (void)sc_logout(card.s->card);
-        EXPECT_EQ(card.script.log.size(), from);
-        EXPECT_FALSE(LibreSCRS::TestSupport::underSecureMessaging(card.s->card));
-        (void)sc_logout(card.s->card);
-        EXPECT_EQ(card.script.log.size(), from);
-    }
-    {
-        BoundSecondSuiteCard card;
-        ASSERT_EQ(card.bindRc, SC_SUCCESS);
-        const std::size_t from = card.script.log.size();
-        EXPECT_EQ(sc_logout(card.s->card), SC_SUCCESS);
-        EXPECT_EQ(sentFrom(card.script.log, from), std::vector<std::string>{kSelectPkcs15Application});
-    }
+    const auto afterTheVerify = [](const std::vector<APDUCommand>& log) {
+        const auto sent = sentFrom(log, firstOf(log, 0, 0x20));
+        return std::ranges::count(sent, kSelectPkcs15Application);
+    };
+    ClaimedSecondSuiteCard contact("ClearingReader", cardWhoseUserPinChangesFreely());
+    ASSERT_TRUE(contact.claimed);
+    ClaimedUnderSecureMessaging channel("ClearingSmReader", OpenscScriptedSdoCard{cardWhoseUserPinChangesFreely()});
+    ASSERT_TRUE(channel.claim());
+    const auto change = [](LibreSCRS::Plugin::CardPlugin& plugin, CardSession& session) {
+        return plugin.changePIN(session, LibreSCRS::TestSupport::kScenarioUserPin, userPinValue(), kNewUserPin).outcome;
+    };
+    EXPECT_EQ(change(*contact.h.plugin, *contact.session), PINResultOutcome::Ok);
+    EXPECT_EQ(change(*channel.h.plugin, *channel.live.session), PINResultOutcome::Ok);
+    EXPECT_EQ(afterTheVerify(contact.script.log), 1);
+    EXPECT_EQ(afterTheVerify(channel.script.log), 0);
+    EXPECT_TRUE(contact.script.card.acquired.empty()) << "the contact interface keeps a grant";
 }
 
 namespace {
@@ -7875,33 +7962,22 @@ int verifyOnTheKeypad(sc_card_t* card)
 
 } // namespace
 
-// The keypad of the reader is never asked for a PIN on a card that has, or
-// had, a secure channel: what it sends goes around the channel. Under the
-// channel, and after it -- noted by a control call, which sends nothing --,
-// the entry is refused before the reader is asked. A card that never had a
-// channel gets the reader's keypad.
-TEST(OpenscSecondSuiteSteps, TheKeypadIsNotAskedAfterASecureChannel)
+// The keypad of the reader is not asked for a PIN while OpenSC's own secure
+// messaging is on: what it sends goes around the channel. The entry is refused
+// before the reader is asked, and nothing goes to the card. Without secure
+// messaging the reader's keypad is asked.
+TEST(OpenscSecondSuiteSteps, TheKeypadIsNotAskedUnderSecureMessaging)
 {
     {
         BoundSecondSuiteCard card;
         ASSERT_EQ(card.bindRc, SC_SUCCESS);
         CountedKeypad keypad(card.s->card);
         LibreSCRS::TestSupport::setSecureMessaging(card.s->card, true);
+        const std::size_t from = card.script.log.size();
         EXPECT_EQ(verifyOnTheKeypad(card.s->card), SC_ERROR_NOT_SUPPORTED);
         EXPECT_EQ(CountedKeypad::calls, 0);
-        LibreSCRS::TestSupport::setSecureMessaging(card.s->card, false);
-    }
-    {
-        BoundSecondSuiteCard card;
-        ASSERT_EQ(card.bindRc, SC_SUCCESS);
-        CountedKeypad keypad(card.s->card);
-        LibreSCRS::TestSupport::setSecureMessaging(card.s->card, true);
-        const std::size_t from = card.script.log.size();
-        EXPECT_EQ(sc_card_ctl(card.s->card, SC_CARDCTL_SRBEID2_GET_DATA_OBJECT, nullptr), SC_ERROR_INVALID_ARGUMENTS);
         EXPECT_EQ(card.script.log.size(), from);
         LibreSCRS::TestSupport::setSecureMessaging(card.s->card, false);
-        EXPECT_EQ(verifyOnTheKeypad(card.s->card), SC_ERROR_NOT_SUPPORTED);
-        EXPECT_EQ(CountedKeypad::calls, 0);
     }
     {
         BoundSecondSuiteCard card;
@@ -7962,7 +8038,7 @@ TEST(OpenscSecondSuiteSteps, APinWithoutADfOfThisCardIsSkippedAndTheOthersAreRea
     (void)LibreSCRS::OpenSc::pinListOf(*card.s, card.sources);
     // As in EachListingAsksEachObjectAndEachNumberOnce without the signature
     // PIN's reads: its parts (0DF5, 12), the read of its key in transport
-    // mode (46) and the conditions its usage part names (2C, 29, 22).
+    // mode (46) and the number of its unblock condition (29).
     EXPECT_EQ(stepsFrom(card.script.log, from), (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13"}));
     EXPECT_TRUE(card.script.unexpected.empty()) << card.firstUnexpected();
 }
@@ -8018,7 +8094,6 @@ struct BoundWithAnApplicationAid : BoundSecondSuiteCard
         if (bindRc != SC_SUCCESS || s->p15card == nullptr || s->p15card->app == nullptr)
             return;
         sources = LibreSCRS::OpenSc::keyTableSourcesOf(s->p15card);
-        s->stateReadAllowed = true;
         // Listed first: the certificates are read by their paths before the application names an AID.
         (void)LibreSCRS::OpenSc::keyTableOf(*s, sources);
         auto& aid = s->p15card->app->ddo.aid;
@@ -8658,7 +8733,7 @@ std::map<std::uint16_t, int> stateSelectionsOfEachDf(const OpenscScriptedSdoCard
 LibreSCRS::TestSupport::ScriptedSdoCard cardInUseWithTheKeyActivated()
 {
     auto card = cardWithTheSignaturePinInUse();
-    card.object(0x0DF5, 0x46).lifeCycle = SC_SRBEID2_LCS_ACTIVATED;
+    card.object(0x0DF5, 0x46).lifeCycle = ::pkcs15::kSdoLifeCycleActive;
     return card;
 }
 
@@ -8697,7 +8772,7 @@ TEST(OpenscCardState, EachDfIsSelectedOncePerCall)
 // A number whose object a PIN read of the same call has just read is not
 // asked for again: the PUK's 13, which the user PIN names, is answered from
 // the PUK's own read in the master file. The listing of the PINs a holder
-// makes after the certificates and keys: 2 SELECTs and 9 GET DATA, each DF
+// makes after the certificates and keys: 2 SELECTs and 7 GET DATA, each DF
 // once and each object once.
 TEST(OpenscCardState, AnObjectReadAsAPinIsNotAskedForAgain)
 {
@@ -8710,7 +8785,7 @@ TEST(OpenscCardState, AnObjectReadAsAPinIsNotAskedForAgain)
     const auto pins = card.h.plugin->getPINList(*card.session);
     EXPECT_EQ(pins.size(), 3U);
     EXPECT_EQ(stepsFrom(card.script.log, from), (Steps{"SELECT MF", "DOCP 06", "DOUP 06", "DOCP 13", "DOUP 13",
-                                                       "SELECT 0DF5", "DOCP 12", "DOUP 12", "DOCP 2C", "DOCP 29"}));
+                                                       "SELECT 0DF5", "DOCP 12", "DOUP 12", "DOCP 29"}));
     EXPECT_TRUE(card.script.unexpected.empty())
         << "first command without a rewriting: " << OpenscScriptedSdoCard::hex(card.script.unexpected.front());
 }
@@ -8744,4 +8819,927 @@ TEST(OpenscCardState, NothingIsSentAfterAnUnreachableCard)
     ASSERT_TRUE(failed) << "rig: no state read was asked in the signature DF";
     for (const auto& cmd : after)
         ADD_FAILURE() << "sent after the card could not be reached: " << OpenscScriptedSdoCard::hex(cmd);
+}
+
+// ── what the card said to a query for an object ─────────────────────────────
+//
+// OpenSC gives one code for "the card refused" and "the command did not get
+// through" alike: 6700 and 6F00 map to codes its transport reports too. The
+// plugin tells the three outcomes apart: no such object, a refusal, no answer.
+
+namespace {
+
+/// A question for the object @p number of the signature DF, which is current.
+struct ObjectQuestion : BoundSecondSuiteCard
+{
+    ObjectQuestion() : BoundSecondSuiteCard(secondSuiteCardWithCertificates())
+    {
+        sc_path_t df{};
+        sc_format_path("3F000DF5", &df);
+        selected = bindRc == SC_SUCCESS && sc_select_file(s->card, &df, nullptr) == SC_SUCCESS;
+        answer.refused = true;
+    }
+
+    int ask(std::uint8_t number)
+    {
+        from = script.log.size();
+        return LibreSCRS::OpenSc::askAuthStateOfCard(s->card, number, &answer);
+    }
+
+    [[nodiscard]] std::size_t sent() const
+    {
+        return script.log.size() - from;
+    }
+
+    bool selected = false;
+    std::size_t from = 0;
+    LibreSCRS::pkcs15::OwnNumberAnswer answer;
+};
+
+} // namespace
+
+TEST(OpenscObjectAnswer, AnObjectIsRead)
+{
+    ObjectQuestion card;
+    ASSERT_TRUE(card.selected);
+    EXPECT_EQ(card.ask(0x46), SC_SUCCESS);
+    ASSERT_TRUE(card.answer.object.has_value());
+    EXPECT_FALSE(card.answer.refused);
+    EXPECT_EQ(card.sent(), 1U);
+}
+
+// 6A88 says the number holds none. Neither the card access number nor the
+// number 0 names an object anyone reads: the driver sends nothing for them.
+TEST(OpenscObjectAnswer, ANumberWithoutAnObjectIsNoRefusal)
+{
+    ObjectQuestion card;
+    ASSERT_TRUE(card.selected);
+    EXPECT_EQ(card.ask(0x7E), SC_SUCCESS);
+    EXPECT_FALSE(card.answer.object.has_value());
+    EXPECT_FALSE(card.answer.refused);
+    EXPECT_EQ(card.sent(), 1U);
+    for (const std::uint8_t number : {0x02, 0x00}) {
+        card.answer.refused = true;
+        EXPECT_EQ(card.ask(number), SC_SUCCESS);
+        EXPECT_FALSE(card.answer.object.has_value());
+        EXPECT_FALSE(card.answer.refused);
+        EXPECT_EQ(card.sent(), 0U);
+    }
+}
+
+// What the card said to the question before is not the answer to one the
+// driver did not send.
+TEST(OpenscObjectAnswer, ARefusalIsNotTheAnswerToTheNextQuestion)
+{
+    ObjectQuestion card;
+    ASSERT_TRUE(card.selected);
+    card.script.answerInstead = [](const APDUCommand&) { return APDUResponse{{}, 0x69, 0x82}; };
+    EXPECT_EQ(card.ask(0x46), SC_SUCCESS);
+    EXPECT_TRUE(card.answer.refused);
+    for (const std::uint8_t number : {0x02, 0x00}) {
+        card.answer.refused = true;
+        EXPECT_EQ(card.ask(number), SC_SUCCESS);
+        EXPECT_FALSE(card.answer.refused);
+        EXPECT_FALSE(card.answer.object.has_value());
+        EXPECT_EQ(card.sent(), 0U);
+    }
+}
+
+// A driver that cannot ask says nothing of the card: only for 00 and 02 is
+// "not supported" the absence of an object.
+TEST(OpenscObjectAnswer, ADriverThatCannotAskIsAnError)
+{
+    ObjectQuestion card;
+    ASSERT_TRUE(card.selected);
+    const ReplacedOperations replaced(card.s->card, [](sc_card_operations& ops) { ops.get_data = nullptr; });
+    EXPECT_EQ(card.ask(0x46), SC_ERROR_NOT_SUPPORTED);
+    EXPECT_FALSE(card.answer.object.has_value());
+    EXPECT_EQ(card.ask(0x02), SC_SUCCESS);
+    EXPECT_EQ(card.sent(), 0U);
+}
+
+TEST(OpenscObjectAnswer, EveryOtherStatusWordIsARefusal)
+{
+    for (const std::uint16_t refusal : {0x6982, 0x6985, 0x6A80, 0x6A82, 0x6700, 0x6F00, 0x6D00, 0x6B00}) {
+        SCOPED_TRACE(std::format("{:04X}", refusal));
+        ObjectQuestion card;
+        ASSERT_TRUE(card.selected);
+        card.answer.refused = false;
+        card.script.answerInstead = [refusal](const APDUCommand&) {
+            return APDUResponse{{}, static_cast<std::uint8_t>(refusal >> 8), static_cast<std::uint8_t>(refusal)};
+        };
+        EXPECT_EQ(card.ask(0x46), SC_SUCCESS);
+        EXPECT_FALSE(card.answer.object.has_value());
+        EXPECT_TRUE(card.answer.refused);
+
+        // The read of a key ends with the code OpenSC gives the status word.
+        sc_path_t df{};
+        sc_format_path("3F000DF5", &df);
+        card.script.answerInstead = [refusal](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+            if (cmd.ins != 0xCB)
+                return std::nullopt;
+            return APDUResponse{{}, static_cast<std::uint8_t>(refusal >> 8), static_cast<std::uint8_t>(refusal)};
+        };
+        int lifeCycle = 0;
+        EXPECT_EQ(LibreSCRS::OpenSc::readKeyStateFromCard(card.s->p15card, df, 0x46, &lifeCycle, nullptr, nullptr),
+                  sc_check_sw(card.s->card, refusal >> 8, refusal & 0xFF));
+    }
+}
+
+TEST(OpenscObjectAnswer, ACommandWithoutAnAnswerIsAnError)
+{
+    for (const auto& [kind, code] :
+         {std::pair<TransportKind, int>{TransportKind::ProtocolError, SC_ERROR_TRANSMIT_FAILED},
+          {TransportKind::CardReset, SC_ERROR_CARD_RESET}}) {
+        ObjectQuestion card;
+        ASSERT_TRUE(card.selected);
+        card.conn.setDetachedRawResponder(
+            [kind](std::span<const std::uint8_t>) -> std::expected<APDUResponse, LibreSCRS::SmartCard::TransportError> {
+                return std::unexpected(LibreSCRS::SmartCard::TransportError{kind, "scripted failure"});
+            });
+        EXPECT_EQ(card.ask(0x46), code);
+        EXPECT_FALSE(card.answer.object.has_value());
+    }
+}
+
+// ── one path for the contact interface and for secure messaging ─────────────
+//
+// The same card on its contact interface and under PACE, over a real channel:
+// the listings, the steps and the signatures are the same, and so are the
+// commands, but for the selection that clears what a step was granted. The
+// card answers in plain, and ends the channel, where a card was seen to.
+
+namespace {
+
+using LibreSCRS::TestSupport::secondSuiteCardInUse;
+using LibreSCRS::TestSupport::secondSuiteCardWithItsFiles;
+
+enum class Interface { Contact, Pace };
+
+/// The scripted card claimed through the plugin on one of its interfaces,
+/// signing with the keys its certificates certify.
+struct CardOn
+{
+    CardOn(Interface interface, LibreSCRS::TestSupport::ScriptedSdoCard state)
+    {
+        if (interface == Interface::Contact)
+            contact = std::make_unique<ClaimedScriptedCard<OpenscScriptedSdoCard>>(
+                "ContactReader", OpenscScriptedSdoCard{std::move(state)});
+        else
+            pace = std::make_unique<ClaimedUnderPace>(OpenscScriptedSdoCard{std::move(state)});
+        script().signsWith = {{0x46, &LibreSCRS::TestSupport::secondSuiteSignatureCertificateKey()},
+                              {0x47, &LibreSCRS::TestSupport::secondSuiteApplicationCertificateKey()}};
+        claimed = plugin().canHandleConnection(OpenscScriptedSdoCard::atr(), session());
+    }
+
+    ~CardOn()
+    {
+        EXPECT_TRUE(script().unexpected.empty()) << OpenscScriptedSdoCard::hex(script().unexpected.front());
+        if (pace && !endsItsChannel) {
+            EXPECT_TRUE(session().hasLiveSecureChannel()) << "the channel did not survive";
+            EXPECT_EQ(pace->plainCommands, 0U);
+        }
+    }
+    CardOn(const CardOn&) = delete;
+    CardOn& operator=(const CardOn&) = delete;
+
+    LibreSCRS::Plugin::CardPlugin& plugin()
+    {
+        return pace ? *pace->h.plugin : *contact->h.plugin;
+    }
+    CardSession& session()
+    {
+        return pace ? *pace->session : *contact->session;
+    }
+    OpenscScriptedSdoCard& script()
+    {
+        return pace ? pace->script : contact->script;
+    }
+    std::vector<APDUCommand>& log()
+    {
+        return script().log;
+    }
+
+    KeyId keyUnder(std::uint8_t cardId)
+    {
+        for (const auto& key : plugin().readKeys(session())) {
+            if (key.cardId == std::vector<std::uint8_t>{cardId})
+                return key.id;
+        }
+        ADD_FAILURE() << "no key is listed under that directory id";
+        return {};
+    }
+
+    std::unique_ptr<ClaimedScriptedCard<OpenscScriptedSdoCard>> contact;
+    std::unique_ptr<ClaimedUnderPace> pace;
+    bool claimed = false;
+    /// The case ends the channel on purpose.
+    bool endsItsChannel = false;
+};
+
+/// The card with its files, whose signature PIN is in use and whose signature
+/// key still waits for its activation.
+LibreSCRS::TestSupport::ScriptedSdoCard cardWaitingForItsActivation()
+{
+    auto card = secondSuiteCardInUse();
+    card.setKeyLcs(0x04);
+    return card;
+}
+
+/// The card in use whose user PIN is changed by its values alone.
+LibreSCRS::TestSupport::ScriptedSdoCard cardInUseWhoseUserPinChangesFreely()
+{
+    auto card = secondSuiteCardInUse();
+    card.setAcl(LibreSCRS::TestSupport::ScriptedSdoCard::kMf, 0x06, {0x00, 0x00, 0x13, 0x00, 0x0C});
+    return card;
+}
+
+LibreSCRS::TestSupport::ScriptedSdoCard newCardWithTheSignaturePinBlocked()
+{
+    auto card = secondSuiteCardWithItsFiles();
+    card.setRetries(0x92, 0);
+    return card;
+}
+
+/// The queries for the control part of @p number in @p log.
+std::size_t queriesFor(const std::vector<APDUCommand>& log, std::uint8_t number)
+{
+    return static_cast<std::size_t>(std::ranges::count_if(
+        log, [&](const APDUCommand& cmd) { return stepOf(cmd) == std::format("DOCP {:02X}", number); }));
+}
+
+/// The commands of @p log from @p from on, without the selections of the
+/// application: a run under a channel may begin with one, and the clearing
+/// after a step is for the contact interface alone.
+Steps stepsWithoutTheApplication(const std::vector<APDUCommand>& log, std::size_t from)
+{
+    Steps steps = stepsFrom(log, from);
+    std::erase(steps, "SELECT application");
+    return steps;
+}
+
+const std::vector<std::uint8_t> kHashToSign(48, 0x5A);
+
+const std::vector<std::pair<const char*, std::function<LibreSCRS::TestSupport::ScriptedSdoCard()>>>&
+cardsOfBothInterfaces()
+{
+    static const std::vector<std::pair<const char*, std::function<LibreSCRS::TestSupport::ScriptedSdoCard()>>> cards{
+        {"in use", secondSuiteCardInUse},
+        {"new, in transport mode", secondSuiteCardWithItsFiles},
+        {"waiting for its activation", cardWaitingForItsActivation},
+        {"signature PIN blocked", newCardWithTheSignaturePinBlocked},
+        {"user PIN changed by its values", cardInUseWhoseUserPinChangesFreely},
+    };
+    return cards;
+}
+
+/// What a step came to, and what it sent.
+struct StepRun
+{
+    PINResult result;
+    Steps sent;
+    LibreSCRS::TestSupport::ScriptedSdoCard after;
+};
+
+/// Runs @p step on @p state on each interface, the key table read before it:
+/// the outcome, the commands and the state of the card are the same.
+template <typename Step>
+void expectTheSameStep(const char* name, const LibreSCRS::TestSupport::ScriptedSdoCard& state, PINResultOutcome outcome,
+                       Step&& step)
+{
+    SCOPED_TRACE(name);
+    std::vector<StepRun> runs;
+    for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+        CardOn card(interface, state);
+        ASSERT_TRUE(card.claimed);
+        (void)card.plugin().readCertificates(card.session());
+        const std::size_t from = card.log().size();
+        const PINResult result = step(card);
+        runs.push_back({result, stepsWithoutTheApplication(card.log(), from), card.script().card});
+        const std::size_t verify = firstOf(card.log(), from, 0x20);
+        const auto clearings = std::ranges::count_if(card.log().begin() + static_cast<std::ptrdiff_t>(verify),
+                                                     card.log().end(), isSelectAid);
+        EXPECT_EQ(clearings, interface == Interface::Contact && verify < card.log().size() ? 1 : 0);
+    }
+    ASSERT_EQ(runs.size(), 2U);
+    EXPECT_EQ(runs[0].result.outcome, outcome);
+    EXPECT_EQ(runs[1].result.outcome, runs[0].result.outcome);
+    EXPECT_EQ(runs[1].result.retriesLeft, runs[0].result.retriesLeft);
+    EXPECT_EQ(runs[1].result.blocked, runs[0].result.blocked);
+    EXPECT_EQ(runs[1].sent, runs[0].sent);
+    for (const std::uint8_t reference : {0x86, 0x92, 0x93}) {
+        EXPECT_EQ(runs[1].after.pin(reference).value, runs[0].after.pin(reference).value);
+        EXPECT_EQ(runs[1].after.pin(reference).retriesLeft, runs[0].after.pin(reference).retriesLeft);
+        EXPECT_EQ(runs[1].after.pin(reference).usesLeft, runs[0].after.pin(reference).usesLeft);
+    }
+    EXPECT_EQ(runs[1].after.key(0x46).lifeCycle, runs[0].after.key(0x46).lifeCycle);
+}
+
+} // namespace
+
+// Every PIN and every key in full, and every certificate, whatever is read
+// first; and neither a change condition's number nor one a PIN grants
+// directly is ever asked for.
+TEST(OpenscBothInterfaces, TheListingsAreTheSame)
+{
+    for (const auto& [name, state] : cardsOfBothInterfaces()) {
+        SCOPED_TRACE(name);
+        std::vector<std::vector<LibreSCRS::Plugin::PinStatusEntry>> pins;
+        std::vector<std::vector<KeyData>> keys;
+        std::vector<std::vector<std::vector<std::uint8_t>>> certificates;
+        std::vector<Steps> sent;
+        for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+            CardOn card(interface, state());
+            ASSERT_TRUE(card.claimed);
+            pins.push_back(card.plugin().getPINList(card.session()));
+            const std::size_t from = card.log().size();
+            keys.push_back(card.plugin().readKeys(card.session()));
+            auto& ders = certificates.emplace_back();
+            for (const auto& one : card.plugin().readCertificates(card.session()))
+                ders.push_back(one.derBytes);
+            EXPECT_EQ(card.plugin().getPINList(card.session()), pins.back()) << "a second listing says otherwise";
+            sent.push_back(stepsWithoutTheApplication(card.log(), from));
+            EXPECT_EQ(queriesFor(card.log(), 0x2C), 0U);
+            EXPECT_EQ(queriesFor(card.log(), 0x22), 0U);
+            EXPECT_EQ(countOfInstruction(card.log(), 0, 0x20), 0U);
+        }
+        EXPECT_EQ(pins[0].size(), 3U);
+        EXPECT_EQ(keys[0].size(), 2U);
+        EXPECT_EQ(certificates[0].size(), 4U);
+        EXPECT_EQ(pins[1], pins[0]);
+        EXPECT_EQ(keys[1], keys[0]);
+        EXPECT_EQ(certificates[1], certificates[0]);
+        EXPECT_EQ(sent[1], sent[0]);
+    }
+}
+
+// The card in use, field by field, on each interface.
+TEST(OpenscBothInterfaces, TheCardInUseIsListedAsItStands)
+{
+    using namespace LibreSCRS::TestSupport;
+    for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+        SCOPED_TRACE(interface == Interface::Contact ? "contact" : "PACE");
+        CardOn card(interface, secondSuiteCardInUse());
+        ASSERT_TRUE(card.claimed);
+        const auto pins = card.plugin().getPINList(card.session());
+        const auto* user = listedUnder(pins, kScenarioUserPin);
+        const auto* signature = listedUnder(pins, kScenarioSignaturePin);
+        const auto* code = listedUnder(pins, kScenarioUnblockingCode);
+        ASSERT_TRUE(user != nullptr && signature != nullptr && code != nullptr);
+        EXPECT_EQ(user->state, LibreSCRS::Plugin::PinState::Operational);
+        EXPECT_EQ(user->retriesLeft, 3);
+        EXPECT_TRUE(user->canChange);
+        EXPECT_FALSE(user->unblockable);
+        EXPECT_EQ(user->recovery, LibreSCRS::Plugin::PinRecovery::Unknown);
+        EXPECT_EQ(signature->state, LibreSCRS::Plugin::PinState::Operational);
+        EXPECT_EQ(signature->retriesLeft, 3);
+        EXPECT_EQ(signature->unblocksLeft, 20);
+        EXPECT_TRUE(signature->canChange);
+        EXPECT_TRUE(signature->unblockable);
+        EXPECT_EQ(signature->unblockedBy, kScenarioUnblockingCode);
+        EXPECT_EQ(signature->unblockStyle, LibreSCRS::Plugin::UnblockStyle::ResetOnly);
+        EXPECT_EQ(signature->recovery, LibreSCRS::Plugin::PinRecovery::HolderViaPuk);
+        EXPECT_EQ(code->retriesLeft, 5);
+        EXPECT_EQ(code->usesLeft, 24);
+        EXPECT_EQ(code->unblocksLeft, 5);
+        EXPECT_FALSE(code->canChange);
+
+        const auto keys = card.plugin().readKeys(card.session());
+        ASSERT_EQ(keys.size(), 2U);
+        const auto signatureKey = keyUnder(keys, kSignatureKeyId);
+        EXPECT_TRUE(signatureKey.alwaysAuthenticate);
+        EXPECT_TRUE(signatureKey.canSign);
+        EXPECT_FALSE(signatureKey.activationPending);
+        const auto applicationKey = keyUnder(keys, kApplicationKeyId);
+        EXPECT_FALSE(applicationKey.alwaysAuthenticate);
+        EXPECT_TRUE(applicationKey.canSign);
+    }
+}
+
+TEST(OpenscBothInterfaces, TheStepsAreTheSame)
+{
+    using LibreSCRS::TestSupport::kScenarioSignaturePin;
+    using LibreSCRS::TestSupport::kScenarioUnblockingCode;
+    using LibreSCRS::TestSupport::kScenarioUserPin;
+    expectTheSameStep("change of the user PIN", cardInUseWhoseUserPinChangesFreely(), PINResultOutcome::Ok,
+                      [](CardOn& card) {
+                          return card.plugin().changePIN(card.session(), kScenarioUserPin, userPinValue(), kNewUserPin);
+                      });
+    expectTheSameStep("change with a wrong value", cardInUseWhoseUserPinChangesFreely(), PINResultOutcome::InvalidPin,
+                      [](CardOn& card) {
+                          return card.plugin().changePIN(card.session(), kScenarioUserPin, kNewSignaturePin,
+                                                         kNewUserPin);
+                      });
+    expectTheSameStep("leaving transport mode", secondSuiteCardWithItsFiles(), PINResultOutcome::Ok, [](CardOn& card) {
+        return card.plugin().activateTransportPin(card.session(), kScenarioSignaturePin, transportValue(),
+                                                  kNewSignaturePin);
+    });
+    expectTheSameStep("unblock", newCardWithTheSignaturePinBlocked(), PINResultOutcome::Ok, [](CardOn& card) {
+        return card.plugin().unblockPIN(card.session(), kScenarioSignaturePin, kScenarioUnblockingCode,
+                                        unblockingCode(), {});
+    });
+    auto blockedInUse = secondSuiteCardInUse();
+    blockedInUse.setRetries(0x92, 0);
+    expectTheSameStep("unblock on a card in use", blockedInUse, PINResultOutcome::Ok, [](CardOn& card) {
+        const auto result = card.plugin().unblockPIN(card.session(), kScenarioSignaturePin, kScenarioUnblockingCode,
+                                                     unblockingCode(), {});
+        EXPECT_EQ(card.script().card.pin(0x92).retriesLeft, 3);
+        EXPECT_EQ(card.script().card.pin(0x93).usesLeft, 23);
+        return result;
+    });
+    expectTheSameStep("activation of the key", cardWaitingForItsActivation(), PINResultOutcome::Ok, [](CardOn& card) {
+        return card.plugin().activateSigningKey(card.session(), card.keyUnder(0x46), kSignaturePinInUse);
+    });
+    expectTheSameStep("a step that is not offered", secondSuiteCardInUse(), PINResultOutcome::Unsupported,
+                      [](CardOn& card) {
+                          return card.plugin().activateTransportPin(card.session(), kScenarioSignaturePin,
+                                                                    transportValue(), kNewSignaturePin);
+                      });
+}
+
+namespace {
+
+/// The selection of the passport application by its reader on the session of
+/// @p card, as it takes the session's channel: over the one that is live.
+void readAPassportOn(CardOn& card)
+{
+    const LibreSCRS::SmartCard::AppletAid passport{0xA0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01};
+    card.script().answerInstead = [&](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+        if (cmd.ins == 0xA4 && cmd.p1 == 0x04 && cmd.data == passport.asVector())
+            return APDUResponse{{}, 0x90, 0x00};
+        return std::nullopt;
+    };
+    const auto live = card.session().activatedProtocol();
+    ASSERT_TRUE(live.has_value());
+    const auto holder = card.session().activateChannelWithSm(passport, *live, CancelToken{});
+    EXPECT_TRUE(holder.has_value());
+    card.script().answerInstead = nullptr;
+}
+
+} // namespace
+
+// A new card, from its first listing to its first signature, and a passport
+// read on the way: one session of secure messaging carries it all. No command
+// is plain, and the driver starts no PACE of its own also where its
+// environment gives it the card access number.
+TEST(OpenscBothInterfaces, ANewCardIsTakenIntoUseUnderOneChannel)
+{
+    using LibreSCRS::TestSupport::kScenarioSignaturePin;
+    ASSERT_EQ(::setenv("SRBEID2_CAN", "000000", 1), 0);
+    for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+        SCOPED_TRACE(interface == Interface::Contact ? "contact" : "PACE");
+        CardOn card(interface, secondSuiteCardWithItsFiles());
+        EXPECT_TRUE(card.claimed);
+        EXPECT_EQ(card.plugin().getPINList(card.session()).size(), 3U);
+        EXPECT_EQ(card.plugin()
+                      .activateTransportPin(card.session(), kScenarioSignaturePin, transportValue(), kNewSignaturePin)
+                      .outcome,
+                  PINResultOutcome::Ok);
+        const auto waiting = keyUnder(card.plugin().readKeys(card.session()), kSignatureKeyId);
+        EXPECT_TRUE(waiting.activationPending);
+        EXPECT_TRUE(waiting.activatable);
+        EXPECT_EQ(card.plugin().activateSigningKey(card.session(), waiting.id, kNewSignaturePin).outcome,
+                  PINResultOutcome::Ok);
+        EXPECT_FALSE(keyUnder(card.plugin().readKeys(card.session()), kSignatureKeyId).activationPending);
+
+        if (interface == Interface::Pace)
+            readAPassportOn(card);
+        const std::size_t from = card.log().size();
+        EXPECT_TRUE(card.plugin().depositPin(card.session(), kScenarioSignaturePin, kNewSignaturePin));
+        for (int i = 0; i < 2; ++i)
+            EXPECT_TRUE(card.plugin().sign(card.session(), waiting.id, kHashToSign, SignMechanism::ECDSA_SHA384).ok());
+        // Each signature: the DF of the PIN, VERIFY, the DF of the key, the
+        // key and the signature; no more.
+        std::vector<std::uint8_t> sent;
+        for (std::size_t i = from; i < card.log().size(); ++i) {
+            if (!isSelectAid(card.log()[i]))
+                sent.push_back(card.log()[i].ins);
+        }
+        EXPECT_EQ(sent, (std::vector<std::uint8_t>{0xA4, 0x20, 0xA4, 0x22, 0x2A, 0xA4, 0x20, 0xA4, 0x22, 0x2A}));
+
+        for (const auto& cmd : card.log()) {
+            // PACE begins with the read of EF.CardAccess by its short identifier.
+            EXPECT_FALSE((cmd.ins == 0xB0 && cmd.p1 == 0x9C) || cmd.ins == 0x86 || (cmd.ins == 0x22 && cmd.p1 == 0xC1))
+                << OpenscScriptedSdoCard::hex(cmd);
+        }
+    }
+    ::unsetenv("SRBEID2_CAN");
+}
+
+// A key operation needs its PIN given for it, on each interface alike: neither
+// the signature key, whose PIN is asked for by every use, nor the other key,
+// for a signature or a key agreement, sends anything without it. A step before
+// it, or a grant it left on the card, changes nothing.
+TEST(OpenscBothInterfaces, NoKeyOperationIsSentWithoutItsPin)
+{
+    using LibreSCRS::Plugin::DecipherMechanism;
+    using LibreSCRS::Plugin::DecipherResultOutcome;
+    using LibreSCRS::TestSupport::ecPrivateKeyRecordWithUsage;
+    using LibreSCRS::TestSupport::kScenarioSignaturePin;
+    using LibreSCRS::TestSupport::kScenarioUserPin;
+    auto state = cardInUseWhoseUserPinChangesFreely();
+    // The key of the application also agrees on keys: sign and derive.
+    state.files[kPrivateKeyDirectory] = LibreSCRS::TestSupport::joined(
+        {ecPrivateKeyRecordWithUsage(0x46, 0x46, {0x22}, 0x0DF5, true,
+                                     LibreSCRS::TestSupport::kKeyUsageNonRepudiationOnly),
+         ecPrivateKeyRecordWithUsage(0x47, 0x47, {0x06}, 0x5015, false, {0x07, 0x20, 0x80})});
+    for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+        SCOPED_TRACE(interface == Interface::Contact ? "contact" : "PACE");
+        CardOn card(interface, state);
+        ASSERT_TRUE(card.claimed);
+        const auto keys = card.plugin().readKeys(card.session());
+        const auto signature = keyUnder(keys, kSignatureKeyId);
+        const auto application = keyUnder(keys, kApplicationKeyId);
+        ASSERT_TRUE(application.canSign);
+        ASSERT_TRUE(application.canDerive);
+        ASSERT_FALSE(application.alwaysAuthenticate);
+        ASSERT_EQ(card.plugin()
+                      .changePIN(card.session(), kScenarioSignaturePin, kSignaturePinInUse, kNewSignaturePin)
+                      .outcome,
+                  PINResultOutcome::Ok);
+        ASSERT_EQ(card.plugin().changePIN(card.session(), kScenarioUserPin, userPinValue(), kNewUserPin).outcome,
+                  PINResultOutcome::Ok);
+
+        std::size_t from = card.log().size();
+        for (const KeyId& key : {signature.id, application.id})
+            EXPECT_EQ(card.plugin().sign(card.session(), key, kHashToSign, SignMechanism::ECDSA_SHA384).outcome,
+                      SignResultOutcome::PluginError);
+        const auto agree = [&] {
+            return card.plugin()
+                .decipher(card.session(), application.id, uncompressedPoint(48), DecipherMechanism::ECDH_RAW)
+                .outcome;
+        };
+        EXPECT_EQ(agree(), DecipherResultOutcome::PluginError);
+        EXPECT_EQ(stepsWithoutTheApplication(card.log(), from), Steps{});
+
+        // Control: with its PIN the same key signs, and is taken to the card
+        // for the key agreement, which this card does not carry out.
+        ASSERT_TRUE(card.plugin().depositPin(card.session(), kScenarioUserPin, kNewUserPin));
+        from = card.log().size();
+        EXPECT_TRUE(card.plugin().sign(card.session(), application.id, kHashToSign, SignMechanism::ECDSA_SHA384).ok());
+        EXPECT_EQ(countOfInstruction(card.log(), from, 0x20), 1U);
+        (void)agree();
+        EXPECT_EQ(countOfInstruction(card.log(), from, 0x20), 2U);
+    }
+}
+
+// The certificates of the signature DF are read whatever began the session:
+// the first listing, and the one after a channel that ended and was
+// established again, by this plugin or by the reader of a passport.
+TEST(OpenscBothInterfaces, EveryCertificateIsReadUnderANewChannel)
+{
+    const auto passport = LibreSCRS::SmartCard::AppletAid{0xA0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01};
+    for (const auto& applet : {pkcs15Aid(), passport}) {
+        ClaimedUnderSecureMessaging card("NewChannelReader", OpenscScriptedSdoCard{secondSuiteCardInUse()});
+        ASSERT_TRUE(card.claim());
+        const auto unreadable = [&] {
+            std::size_t count = 0;
+            const auto read = card.h.plugin->readCard(*card.live.session);
+            EXPECT_TRUE(read.data.has_value());
+            if (!read.data)
+                return count;
+            for (const auto& group : read.data->groups) {
+                for (const auto& field : group.fields)
+                    count += std::string(field.value.begin(), field.value.end()) == "(unreadable)" ? 1 : 0;
+            }
+            return count;
+        };
+        EXPECT_EQ(card.h.plugin->readCertificates(*card.live.session).size(), 4U);
+
+        // The card ends the channel in the middle of a listing.
+        card.script.answerInstead = [&](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+            if (cmd.ins != 0xCB)
+                return std::nullopt;
+            card.live.channel->setState(ChannelState::Failed);
+            return APDUResponse{{}, 0x69, 0x88};
+        };
+        (void)card.h.plugin->getPINList(*card.live.session);
+        ASSERT_FALSE(card.live.session->hasLiveSecureChannel());
+        card.script.answerInstead = nullptr;
+
+        const auto reestablish = [&] {
+            auto next = std::make_unique<FakeChannel>(applet, ChannelState::Open, /*carriesSm=*/true,
+                                                      /*crossAppletReuse=*/true);
+            card.live.channel = next.get();
+            LibreSCRS::SmartCard::detail::ChannelInjector::installForTesting(
+                *card.live.session, std::move(next),
+                SmProtocolRequest{PaceRequest{LibreSCRS::Auth::PaceSecretKind::Can}});
+            answerUnder(card.live.channel, card.script);
+        };
+        reestablish();
+        EXPECT_EQ(card.h.plugin->readCertificates(*card.live.session).size(), 4U);
+        EXPECT_TRUE(card.live.session->hasLiveSecureChannel());
+        reestablish();
+        EXPECT_EQ(unreadable(), 0U);
+        EXPECT_TRUE(card.live.session->hasLiveSecureChannel());
+    }
+}
+
+// Only the row that reads state has the DF of a file selected before the file,
+// and only where the path of the file says which DF of the card that is.
+TEST(OpenscBothInterfaces, TheDfOfAFileIsSelectedForItsRowAndFromAFullPath)
+{
+    UnboundSession<> f(OpenscScriptedSdoCard::onContact(secondSuiteCardInUse()));
+    FakeChannel channel{pkcs15Aid(), ChannelState::Open, /*carriesSm=*/true};
+    answerUnder(&channel, f.script);
+    const auto selections = [&](OpenSCSession& session) {
+        const std::size_t from = f.script.log.size();
+        EXPECT_TRUE(LibreSCRS::OpenSc::selectDfsOfFiles(session));
+        return stepsFrom(f.script.log, from);
+    };
+    const auto report = LibreSCRS::OpenSc::runWithChannelPtr(
+        *f.s, &channel, CancelToken{},
+        [&](OpenSCSession& session) {
+            std::array<sc_pkcs15_object_t*, 8> certificates{};
+            const int count = sc_pkcs15_get_objects(session.p15card, SC_PKCS15_TYPE_CERT_X509, certificates.data(),
+                                                    certificates.size());
+            EXPECT_EQ(count, 4);
+            // Reads the directories of the public keys, once.
+            (void)selections(session);
+            EXPECT_EQ(selections(session), Steps{"SELECT 0DF5"});
+
+            session.rowReadsState = false;
+            EXPECT_EQ(selections(session), Steps{});
+            session.rowReadsState = true;
+
+            for (int i = 0; i < count; ++i) {
+                auto& path = static_cast<sc_pkcs15_cert_info_t*>(certificates[static_cast<std::size_t>(i)]->data)->path;
+                if (path.len == 6 && path.value[2] == 0x0D) {
+                    std::copy_n(path.value + 2, 4, path.value);
+                    path.len = 4;
+                }
+            }
+            EXPECT_EQ(selections(session), Steps{});
+        },
+        kNoHolderRelease);
+    EXPECT_TRUE(report.ran);
+}
+
+// What a PIN of another DF grants is known only once that DF is read: a
+// condition that names it is not asked before, in a listing of the PINs that
+// begins in the signature DF, and in a listing of the keys that needs one PIN.
+TEST(OpenscBothInterfaces, AConditionOnAPinOfAnotherDfIsNotAskedBeforeThatPinIsRead)
+{
+    auto state = cardWaitingForItsActivation();
+    state.setAcl(0x0DF5, 0x12, {0x00, 0x2C, 0x03, 0x00, 0x05, 0x05, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0x05});
+    auto rule = state.key(0x46).acl;
+    rule[11] = 0x03;
+    state.setAcl(0x0DF5, 0x46, rule);
+    for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+        SCOPED_TRACE(interface == Interface::Contact ? "contact" : "PACE");
+        CardOn card(interface, state);
+        ASSERT_TRUE(card.claimed);
+        EXPECT_EQ(card.plugin().getPINList(card.session()).size(), 3U);
+        const auto keys = card.plugin().readKeys(card.session());
+        ASSERT_EQ(keys.size(), 2U);
+        EXPECT_TRUE(keyUnder(keys, kSignatureKeyId).activationPending);
+        EXPECT_FALSE(keyUnder(keys, kSignatureKeyId).activatable);
+        EXPECT_EQ(queriesFor(card.log(), 0x03), 0U);
+    }
+}
+
+namespace {
+
+/// A channel another plugin's Chip Authentication left on @p session, over
+/// the card of @p script.
+FakeChannel* installChipAuthentication(CardSession& session, OpenscScriptedSdoCard& script)
+{
+    auto owned = std::make_unique<FakeChannel>(
+        LibreSCRS::SmartCard::AppletAid{0xA0, 0x00, 0x00, 0x02, 0x47, 0x10, 0x01}, ChannelState::Open,
+        /*carriesSm=*/true, /*crossAppletReuse=*/true);
+    FakeChannel* channel = owned.get();
+    LibreSCRS::SmartCard::detail::ChannelInjector::installForTesting(
+        session, std::move(owned), SmProtocolRequest{LibreSCRS::SmartCard::ChipAuthRequest{}});
+    answerUnder(channel, script);
+    return channel;
+}
+
+/// How many times the card was bound: each binding reads the object directory once.
+std::size_t bindings(const std::vector<APDUCommand>& log, std::size_t from)
+{
+    std::size_t count = 0;
+    for (std::size_t i = from; i < log.size(); ++i)
+        count += log[i].ins == 0xA4 && log[i].data.size() >= 2 && log[i].data[log[i].data.size() - 2] == 0x50 &&
+                         log[i].data.back() == 0x31
+                     ? 1
+                     : 0;
+    return count;
+}
+
+} // namespace
+
+// A contact session on which another plugin opens secure messaging goes on
+// under that channel: bound once more, and not again by the next operation.
+TEST(OpenscBothInterfaces, AContactSessionGoesUnderTheChannelItIsGiven)
+{
+    ClaimedSecondSuiteCard card("ChipAuthReader", secondSuiteCardInUse());
+    ASSERT_TRUE(card.claimed);
+    const auto pins = card.h.plugin->getPINList(*card.session);
+    ASSERT_EQ(pins.size(), 3U);
+
+    FakeChannel* channel = installChipAuthentication(*card.session, card.script);
+    std::size_t from = card.script.log.size();
+    EXPECT_EQ(card.h.plugin->getPINList(*card.session), pins);
+    EXPECT_EQ(bindings(card.script.log, from), 1U);
+    EXPECT_EQ(card.h.plugin->readCertificates(*card.session).size(), 4U);
+    EXPECT_EQ(card.h.plugin->readKeys(*card.session).size(), 2U);
+    EXPECT_EQ(bindings(card.script.log, from), 1U) << "a later operation bound the card again";
+    EXPECT_EQ(static_cast<std::size_t>(channel->transmits()), card.script.log.size() - from)
+        << "a command went around the channel";
+    EXPECT_TRUE(card.session->hasLiveSecureChannel());
+}
+
+// A step on such a session runs whole under that channel, which stays live;
+// a key operation after it still needs its PIN.
+TEST(OpenscBothInterfaces, AStepOnAContactSessionRunsUnderTheChannelItIsGiven)
+{
+    using LibreSCRS::TestSupport::kScenarioUserPin;
+    ClaimedSecondSuiteCard card("ChipAuthStepReader", cardInUseWhoseUserPinChangesFreely());
+    ASSERT_TRUE(card.claimed);
+    const KeyId application = card.keyUnder(0x47);
+
+    const FakeChannel* channel = installChipAuthentication(*card.session, card.script);
+    const std::size_t from = card.script.log.size();
+    EXPECT_EQ(card.h.plugin->changePIN(*card.session, kScenarioUserPin, userPinValue(), kNewUserPin).outcome,
+              PINResultOutcome::Ok);
+    EXPECT_EQ(card.script.card.pin(0x86).value, bytesOf(kNewUserPin.view()));
+    EXPECT_EQ(card.count(0x20, from), 1U);
+    EXPECT_FALSE(card.h.plugin->sign(*card.session, application, kHashToSign, SignMechanism::ECDSA_SHA384).ok());
+    EXPECT_EQ(card.count(0x22, from) + card.count(0x2A, from), 0U);
+    EXPECT_EQ(static_cast<std::size_t>(channel->transmits()), card.script.log.size() - from)
+        << "a command went around the channel";
+    EXPECT_TRUE(card.session->hasLiveSecureChannel());
+}
+
+// The row of the card outlives the binding it was learned from.
+TEST(OpenscBothInterfaces, AResetContactSessionGoesUnderTheChannelItIsGiven)
+{
+    UnboundSession<> f(OpenscScriptedSdoCard::onContact(secondSuiteCardInUse()));
+    ASSERT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [](OpenSCSession&) {}).ran);
+    f.s->resetCardState();
+    const FakeChannel* channel = installChipAuthentication(*f.session, f.script);
+    bool underChannel = false;
+    EXPECT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& session) {
+                    underChannel = session.bridge->data.channel != nullptr;
+                }).ran);
+    EXPECT_TRUE(underChannel);
+    EXPECT_GT(channel->transmits(), 0);
+}
+
+// Only the row that reads state follows the channel; the others stay on
+// their raw path, and stay bound.
+TEST(OpenscBothInterfaces, TheOtherRowsKeepTheirPath)
+{
+    UnboundSession<CardEdgeScript> f(CardEdgeScript{}, BoundCardEdge::atr());
+    ASSERT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [](OpenSCSession&) {}).ran);
+    const auto* bound = f.s->card;
+    OpenscScriptedSdoCard unused;
+    const FakeChannel* channel = installChipAuthentication(*f.session, unused);
+    bool raw = false;
+    EXPECT_TRUE(LibreSCRS::OpenSc::runUnderChannel(*f.session, *f.s, CancelToken{}, [&](OpenSCSession& inside) {
+                    raw = inside.bridge->data.channel == nullptr;
+                    EXPECT_STREQ(inside.card->driver->short_name, "srbeid");
+                }).ran);
+    EXPECT_TRUE(raw);
+    EXPECT_EQ(f.s->card, bound) << "the card was bound again";
+    EXPECT_EQ(channel->transmits(), 0);
+}
+
+// One operation is all the listing is given: the second runs over another
+// channel, and there is no third.
+TEST(OpenscBothInterfaces, AListingIsRepeatedOnce)
+{
+    auto state = secondSuiteCardInUse();
+    state.removeAuthState(0x0DF5, 0x29);
+    for (const bool secondEndsToo : {false, true}) {
+        SCOPED_TRACE(secondEndsToo);
+        UnboundSession<> f(OpenscScriptedSdoCard::onContact(state));
+        std::vector<std::unique_ptr<FakeChannel>> channels;
+        std::size_t discarded = 0;
+        std::vector<LibreSCRS::Plugin::PinStatusEntry> pins;
+        LibreSCRS::OpenSc::listWithOneRepeat(
+            [&](const std::function<void(OpenSCSession&)>& body) {
+                channels.push_back(std::make_unique<FakeChannel>(pkcs15Aid(), ChannelState::Open, /*carriesSm=*/true));
+                answerUnder(channels.back().get(), f.script);
+                return LibreSCRS::OpenSc::runWithChannelPtr(*f.s, channels.back().get(), CancelToken{}, body,
+                                                            kNoHolderRelease);
+            },
+            [&] { ++discarded; },
+            [&](OpenSCSession& session, const LibreSCRS::OpenSc::KeyTableSources& sources) {
+                pins = LibreSCRS::OpenSc::pinListOf(session, sources);
+                if (secondEndsToo)
+                    channels.back()->setState(ChannelState::Failed);
+            });
+        EXPECT_EQ(channels.size(), 2U);
+        EXPECT_EQ(discarded, 1U);
+        if (!secondEndsToo) {
+            EXPECT_EQ(channels.back()->state(), ChannelState::Open);
+        }
+        ASSERT_EQ(pins.size(), 3U);
+        for (const auto& pin : pins)
+            EXPECT_TRUE(pin.retriesLeft.has_value()) << pin.label;
+        EXPECT_EQ(queriesFor(f.script.log, 0x29), 1U);
+    }
+}
+
+// A card that does not hold the state a condition names answers the question
+// for it in plain. The listing is then made once more, without the questions
+// and under what the session has left, and is whole; the condition stays
+// open. A step ends in an error and presents nothing.
+TEST(OpenscBothInterfaces, AListingThatLosesItsChannelIsMadeOnceMoreWithoutTheQuestions)
+{
+    auto state = secondSuiteCardInUse();
+    state.removeAuthState(0x0DF5, 0x29);
+    {
+        ClaimedSecondSuiteCard card("RepeatReader", state);
+        ASSERT_TRUE(card.claimed);
+        (void)installChipAuthentication(*card.session, card.script);
+        const auto pins = card.h.plugin->getPINList(*card.session);
+        ASSERT_EQ(pins.size(), 3U);
+        for (const auto& pin : pins)
+            EXPECT_TRUE(pin.retriesLeft.has_value()) << pin.label;
+        EXPECT_FALSE(card.session->activatedProtocol().has_value());
+        EXPECT_EQ(queriesFor(card.script.log, 0x29), 1U);
+    }
+    {
+        CardOn card(Interface::Pace, state);
+        card.endsItsChannel = true;
+        ASSERT_TRUE(card.claimed);
+        card.script().card.setRetries(0x92, 0);
+        const auto result =
+            card.plugin().unblockPIN(card.session(), LibreSCRS::TestSupport::kScenarioSignaturePin,
+                                     LibreSCRS::TestSupport::kScenarioUnblockingCode, unblockingCode(), {});
+        EXPECT_EQ(result.outcome, PINResultOutcome::PluginError);
+        EXPECT_EQ(countOfInstruction(card.log(), 0, 0x20), 0U);
+        EXPECT_EQ(card.script().card.pin(0x93).usesLeft, 24);
+        EXPECT_EQ(card.pace->plainCommands, 0U);
+    }
+}
+
+// A question that listing leaves unsent stays open by itself: what the PINs
+// that were read say about the other conditions stands. Leaving transport
+// mode is offered as in the first listing, and is not where the key is
+// activated in that mode alone.
+TEST(OpenscBothInterfaces, AnUnsentQuestionLeavesTheOtherConditionsDecided)
+{
+    constexpr std::uint8_t signatureKey = 0x46;
+    constexpr std::size_t activationCondition = 11;
+    for (const bool strandsTheKey : {false, true}) {
+        SCOPED_TRACE(strandsTheKey);
+        auto state = secondSuiteCardWithItsFiles();
+        if (strandsTheKey) {
+            const auto transportIdentifier = state.pin(0x92).transportAuthId;
+            auto rule = state.key(signatureKey).acl;
+            rule.at(activationCondition) = transportIdentifier;
+            state.setAcl(0x0DF5, signatureKey, rule);
+            state.removeAuthState(0x0DF5, transportIdentifier);
+        }
+        ClaimedSecondSuiteCard card(strandsTheKey ? "StrandedReader" : "TransportReader", state);
+        ASSERT_TRUE(card.claimed);
+        const auto offered = [&] {
+            const auto pins = card.h.plugin->getPINList(*card.session);
+            const auto* signature = listedUnder(pins, LibreSCRS::TestSupport::kScenarioSignaturePin);
+            EXPECT_TRUE(signature != nullptr && signature->state == LibreSCRS::Plugin::PinState::Transport);
+            return signature != nullptr && signature->activatable;
+        };
+        ASSERT_EQ(offered(), !strandsTheKey);
+        ASSERT_EQ(queriesFor(card.script.log, 0x29), 1U) << "a listing has a question to send";
+
+        FakeChannel* channel = installChipAuthentication(*card.session, card.script);
+        bool ended = false;
+        card.script.answerInstead = [&](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+            if (ended || cmd.ins != 0xCB)
+                return std::nullopt;
+            ended = true;
+            channel->setState(ChannelState::Failed);
+            return APDUResponse{{}, 0x69, 0x88};
+        };
+        EXPECT_EQ(offered(), !strandsTheKey);
+        EXPECT_TRUE(ended);
+        EXPECT_EQ(queriesFor(card.script.log, 0x29), 1U) << "the repeated listing sent the question";
+    }
+}
+
+// The listing made once more sends no question, and needs none for a key
+// whose activation a PIN that was read grants directly.
+TEST(OpenscBothInterfaces, AKeyItsPinActivatesIsOfferedInTheRepeatedListingToo)
+{
+    ClaimedSecondSuiteCard card("RepeatedKeysReader", cardWaitingForItsActivation());
+    ASSERT_TRUE(card.claimed);
+    ASSERT_TRUE(keyUnder(card.h.plugin->readKeys(*card.session), kSignatureKeyId).activatable);
+
+    FakeChannel* channel = installChipAuthentication(*card.session, card.script);
+    bool ended = false;
+    card.script.answerInstead = [&](const APDUCommand& cmd) -> std::optional<APDUResponse> {
+        if (ended || cmd.ins != 0xCB)
+            return std::nullopt;
+        ended = true;
+        channel->setState(ChannelState::Failed);
+        return APDUResponse{{}, 0x69, 0x88};
+    };
+    const auto keys = card.h.plugin->readKeys(*card.session);
+    EXPECT_TRUE(ended);
+    ASSERT_EQ(keys.size(), 2U);
+    EXPECT_TRUE(keyUnder(keys, kSignatureKeyId).activationPending);
+    EXPECT_TRUE(keyUnder(keys, kSignatureKeyId).activatable);
 }

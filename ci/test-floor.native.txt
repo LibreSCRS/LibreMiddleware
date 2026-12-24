@@ -6,7 +6,7 @@ ASiCModuleTests 40
 ActivatedProtocolTests 3
 ActivationFallbackPolicyTests 3
 ActivationProfileTests 3
-AnnexTests 28
+AnnexTests 31
 AtrMatchingTests 8
 AuthStateSearchTests 8
 CAdESModuleTests 11
@@ -27,7 +27,7 @@ CtkScanProviderTests 15
 DecipherTypesTest 4
 DocpParserTests 29
 ECSigningTests 9
-EMRTDCryptoTests 264
+EMRTDCryptoTests 266
 EMRTDPluginTests 86
 EMRTDTests 21
 EfDirTests 3
@@ -68,14 +68,14 @@ NativeUtilsTests 55
 OidDatabaseTests 9
 OpenSCFallbackIntegrationTest 7
 OpenSCPluginTests 10
-OpenScBridgeTests 23
+OpenScBridgeTests 28
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
-OpenscChangePinSelectorTests 18
-OpenscChannelLifecycleTests 241
+OpenscChangePinSelectorTests 17
+OpenscChannelLifecycleTests 264
 OpenscFirstListingBudgetTests 1
 OpenscKeyPairingTests 31
-OpenscPinLifecycleTests 26
+OpenscPinLifecycleTests 25
 OpenscPkcs15ParityTests 7
 OpenscRoutingTests 2
 PAdESDssOracleTests 1
@@ -87,7 +87,7 @@ ParsedCertificateExpectedTests 3
 ParsedCertificateTests 29
 PdfFontTests 15
 PdfParserTests 34
-PinCardFactsTests 43
+PinCardFactsTests 44
 PinFamilyQuirksTests 9
 PinGuardTests 6
 PinLifecycleDerivationTests 57

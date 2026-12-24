@@ -20,31 +20,24 @@ set -euo pipefail
 #
 # Exit codes: 0 the tree is as stated (or there is no checkout to judge),
 # 1 a property does not hold, 2 bad usage.
-UPSTREAM_BASE=d83210f70b40d6fb6eade261d2807c2a5d0da901
+UPSTREAM_BASE=ae7eee0fc4891f47be16635df83ed16304f551a8
 EXPECTED_DELTA='.gitignore
+doc/files/files.html
+doc/files/opensc.conf.5.xml.in
 src/libopensc/Makefile.am
 src/libopensc/Makefile.mak
 src/libopensc/card-srbeid2.c
-src/libopensc/card-srbeid2.h
 src/libopensc/cardctl.h
 src/libopensc/cards.h
 src/libopensc/ctx.c
 src/libopensc/pkcs15-srbeid2.c
 src/libopensc/pkcs15-syn.c
 src/libopensc/pkcs15-syn.h
-src/libopensc/srbeid2-iface.c
-src/libopensc/srbeid2-pin.c
-src/libopensc/srbeid2-sdo.c
 src/sm/sm-eac.c
 src/sm/sm-eac.h
 src/tests/unittests/Makefile.am
-src/tests/unittests/Makefile.mak
-src/tests/unittests/srbeid2-driver.c
-src/tests/unittests/srbeid2-iface.c
-src/tests/unittests/srbeid2-pin.c
-src/tests/unittests/srbeid2-sdo.c'
-DRIVER_FILES=(src/libopensc/card-srbeid2.c src/libopensc/pkcs15-srbeid2.c src/libopensc/srbeid2-iface.c
-    src/libopensc/srbeid2-pin.c src/libopensc/srbeid2-sdo.c)
+src/tests/unittests/srbeid2-driver.c'
+DRIVER_FILES=(src/libopensc/card-srbeid2.c src/libopensc/pkcs15-srbeid2.c)
 
 # The base is answered before anything looks at the tree: it must come out
 # the same from a release tarball, where there is no checkout and the gate

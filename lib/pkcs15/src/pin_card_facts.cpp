@@ -49,12 +49,10 @@ std::optional<bool> changeProven(const ResolvedCondition& change, std::size_t ta
     return std::nullopt;
 }
 
-/// The one PIN other than @p target that satisfies @p unblock in its normal mode; empty when there is none,
-/// more than one, or one that is not known to be the only one.
+/// The one PIN other than @p target that was read and satisfies @p unblock in its normal mode; empty when there
+/// is none, or more than one to choose from. An alternative nobody read takes nothing from the one that was.
 std::optional<std::size_t> onlyOtherPin(const ResolvedCondition& unblock, std::size_t target) noexcept
 {
-    if (unblock.unreadReference)
-        return std::nullopt;
     std::optional<std::size_t> other;
     for (const ResolvedCondition::Grant& g : unblock.pins) {
         if (g.pin == target || g.transportMode || other == g.pin)

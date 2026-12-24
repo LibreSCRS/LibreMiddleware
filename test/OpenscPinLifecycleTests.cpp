@@ -487,9 +487,9 @@ struct ThreePinCard
     }
 
     /// The states of the three PINs, asked through the injected read.
-    std::vector<PinStateOutcome> read(bool allowed, const char* driver = kSecondSuiteDriver)
+    std::vector<PinStateOutcome> read(const char* driver = kSecondSuiteDriver)
     {
-        return LibreSCRS::OpenSc::readPinStates(p15card, objs, 3, driver, allowed, &fakeReadPinState);
+        return LibreSCRS::OpenSc::readPinStates(p15card, objs, 3, driver, &fakeReadPinState);
     }
 
     /// The records for @p states.
@@ -572,7 +572,7 @@ TEST(OpenscCardState, ReadStateBecomesTheRecord)
     stateReads = {};
     stateReads.answers = {{0x86, readAs(3, 3)}, {0x92, readAs(3, 3, true)}, {0x93, readAs(0, 3)}};
 
-    const auto states = card.read(true);
+    const auto states = card.read();
     ASSERT_EQ(states.size(), 3u);
     for (const auto& state : states)
         EXPECT_EQ(state.kind, PinStateOutcome::Kind::Read);
@@ -621,7 +621,7 @@ TEST(OpenscCardState, AFailedReadIsNotRead)
     stateReads = {};
     stateReads.answers = {{0x86, failedWith(SC_ERROR_CARD_CMD_FAILED)}};
 
-    const auto states = card.read(true);
+    const auto states = card.read();
     ASSERT_EQ(states.size(), 3u);
     EXPECT_EQ(states[0].kind, PinStateOutcome::Kind::Failed);
 
@@ -656,7 +656,7 @@ TEST(OpenscCardState, AFailedReadDoesNotCallAnExhaustedDirectoryCounterBlocked)
     stateReads = {};
     stateReads.answers = {{0x86, failedWith(SC_ERROR_CARD_CMD_FAILED)}};
 
-    const auto states = card.read(true);
+    const auto states = card.read();
     ASSERT_EQ(states.size(), 3u);
     EXPECT_EQ(states[0].kind, PinStateOutcome::Kind::Failed);
     EXPECT_EQ(states[2].kind, PinStateOutcome::Kind::Failed);
@@ -684,7 +684,7 @@ TEST(OpenscCardState, AFailedReadDoesNotPassOnTheDirectorysChangeSignal)
     stateReads = {};
     stateReads.answers = {{0x86, failedWith(SC_ERROR_CARD_CMD_FAILED)}};
 
-    const auto states = card.read(true);
+    const auto states = card.read();
     ASSERT_EQ(states.size(), 3u);
     const auto entries = card.list(states);
     ASSERT_EQ(entries.size(), 3u);
@@ -720,7 +720,7 @@ TEST(OpenscCardState, AnObjectThatCannotBeAskedAboutDoesNotEndTheReads)
         // A read that would fail, were the object asked about.
         stateReads.answers = {{0x86, failedWith(SC_ERROR_INVALID_DATA)}, {0x92, readAs(3, 3)}, {0x93, readAs(5, 5)}};
 
-        const auto states = card.read(true);
+        const auto states = card.read();
         EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kSignPin, kPuk}));
         ASSERT_EQ(states.size(), 3u);
         EXPECT_EQ(states[0].kind, PinStateOutcome::Kind::Failed);
@@ -743,7 +743,7 @@ TEST(OpenscCardState, TheFirstFailureStopsTheRest)
     stateReads = {};
     stateReads.answers = {{0x86, failedWith(SC_ERROR_CARD_RESET)}, {0x92, readAs(3, 3)}, {0x93, readAs(5, 5)}};
 
-    const auto states = card.read(true);
+    const auto states = card.read();
     EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kUserPin}));
     ASSERT_EQ(states.size(), 3u);
     for (const auto& state : states)
@@ -758,7 +758,7 @@ TEST(OpenscCardState, AnInactivePinIsNotListed)
     stateReads = {};
     stateReads.answers = {{0x86, readAs(3, 3)}, {0x92, failedWith(SC_ERROR_REF_DATA_NOT_USABLE)}, {0x93, readAs(5, 5)}};
 
-    const auto states = card.read(true);
+    const auto states = card.read();
     EXPECT_EQ(stateReads.asked.size(), 3u);
     ASSERT_EQ(states.size(), 3u);
     EXPECT_EQ(states[0].kind, PinStateOutcome::Kind::Read);
@@ -781,26 +781,12 @@ TEST(OpenscCardState, OnlyARowThatReadsStateFromTheCardIsAsked)
         stateReads = {};
         stateReads.answers = {{0x86, readAs(3, 3)}, {0x92, readAs(3, 3)}, {0x93, readAs(5, 5)}};
 
-        const auto states = card.read(true, driver);
+        const auto states = card.read(driver);
         EXPECT_TRUE(stateReads.asked.empty());
         EXPECT_TRUE(states.empty());
         EXPECT_EQ(card.list(states, driver),
                   LibreSCRS::OpenSc::buildPinStatusEntries(card.p15card, card.objs, 3, driver, {}));
     }
-}
-
-// Without the permission of the run nothing is asked on the row either, and
-// the records are the ones the plugin gave before it could ask.
-TEST(OpenscCardState, WhenReadingIsNotAllowedNothingIsAsked)
-{
-    ThreePinCard card;
-    stateReads = {};
-    stateReads.answers = {{0x86, readAs(1, 3, true)}, {0x92, readAs(1, 3, true)}, {0x93, readAs(1, 3, true)}};
-
-    const auto states = card.read(false);
-    EXPECT_TRUE(stateReads.asked.empty());
-    EXPECT_TRUE(states.empty());
-    expectAsRecordedWithoutARead(card.list(states));
 }
 
 // What the card said goes into the records of that call and nowhere else:
@@ -814,7 +800,7 @@ TEST(OpenscCardState, AReadLeavesThePkcs15ObjectAsItWas)
 
     stateReads = {};
     stateReads.answers = {{0x86, readAs(1, 3, true)}, {0x92, readAs(1, 3, true)}, {0x93, readAs(0, 3)}};
-    const auto read = card.read(true);
+    const auto read = card.read();
     ASSERT_EQ(read.size(), 3u);
     EXPECT_EQ(read[0].kind, PinStateOutcome::Kind::Read);
     (void)card.list(read);
@@ -822,27 +808,26 @@ TEST(OpenscCardState, AReadLeavesThePkcs15ObjectAsItWas)
 
     stateReads = {};
     stateReads.answers = {{0x86, failedWith(SC_ERROR_CARD_CMD_FAILED)}};
-    const auto failed = card.read(true);
+    const auto failed = card.read();
     ASSERT_EQ(failed.size(), 3u);
     EXPECT_EQ(failed[0].kind, PinStateOutcome::Kind::Failed);
     (void)card.list(failed);
     EXPECT_EQ(card.held(), before);
 }
 
-// The permission can go from yes to no within one session. A listing without
-// it, after one that read the card, gives the records of the listing before
-// the read, field for field: nothing the read learned is left behind to come
-// out later as if it were current.
-TEST(OpenscCardState, ListingWhenReadingIsNotAllowedAfterAReadIsAsBefore)
+// A listing without a read, after one that read the card, gives the records of
+// the listing before the read, field for field: nothing the read learned is
+// left behind to come out later as if it were current.
+TEST(OpenscCardState, AListingWithoutAReadAfterAReadIsAsBefore)
 {
     ThreePinCard card;
     stateReads = {};
     stateReads.answers = {{0x86, readAs(1, 3, true)}, {0x92, readAs(1, 3, true)}, {0x93, readAs(1, 3, true)}};
 
-    const auto first = card.list(card.read(false));
+    const auto first = card.list({});
     ASSERT_EQ(first.size(), 3u);
 
-    const auto withARead = card.list(card.read(true));
+    const auto withARead = card.list(card.read());
     ASSERT_EQ(withARead.size(), 3u);
     EXPECT_EQ(stateReads.asked.size(), 3u);
     for (std::size_t i = 0; i < 3; ++i) {
@@ -852,7 +837,7 @@ TEST(OpenscCardState, ListingWhenReadingIsNotAllowedAfterAReadIsAsBefore)
         EXPECT_NE(withARead[i], first[i]) << i;
     }
 
-    const auto after = card.list(card.read(false));
+    const auto after = card.list({});
     ASSERT_EQ(after.size(), 3u);
     for (std::size_t i = 0; i < 3; ++i)
         EXPECT_EQ(after[i], first[i]) << i;
@@ -880,7 +865,7 @@ TEST(OpenscCardState, WithoutAnApplicationDfSuchAPinIsNotAsked)
 
     stateReads = {};
     stateReads.answers = {{0x92, readAs(2, 3)}, {0x86, readAs(1, 3)}};
-    const auto states = LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, true, &fakeReadPinState);
+    const auto states = LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, &fakeReadPinState);
 
     EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kUserPin}));
     ASSERT_EQ(states.size(), 2u);
@@ -900,8 +885,7 @@ TEST(OpenscCardState, WithoutAnApplicationDfSuchAPinIsNotAsked)
     application.path = pathOf({0x3F, 0x00, 0x50, 0x15});
     p15card.file_app = &application;
     stateReads.asked.clear();
-    const auto withADf =
-        LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, true, &fakeReadPinState);
+    const auto withADf = LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, &fakeReadPinState);
     EXPECT_EQ(stateReads.asked.size(), 2u);
     ASSERT_EQ(withADf.size(), 2u);
     EXPECT_EQ(withADf[0].kind, PinStateOutcome::Kind::Read);
@@ -927,7 +911,7 @@ TEST(OpenscCardState, TheAccessNumberIsNotAskedAndTheReadsGoOn)
 
     stateReads = {};
     stateReads.answers = {{0x02, failedWith(SC_ERROR_NOT_SUPPORTED)}, {0x86, readAs(2, 3)}};
-    const auto states = LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, true, &fakeReadPinState);
+    const auto states = LibreSCRS::OpenSc::readPinStates(p15card, objs, 2, kSecondSuiteDriver, &fakeReadPinState);
 
     EXPECT_EQ(stateReads.asked, (std::vector<PinId>{kUserPin}));
     ASSERT_EQ(states.size(), 2u);
@@ -943,7 +927,7 @@ TEST(OpenscCardState, AReadWithoutCountersIsStillRead)
     stateReads = {};
     stateReads.answers = {{0x86, readAs(3, 3)}, {0x92, readAs(std::nullopt, std::nullopt, true)}, {0x93, readAs(5, 5)}};
 
-    const auto entries = card.list(card.read(true));
+    const auto entries = card.list(card.read());
     ASSERT_EQ(entries.size(), 3u);
     EXPECT_EQ(entries[1].state, PinState::Transport);
     EXPECT_FALSE(entries[1].retriesLeft.has_value());
@@ -1151,8 +1135,8 @@ TEST(OpenscCardState, GroupedReadMatchesSequentialOnRefusals)
                     sc_pkcs15_card_t card{};
                     const auto expected = readInTableOrder(card, objs.data(), n);
                     layoutReads.asked.clear();
-                    const auto grouped = LibreSCRS::OpenSc::readPinStates(card, objs.data(), n, kSecondSuiteDriver,
-                                                                          true, &layoutReadPinState);
+                    const auto grouped =
+                        LibreSCRS::OpenSc::readPinStates(card, objs.data(), n, kSecondSuiteDriver, &layoutReadPinState);
                     ASSERT_EQ(grouped.size(), expected.size());
                     for (std::size_t i = 0; i < expected.size(); ++i) {
                         SCOPED_TRACE(std::format("PIN {}", i));

@@ -35,6 +35,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace LibreSCRS::TestSupport {
@@ -84,6 +85,105 @@ inline ScriptedSdoCard secondSuiteCardWithCertificates()
                               certificateRecordWithPathSequence(0x47, applicationFile)});
     card.files[signingFile] = signing.certDer;
     card.files[applicationFile] = application.certDer;
+    return card;
+}
+
+/// The size of the files the certificates are kept in: the one certificate
+/// file measured on the card. The other three are taken to be as large.
+inline constexpr std::size_t kCardCertificateFileSize = 2187;
+/// The size of the file of the card's copy of a public key, as measured.
+inline constexpr std::size_t kCardPublicKeyFileSize = 592;
+
+/// One record of a certificate directory: certificate @p id in the file at
+/// @p path from the root.
+inline std::vector<std::uint8_t> certificateRecordAt(std::uint8_t id, const std::vector<std::uint8_t>& path)
+{
+    return derTlv(0x30, joined({derTlv(0x30, {0x0C, 0x04, 0x43, 0x65, 0x72, 0x74}), derTlv(0x30, derTlv(0x04, {id})),
+                                derTlv(0xA1, derTlv(0x30, derTlv(0x30, derTlv(0x04, path))))}));
+}
+
+/// One entry of the object directory: directory @p tag in file @p fid of the
+/// application.
+inline std::vector<std::uint8_t> odfEntry(std::uint8_t tag, std::uint16_t fid)
+{
+    return derTlv(tag,
+                  derTlv(0x30, derTlv(0x04, {static_cast<std::uint8_t>(fid >> 8), static_cast<std::uint8_t>(fid)})));
+}
+
+/// A key made for this test, with its self-signed certificate: the issuers
+/// whose certificates the card keeps beside the holder's.
+inline const EcTestKey& issuer(int which)
+{
+    static const EcTestKey first = makeEcTestKey("P-384");
+    static const EcTestKey second = makeEcTestKey("P-384");
+    return which == 0 ? first : second;
+}
+
+/// The scripted card with the files a contact card of the second applet suite
+/// holds, as measured on such a card, each in its place:
+///  - in the application DF 5015: the object directory, the token
+///    information, the private key directory, two public key directories,
+///    three certificate directories, the authentication object directory, the
+///    card's copy of the application key's public key (440D) and three
+///    certificates (4409, 440A, 440C);
+///  - in the signature DF 0DF5: the certificate of the signature key (0115).
+/// Made up: which certificate is in which file and directory, the size of
+/// three of the certificate files, and the record of the second public key
+/// directory, which names the same copy of the key under an id no private key
+/// has.
+inline ScriptedSdoCard secondSuiteCardWithItsFiles()
+{
+    const auto& signing = secondSuiteSignatureCertificateKey();
+    const auto& application = secondSuiteApplicationCertificateKey();
+    constexpr std::uint16_t odf = 0x5031, puKdf = 0x4401, trustedPuKdf = 0x4402, cdf = 0x4404, trustedCdf = 0x4405,
+                            usefulCdf = 0x4406, publicKey = 0x440D, applicationCertificate = 0x4409,
+                            firstIssuerCertificate = 0x440A, secondIssuerCertificate = 0x440C,
+                            signatureCertificate = 0x0115;
+    const auto inApplication = [](std::uint16_t fid) {
+        return std::vector<std::uint8_t>{
+            0x3F, 0x00, 0x50, 0x15, static_cast<std::uint8_t>(fid >> 8), static_cast<std::uint8_t>(fid)};
+    };
+    const std::vector<std::uint8_t> inSignatureDf = {0x3F, 0x00, 0x0D, 0xF5, 0x01, 0x15};
+
+    ScriptedSdoCard card = measuredShapeBCard();
+    for (const std::uint16_t fid : {puKdf, trustedPuKdf, cdf, trustedCdf, usefulCdf, publicKey, applicationCertificate,
+                                    firstIssuerCertificate, secondIssuerCertificate})
+        card.parentOf[fid] = card.applicationDf;
+    card.parentOf[signatureCertificate] = 0x0DF5;
+
+    card.files[odf] = joined({card.files[odf], odfEntry(0xA1, puKdf), odfEntry(0xA2, trustedPuKdf), odfEntry(0xA4, cdf),
+                              odfEntry(0xA5, trustedCdf), odfEntry(0xA6, usefulCdf)});
+    card.files[cdf] = joined(
+        {certificateRecordAt(0x46, inSignatureDf), certificateRecordAt(0x47, inApplication(applicationCertificate))});
+    card.files[trustedCdf] = certificateRecordAt(0x81, inApplication(firstIssuerCertificate));
+    card.files[usefulCdf] = certificateRecordAt(0x82, inApplication(secondIssuerCertificate));
+    card.files[puKdf] = publicKeyRecord({0x47}, 0x47, PublicKeyAtPath{inApplication(publicKey)});
+    card.files[trustedPuKdf] = publicKeyRecord({0x91}, 0x11, PublicKeyAtPath{inApplication(publicKey)});
+
+    const auto filled = [](const std::vector<std::uint8_t>& object, std::size_t size) {
+        return withFilling(object, size > object.size() ? size - object.size() : 0);
+    };
+    card.files[publicKey] = filled(spkiOf(application.certDer), kCardPublicKeyFileSize);
+    card.files[applicationCertificate] = filled(application.certDer, kCardCertificateFileSize);
+    card.files[firstIssuerCertificate] = filled(issuer(0).certDer, kCardCertificateFileSize);
+    card.files[secondIssuerCertificate] = filled(issuer(1).certDer, kCardCertificateFileSize);
+    card.files[signatureCertificate] = filled(signing.certDer, kCardCertificateFileSize);
+    return card;
+}
+
+/// A new value of that card's signature PIN once out of transport mode. Made up.
+inline constexpr std::string_view kSignaturePinInUseValue = "975310";
+
+/// The card with its files as a holder has it in use: the signature PIN out
+/// of transport mode, its key activated, six uses of the unblocking code gone.
+inline ScriptedSdoCard secondSuiteCardInUse()
+{
+    ScriptedSdoCard card = secondSuiteCardWithItsFiles();
+    auto& pin = card.pin(0x92);
+    pin.transportAuthId = 0x00;
+    pin.value.assign(kSignaturePinInUseValue.begin(), kSignaturePinInUseValue.end());
+    card.setKeyLcs(0x05);
+    card.pin(0x93).usesLeft = 24;
     return card;
 }
 

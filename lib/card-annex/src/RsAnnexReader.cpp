@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <map>
+#include <utility>
 
 namespace LibreSCRS::Annex {
 namespace {
@@ -41,6 +42,15 @@ constexpr std::uint8_t kMasterFileLo = 0x00;
     return LibreSCRS::SmartCard::Internal::orThrow(ctx.conn->transmit(cmd));
 }
 
+/// SELECT @p path, counted from the master file. False on any refusal.
+[[nodiscard]] bool selectPath(const AnnexContext& ctx, std::vector<std::uint8_t> path)
+{
+    const auto sel = dispatch(
+        ctx, SC::APDUCommand{
+                 .cla = 0x00, .ins = 0xA4, .p1 = 0x08, .p2 = 0x0C, .data = std::move(path), .le = 0, .hasLe = false});
+    return sel.sw1 == 0x90 || sel.sw1 == 0x61;
+}
+
 /// SELECT the file at @p dfPath + @p fid, then read its container whole.
 /// Returns empty on any refusal: the caller turns that into "no annex".
 [[nodiscard]] std::vector<std::uint8_t> readAnnexFile(const AnnexContext& ctx, std::span<const std::uint8_t> dfPath,
@@ -50,9 +60,7 @@ constexpr std::uint8_t kMasterFileLo = 0x00;
     path.push_back(static_cast<std::uint8_t>(fid >> 8));
     path.push_back(static_cast<std::uint8_t>(fid & 0xFF));
 
-    SC::APDUCommand select{.cla = 0x00, .ins = 0xA4, .p1 = 0x08, .p2 = 0x0C, .data = path, .le = 0, .hasLe = false};
-    const auto sel = dispatch(ctx, select);
-    if (sel.sw1 != 0x90 && sel.sw1 != 0x61) {
+    if (!selectPath(ctx, std::move(path))) {
         return {};
     }
 
@@ -122,6 +130,14 @@ std::vector<LibreSCRS::Plugin::CardFieldGroup> RsAnnexReader::read(const EfDirEn
         return {};
     }
     const auto dfPath = annexDfPath(entry);
+    if (dfPath.empty() || (dfPath.size() == 2 && dfPath[0] == kMasterFileHi && dfPath[1] == kMasterFileLo)) {
+        return {};
+    }
+
+    // Naming a file of a folder that is not current ends the PACE channel of this issuer's card.
+    if (!selectPath(ctx, dfPath)) {
+        return {};
+    }
 
     const auto manifestFile = readAnnexFile(ctx, dfPath, Core::tags::kFidManifest);
     if (Core::outerTag(manifestFile) != Core::tags::kFidManifest) {

@@ -178,7 +178,8 @@ struct KeyData
     /// they read: the first from the card's own objects, the second through
     /// the card's driver. @c false does not say the key is active: a plugin
     /// that did not read the state, or got no answer, leaves it @c false
-    /// too. Neither plugin reads it under secure messaging.
+    /// too. Under secure messaging the OpenSC plugin reads it, and the
+    /// PKCS#15 plugin does not.
     bool activationPending = false;
     /// The plugin can run that activation step
     /// (@ref CardPlugin::activateSigningKey): the card declares that the

@@ -56,37 +56,29 @@ git add thirdparty/curl-source
 
 **Source:** https://github.com/LibreSCRS/OpenSC, branch `feature/srbeid2-opensc-driver` —
 the project's OpenSC branch.
-**Upstream base:** `d83210f70` (https://github.com/OpenSC/OpenSC, `master`). The pinned tree
-is that commit plus five commits, and nothing else tells it apart from upstream:
+**Upstream base:** `ae7eee0fc` (https://github.com/OpenSC/OpenSC, `master`). The pinned tree
+is that commit plus three commits, and nothing else tells it apart from upstream:
+  - `SC_CARDCTL_ACTIVATE_KEY` in `src/libopensc/cardctl.h`: a card control that activates a
+    private key delivered deactivated;
   - two PACE helpers in `src/sm/sm-eac.c` — read the configured card access number, and
     establish PACE with it;
-  - the driver for the second applet suite of the eID card: `card-srbeid2.c`,
-    `pkcs15-srbeid2.c` and `srbeid2-sdo.c`, which reads PIN and key state from the card's
-    security data objects, with its unit tests;
-  - recognition of the card on the contact interface, whose ATR first-generation cards
-    share: the driver confirms it by the applications EF.DIR lists (`srbeid2-iface.c`,
-    with its unit test);
-  - READ BINARY with extended length on the contact interface, falling back to short
-    APDUs for the rest of the card session when the extended form is refused;
-  - PIN change, PIN unblock and key activation in the same driver: `pin_cmd` runs a change
-    as VERIFY followed by CHANGE REFERENCE DATA with only the new value, and an unblock as
-    VERIFY of the unblocking PIN followed by RESET RETRY COUNTER. The step plans and the
-    decisions around them are in `srbeid2-pin.c`, with its unit tests and a test of the
-    driver over a fake reader. Two `card_ctl` calls are added:
-    `SC_CARDCTL_SRBEID2_GET_DATA_OBJECT` reads the control or usage part of a security
-    data object as the card returns it, and `SC_CARDCTL_SRBEID2_ACTIVATE_KEY` activates a
-    deactivated private key and reads its life cycle back. `logout` reselects the PKCS#15
-    application unless secure messaging is or was active, and PIN pad entry is refused
-    in that case.
+  - the driver for the second applet suite of the eID card (`card-srbeid2.c`,
+    `pkcs15-srbeid2.c`), with a unit test over a fake reader and its entry in the
+    documentation of `opensc.conf`. It confirms the card on the contact interface, whose ATR
+    first-generation cards share, by the applications EF.DIR lists. `sc_get_data()` reads the
+    control or usage part of a security data object in the current DF. A PIN change goes out
+    as VERIFY followed by CHANGE REFERENCE DATA with only the new value, an unblock as VERIFY
+    of the unblocking PIN followed by RESET RETRY COUNTER. A key is activated only while it
+    reads as deactivated, and must read as activated afterwards. The driver does not fall
+    back from a refused extended read; the bridge of the OpenSC card plugin does.
 Everything else the project uses from OpenSC is upstream: the CardEdge driver
 (`card-srbeid.c` / `pkcs15-srbeid.c`), its RSA-2048 raw signing and decryption, and the
 PIV support in `card-piv.c`.
-**Pinned commit:** `0d6a617e1` (`0.27.1-244-g0d6a617e1`), one commit past the branch's
-published tip `c4ffb5fcf`.
+**Pinned commit:** `5c283786b` (`0.27.1-672-g5c283786b`).
 **License:** LGPL-2.1
-**Vendored on:** 2026-12-21 (the pin moved to the commit that carries the PIN steps and
-their unit tests). The pin moved from upstream `master` to the project's branch on 2026-12-18;
-upstream was tracked directly from 2026-06-29 until then.
+**Vendored on:** 2026-12-24 (the pin moved to a newer upstream commit and to the driver that
+reads the data objects through `sc_get_data()`). The pin moved from upstream `master` to the
+project's branch on 2026-12-18; upstream was tracked directly from 2026-06-29 until then.
 
 Why vendored: avoid a runtime dependency on the host OpenSC version; pin to a known
 commit so the OpenSC card plugin reads the same cards irrespective of the host

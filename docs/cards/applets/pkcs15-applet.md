@@ -181,15 +181,18 @@ plugin publishes as `PinStatusEntry` depends on the card:
   PIN as on every other card. A session under secure messaging is not read
   this way.
 - **The same card through the OpenSC card plugin.** The plugin reads the same
-  objects through its OpenSC driver (`SC_CARDCTL_SRBEID2_GET_DATA_OBJECT`):
+  objects through its OpenSC driver (`sc_get_data()`):
   every PIN in its own DF, then the key of a PIN in transport mode, then the
-  number each access condition names, asked once in the DF of the object
-  that names it, with no search past it. What that one question does not
-  prove is not offered: a change granted only to another PIN keeps the
-  family's answer, and an unblock granted only to the unblocking PIN is not
-  offered (`recovery` stays `Unknown`). `readKeys` reads the PIN of a key that
-  waits for its activation, and offers the activation when the card grants it
-  to that PIN in normal mode; as through the PKCS#15 plugin, the step runs
+  number the unblock condition of a PIN or the activation condition of a key
+  names, asked once in the DF of the object that names it, with no search
+  past it. The number of a change condition is not asked for, nor one a PIN
+  that was read grants directly. What this does not prove is not offered: a
+  change granted only to another PIN keeps the family's answer. An unblock is
+  offered with the one other PIN that was read and satisfies its condition,
+  also where the condition names an alternative that was not read: any one of
+  them is enough. `readKeys` reads the PIN of a key that waits for its
+  activation, and offers the activation when the card grants it to that PIN
+  in normal mode; as through the PKCS#15 plugin, the step runs
   only while the PIN is operational. Each step -- `changePIN`, `activateTransportPin`,
   `unblockPIN`, `activateSigningKey` -- reads the state afresh and runs only
   when that reading offers it (`Unsupported` otherwise). A value outside the
@@ -210,9 +213,17 @@ plugin publishes as `PinStatusEntry` depends on the card:
   accepted VERIFY, a refusal of the step is `PluginError` (or
   `KeyActivationFailed`) without `retriesLeft`, never a wrong PIN; a failure
   of the clearing after a step the card accepted does not change its
-  outcome. Under secure messaging nothing is offered and every step answers
-  `Unsupported` before any command of its own, and the driver refuses PIN
-  entry on the reader's keypad; the clearing then sends no plain command.
+  outcome. An operation with a key behind a PIN runs only with that PIN
+  deposited for it, on both interfaces, as through the PKCS#15 plugin. Under
+  secure messaging the listings and the steps are the same, over the one
+  channel that is live, whichever plugin opened it. Three things
+  differ there. The DF of a certificate or public key file is selected before
+  the file: the card answers a file of a DF that is not current in plain, and
+  so ends the channel. The clearing after a step is not sent: selecting the
+  application clears nothing there, and a grant lasts until the channel ends.
+  And a listing in which the channel ends all the same is made once more,
+  without the questions about conditions. A step in which that happens before
+  its VERIFY ends in `PluginError` with no try spent.
 - **Every other card.** The state follows from the record's flags
   (`initialized`, `unblockDisabled`, the change-disabled bit), the `authId`
   chain and what is known of the card's family; `retriesLeft` is asked from

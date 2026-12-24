@@ -205,7 +205,7 @@ endif()
 
 # ──────────────────────────────────────────────────────────────────────────
 # Vendored OpenSC (the project's OpenSC branch: upstream OpenSC/OpenSC commit
-# d83210f70 plus the driver for the second applet suite and its helpers).
+# ae7eee0fc plus the driver for the second applet suite and its helpers).
 #
 # Built as a STATIC archive via ExternalProject_Add so the OpenSC card plugin
 # can link it without pulling a runtime dependency on the host distribution's
@@ -239,15 +239,14 @@ set(OPENSC_PLUGIN_STATIC_LIB  ${OPENSC_PLUGIN_INSTALL_DIR}/lib/libopensc.a)
 set(OPENSC_INCLUDE_SRC   ${OPENSC_SOURCE_DIR}/src)
 
 # The vendored OpenSC is the project's branch over an upstream commit. The
-# branch adds the driver for the second applet suite (card-srbeid2, its PKCS#15
-# emulation, its data-object reader srbeid2-sdo and its interface decisions
-# srbeid2-iface) and two PACE helpers in sm-eac; the CardEdge driver and the
-# PIV support come from upstream. Nothing is patched at build time. The
-# stamp-invalidation guard below tracks, by mtime, the files
-# listed there: every file of the branch that is compiled into libopensc.a,
-# and the CardEdge driver. A submodule bump or an edit re-links libopensc.a
-# only when it changes one of those files; a bump that moves other upstream
-# sources needs a clean build tree.
+# branch adds the driver for the second applet suite (card-srbeid2 and its
+# PKCS#15 emulation), a card control to activate a key, and two PACE helpers in
+# sm-eac; the CardEdge driver and the PIV support come from upstream. Nothing
+# is patched at build time. The stamp-invalidation guard below tracks, by
+# mtime, the files listed there: every file of the branch that is compiled
+# into libopensc.a, and the CardEdge driver. A submodule bump or an edit
+# re-links libopensc.a only when it changes one of those files; a bump that
+# moves other upstream sources needs a clean build tree.
 set(_opensc_any_patch_applied FALSE)
 
 # ExternalProject_Add tracks step completion via stamp files. Once
@@ -273,11 +272,7 @@ set(_opensc_vendored_sources
     ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid.c
     ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid2.c
-    ${OPENSC_SOURCE_DIR}/src/libopensc/card-srbeid2.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-srbeid2.c
-    ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-iface.c
-    ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-pin.c
-    ${OPENSC_SOURCE_DIR}/src/libopensc/srbeid2-sdo.c
     ${OPENSC_SOURCE_DIR}/src/libopensc/cardctl.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/cards.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/ctx.c

@@ -213,15 +213,18 @@ std::vector<uint8_t> SecureMessaging::protect(std::span<const uint8_t> commandAp
         }
     }
 
-    // Build MAC input: SSC || padded header || DO'87 || DO'97, then pad to blockSize
+    // Build MAC input: SSC || padded header || DO'87 || DO'97, then pad to blockSize.
+    // With no data object the padded header already ends the last block: a
+    // further padding block makes the card answer 6988.
     std::vector<uint8_t> macInput;
     macInput.insert(macInput.end(), keys.ssc.begin(), keys.ssc.end());
     macInput.insert(macInput.end(), paddedHeader.begin(), paddedHeader.end());
     macInput.insert(macInput.end(), do87.begin(), do87.end());
     macInput.insert(macInput.end(), do97.begin(), do97.end());
-    auto paddedMacInput = detail::pad(macInput, bs);
+    if (!do87.empty() || !do97.empty())
+        macInput = detail::pad(macInput, bs);
 
-    auto mac = computeMAC(paddedMacInput);
+    auto mac = computeMAC(macInput);
     mac.resize(8); // truncate to 8 bytes
 
     // DO'8E: MAC

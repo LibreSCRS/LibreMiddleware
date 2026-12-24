@@ -118,10 +118,11 @@ Notable user-visible changes per release. Format follows
     `usesMax`, `unblocksLeft`) and the lengths the card gives, and derives
     `canChange`, `activatable`, `unblockable`, `unblockedBy`, `unblockStyle`
     and `recovery` from the objects' access conditions by the same rules as
-    the PKCS#15 plugin. Each number a condition names is asked once, in the
-    DF of the object that names it; what that does not prove is not offered
-    (a change granted only to another PIN keeps the family's answer, an
-    unblock granted only to the unblocking PIN is not offered). A counter the
+    the PKCS#15 plugin. The number a PIN's unblock condition or a key's
+    activation condition names is asked once, in the DF of the object that
+    names it, unless a PIN that was read grants it directly; the number of a
+    change condition is not asked for. What that does not prove is not offered
+    (a change granted only to another PIN keeps the family's answer). A counter the
     card did not give stays empty, and a PIN whose read failed is published
     as not read. The first read of a PIN or a key the card fails ends the
     reads of that call. `maxLength` is never above the directory's
@@ -153,34 +154,41 @@ Notable user-visible changes per release. Format follows
   - A PIN object the card reports as not active is left out of the PIN
     list, and a key that names it has `KeyProtection::Unknown` -- through
     this plugin as through the PKCS#15 plugin.
-  - Under secure messaging the plugin reads none of this, offers no step and
-    answers every step `Unsupported` before any command of its own (no step
-    command is sent; the framework sends only what it sends for every
-    operation); it publishes the state the card's directory records give.
-    The driver refuses PIN entry on the reader's keypad on a card that has
-    or had secure messaging, and sends such a card no plain command to
-    clear a PIN's grant.
+  - Under secure messaging all of this is the same, over one PACE: a channel
+    that is live on the session, whichever plugin opened it, carries every
+    operation, on a session that began on the contact interface too. The DF
+    of a certificate file is selected before the file, so every certificate
+    is read. What a VERIFY granted is not cleared after a step. A listing in
+    which the channel ends is made once more, without the questions about
+    conditions. No step asks for PIN entry on the reader's keypad.
+  - An unblock whose condition accepts the PUK is offered also where the
+    condition names an alternative that is not read, through both plugins.
+    Before, a signature PIN out of transport mode was listed without it.
+  - A signature or a key agreement with a key behind a PIN is sent only with
+    that PIN deposited for it, on both interfaces, as through the PKCS#15
+    plugin.
 
   Where this applies: the driver recognises a card by its contactless ATR,
   and on contact by its ATR together with the applications its EF.DIR lists
-  (see "Changed"). A contactless session runs under secure messaging, where
-  nothing is read. On contact the card is bound without it and its state is
-  read, and the OpenSC plugin, which ranks above the PKCS#15 plugin, is the
-  one that now serves the card there. On a real card on contact, with no
-  OpenSC configuration, the driver recognised the card and the OpenSC plugin
-  listed its certificates and keys with extended reads, and a PIN change, a
-  reset of a PIN's retry counter with the PUK on a PIN that was not
-  blocked, leaving transport mode and the activation of a key ran through
-  it. The fallback to short reads has run against a scripted card only, and
-  so have the unblock of a blocked PIN, an unblock carried out through the
-  generic PKCS#15 plugin, and a first-generation card with the shared ATR.
+  (see "Changed"). The OpenSC plugin, which ranks above the PKCS#15 plugin,
+  is the one that now serves the card on both interfaces. On a real card over
+  PACE one handshake carried the certificate and key listing, a passport read
+  and signatures with both keys, and in a session of its own a PIN change. On
+  contact, with no OpenSC configuration, the same ran, with extended reads,
+  and so did a reset of a PIN's retry counter with the PUK on a PIN that was
+  not blocked. Leaving transport mode and the activation of a key ran on a
+  real card with an earlier version of the driver; as they are sent now they
+  have run against a scripted card only. So have the fallback to short reads,
+  an unblock carried out through the generic PKCS#15 plugin, and a
+  first-generation card with the shared ATR. Over PACE a blocked signature PIN
+  was unblocked with the PUK, and signed with its old value.
   For every other card the plugin is unchanged: a scripted characterization
   of those rows holds the commands the plugin sends and the records it
   publishes as they were before this change, apart from the repeated
   selection the probe no longer sends (see "Changed"). The bundled OpenSC
   under them moved to a newer upstream commit in this release (see
-  "Changed"), and those cards have not been read on real hardware since that
-  move.
+  "Changed"). Since that move a PIV card and a first-generation card were
+  listed on real hardware, and the first-generation card signed.
 
 - **No PIN that counts its uses is asked for its state with an empty
   VERIFY.** Asked while it stands verified, a card spends one of its uses on
@@ -550,34 +558,37 @@ Notable user-visible changes per release. Format follows
 
 - **The bundled OpenSC is built from the project's OpenSC branch, on a newer
   upstream commit, and carries the driver for the second applet suite.** The
-  branch is upstream OpenSC plus four commits:
+  branch is upstream OpenSC plus three commits:
+  - a card control that activates a key delivered deactivated;
   - two PACE helpers;
   - the `srbeid2` driver, which reads PIN and key state from the card's own
-    objects without presenting a PIN;
-  - recognition of the card on its contact interface, whose ATR cards of the
-    first generation share: the driver takes the card when EF.DIR lists both
-    the PKCS#15 application under its four-byte path and the applet template
-    of the suite. A first-generation card goes on to its own driver as
-    before; the one ATR both generations share costs it two commands more;
-  - READ BINARY with extended length where the driver runs without PACE,
-    falling back to short APDUs for the rest of the card session when the
-    extended form is refused.
+    objects without presenting a PIN. On its contact interface, whose ATR
+    cards of the first generation share, it takes the card when EF.DIR lists
+    both the PKCS#15 application under its four-byte path and the applet
+    template of the suite. A first-generation card goes on to its own driver
+    as before; the one ATR both generations share costs it two commands more.
 
-  Everything else the project uses from OpenSC is upstream.
+  Everything else the project uses from OpenSC is upstream. With the newer
+  upstream commit a PIV key whose certificate does not allow key encipherment
+  no longer reports `canDecipher`. On a card of the first generation a
+  container map that is listed and cannot be read is an error, no longer taken
+  for an empty one, and a certificate without a valid container is listed
+  without a key, where a 2048-bit key was made up for it before.
   `thirdparty/README.md` names the branch, the upstream base and the pin.
 
-- **The OpenSC plugin reads a contact card of the second applet suite with
-  extended length.** Where the `srbeid2` driver takes the card without PACE,
-  the plugin's reader now receives answers of up to 65536 bytes, so a
-  certificate comes in one READ BINARY instead of 256-byte pieces. What the
-  reader sends stays at 255 bytes, so no command is encoded differently.
-  Under secure messaging -- this plugin's own or a protocol another plugin
-  activated on the session -- the reader keeps short sizes, as it does for
-  every other card. A card that refuses the extended form is read with short
-  APDUs for the rest of its session; the certificates are the same either
-  way. On a real card on contact, with no OpenSC configuration, the
-  certificates were read with extended reads through the OpenSC plugin; the
-  fallback to short reads has run against a scripted card only.
+- **The OpenSC plugin reads a card of the second applet suite with extended
+  length.** Where the `srbeid2` driver takes the card, the plugin's reader
+  now receives answers of up to 65536 bytes, so a certificate comes in one
+  READ BINARY instead of 256-byte pieces. What the reader sends stays at 255
+  bytes, so no command is encoded differently.
+  Under secure messaging a read asks for what fits the answer the card
+  announced, and for 256 bytes where it announced none. Every other card is
+  read with short sizes as before. On contact, a card that refuses the
+  extended form is read with short APDUs for the rest of its session; the
+  certificates are the same either way. On a real card on contact, with no
+  OpenSC configuration, the certificates were read with extended reads
+  through the OpenSC plugin; the fallback to short reads has run against a
+  scripted card only.
 
 - **An interrupted eMRTD read reports why it stopped.** When the link fails
   on a data group after COM, SOD, DG14 and DG15, the groups already read stay
@@ -651,7 +662,10 @@ Notable user-visible changes per release. Format follows
   identify the type, so the card is recognised by trying each document's
   application identifier in turn.
 - **The Serbian annex of the dual-interface ID reads through the same
-  description as the main application.** Its output is unchanged.
+  description as the main application.** Its output is unchanged on contact.
+  Over PACE it is now read too: its folder is selected before its files. The
+  card ended the channel when a file was named first, so the annex was missing
+  and the next operation needed a new PACE.
 
 - **A card operation that throws inside a plugin no longer throws at its
   host.** One plugin caught every exception, another let its PIN and
@@ -896,6 +910,12 @@ Notable user-visible changes per release. Format follows
   rather than an absolute path, flagging a fragile module lookup.
 
 ### Fixed
+
+- **A command with neither data nor an expected length reaches the card under
+  secure messaging.** Its MAC was computed over one padding block too many, so
+  the card answered `6988` and ended the channel. An unblock with the PUK that
+  keeps the PIN's value is such a command: over PACE it spent a use of the PUK
+  and left the PIN blocked.
 
 - **`card_mapper --discover` reports a card's keys and PINs as the card
   holds them.** The map described every private key as `RSA-<size>` with the

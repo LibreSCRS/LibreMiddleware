@@ -146,6 +146,44 @@ TEST(SecureMessagingTest, ProtectCase1OmitsDO97)
     EXPECT_FALSE(found97) << "DO'97 must NOT be present for Case 1 commands (no Le)";
 }
 
+// A command with neither data nor Le: the MAC runs over SSC || padded header,
+// already whole blocks. The card answers a further padding block with 6988.
+TEST(SecureMessagingTest, ProtectCase1PadsTheHeaderOnceAES)
+{
+    SessionKeys keys;
+    keys.encKey = std::vector<uint8_t>(16, 0x01);
+    keys.macKey = std::vector<uint8_t>(16, 0x02);
+    keys.ssc = std::vector<uint8_t>(16, 0x00);
+    SecureMessaging sm(keys, SMAlgorithm::AES);
+
+    const std::vector<uint8_t> wrapped = sm.protect(std::vector<uint8_t>{0x00, 0x2C, 0x03, 0x92});
+
+    // SSC, incremented once, then the padded header
+    const std::vector<uint8_t> macInput = {0,    0,    0,    0,    0,    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+                                           0x0C, 0x2C, 0x03, 0x92, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    auto mac = detail::aesCMAC(keys.macKey, macInput);
+    mac.resize(8);
+    ASSERT_EQ(wrapped.size(), 16U); // header, Lc, DO'8E, Le
+    EXPECT_EQ(std::vector<uint8_t>(wrapped.begin() + 7, wrapped.begin() + 15), mac);
+}
+
+TEST(SecureMessagingTest, ProtectCase1PadsTheHeaderOnce3DES)
+{
+    SessionKeys keys;
+    keys.encKey = std::vector<uint8_t>(16, 0x01);
+    keys.macKey = std::vector<uint8_t>(16, 0x02);
+    keys.ssc = std::vector<uint8_t>(8, 0x00);
+    SecureMessaging sm(keys, SMAlgorithm::DES3);
+
+    const std::vector<uint8_t> wrapped = sm.protect(std::vector<uint8_t>{0x00, 0x2C, 0x03, 0x92});
+
+    const std::vector<uint8_t> macInput = {0, 0, 0, 0, 0, 0, 0, 1, 0x0C, 0x2C, 0x03, 0x92, 0x80, 0, 0, 0};
+    auto mac = detail::retailMAC(keys.macKey, macInput);
+    mac.resize(8);
+    ASSERT_EQ(wrapped.size(), 16U); // header, Lc, DO'8E, Le
+    EXPECT_EQ(std::vector<uint8_t>(wrapped.begin() + 7, wrapped.begin() + 15), mac);
+}
+
 TEST(SecureMessagingTest, ProtectCase3OmitsDO97)
 {
     // Case 3: Lc + data, no Le (e.g. SELECT with P2=0x0C: 00 A4 04 0C 07 ...)

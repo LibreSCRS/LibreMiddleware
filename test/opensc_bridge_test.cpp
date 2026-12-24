@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "opensc_reader_bridge.h"
@@ -163,7 +164,8 @@ TEST(OpenScBridgeTransmit, ReportsACardResetOnTheRawBranch)
 
 // ── Tunnel branch ──────────────────────────────────────────────────────────
 // With BridgeData::channel installed, the transmit op forwards the sc_apdu
-// through the live secure channel (field-by-field mapping, short cases only)
+// through the live secure channel (field-by-field mapping, short cases and an
+// extended Le)
 // instead of the raw connection. The FakeChannel captures the mapped
 // APDUCommand and the forwarded CancelToken, and scripts replies via
 // transmitHandler. SW bytes pass through UNCHANGED; fatality is judged by
@@ -301,17 +303,21 @@ TEST_F(OpenScBridgeTunnel, MapsCase4ShortDataAndLe)
     EXPECT_EQ(cmd.le, 0);
 }
 
-TEST_F(OpenScBridgeTunnel, RejectsExtendedApduWithoutTouchingChannel)
+TEST_F(OpenScBridgeTunnel, RejectsExtendedDataWithoutTouchingChannel)
 {
-    sc_apdu_t a{};
-    a.cse = SC_APDU_CASE_2_EXT;
-    a.cla = 0x00;
-    a.ins = 0xB0;
-    a.p1 = 0x00;
-    a.p2 = 0x00;
-    a.le = 65536;
+    const std::vector<uint8_t> data(300, 0x11);
+    for (const unsigned cse : {SC_APDU_CASE_3_EXT, SC_APDU_CASE_4_EXT}) {
+        sc_apdu_t a{};
+        a.cse = static_cast<int>(cse);
+        a.cla = 0x00;
+        a.ins = 0xD6;
+        a.data = data.data();
+        a.datalen = data.size();
+        a.lc = data.size();
+        a.le = 256;
 
-    EXPECT_EQ(transmit(&a), SC_ERROR_NOT_SUPPORTED);
+        EXPECT_EQ(transmit(&a), SC_ERROR_NOT_SUPPORTED);
+    }
     EXPECT_EQ(channel.transmits(), 0);
 }
 
@@ -530,6 +536,64 @@ TEST_F(OpenScBridgeTunnel, ForwardsOperationTokenToChannel)
     EXPECT_TRUE(channel.lastToken().isCancelled());
 }
 
+// An extended read goes to the channel with the length OpenSC asked for; how
+// much of it the card is asked for is the channel's to decide. The longest Le
+// of OpenSC does not fit the command's field and is cut by one.
+TEST_F(OpenScBridgeTunnel, CarriesAnExtendedRead)
+{
+    channel.transmitHandler = [](const auto&) { return APDUResponse{std::vector<uint8_t>(927, 0x5A), 0x90, 0x00}; };
+    for (const auto& [asked, carried] : {std::pair<size_t, unsigned>{3000, 3000}, {65535, 65535}, {65536, 65535}}) {
+        SCOPED_TRACE(asked);
+        std::vector<uint8_t> answer(asked);
+        sc_apdu_t a{};
+        a.cse = SC_APDU_CASE_2_EXT;
+        a.ins = 0xB0;
+        a.p1 = 0x01;
+        a.p2 = 0x02;
+        a.le = asked;
+        a.resp = answer.data();
+        a.resplen = answer.size();
+        ASSERT_EQ(transmit(&a), SC_SUCCESS);
+        const auto& cmd = channel.lastWrappedCommand();
+        EXPECT_EQ(cmd.ins, 0xB0);
+        EXPECT_EQ(cmd.p1, 0x01);
+        EXPECT_EQ(cmd.p2, 0x02);
+        EXPECT_TRUE(cmd.data.empty());
+        EXPECT_TRUE(cmd.hasLe);
+        EXPECT_EQ(cmd.le, carried);
+        EXPECT_EQ(a.resplen, 927U);
+        EXPECT_EQ(answer[926], 0x5A);
+    }
+}
+
+// Under the channel nothing is repeated by the bridge: a refused read is the
+// answer, and a failed one the failure. A second command could only go out on
+// a channel the first one ended.
+TEST_F(OpenScBridgeTunnel, ARefusedExtendedReadIsNotRepeated)
+{
+    receiveExtendedReads(bridge);
+    std::vector<uint8_t> answer(1000);
+    const auto read = [&](sc_apdu_t& a) {
+        a = sc_apdu_t{};
+        a.cse = SC_APDU_CASE_2_EXT;
+        a.ins = 0xB0;
+        a.le = answer.size();
+        a.resp = answer.data();
+        a.resplen = answer.size();
+        return transmit(&a);
+    };
+    sc_apdu_t a{};
+    channel.transmitHandler = [](const auto&) { return APDUResponse{{}, 0x67, 0x00}; };
+    EXPECT_EQ(read(a), SC_SUCCESS);
+    EXPECT_EQ(a.sw1, 0x67U);
+    EXPECT_EQ(channel.transmits(), 1);
+    channel.transmitFailure =
+        LibreSCRS::SmartCard::TransportError{LibreSCRS::SmartCard::TransportError::Kind::IntegrityFailure, "scripted"};
+    EXPECT_EQ(read(a), SC_ERROR_TRANSMIT_FAILED);
+    EXPECT_EQ(channel.transmits(), 2);
+    EXPECT_EQ(bridge.reader.max_recv_size, kExtendedRecvSize);
+}
+
 TEST_F(OpenScBridgeTunnel, LeavesReaderSizesUntouched)
 {
     sc_apdu_t a{};
@@ -604,4 +668,135 @@ TEST(OpenScBridgeTransmit, CarriesAnExtendedReadOnTheRawBranch)
     EXPECT_EQ(a.sw1, 0x90);
     EXPECT_EQ(answer, std::vector<uint8_t>(1000, 0x5A));
     sc_release_context(ctx);
+}
+
+// ── A refused extended read ────────────────────────────────────────────────
+// A reader or a connection that does not take an extended Le refuses the
+// first such read. The bridge repeats that one read short and, when data
+// comes back, receives short until the next binding.
+
+class OpenScBridgeRefusedRead : public ::testing::Test
+{
+protected:
+    using TransportError = LibreSCRS::SmartCard::TransportError;
+    using Kind = TransportError::Kind;
+    using Answer = std::expected<APDUResponse, TransportError>;
+
+    void SetUp() override
+    {
+        ASSERT_EQ(sc_establish_context(&ctx, "librescrs-bridge-test"), 0);
+        bridge.data.conn = &conn;
+        bridge.readerName = "FakeReaderRefusing";
+        initBridgeReader(ctx, bridge, std::vector<uint8_t>{0x3B, 0x00});
+        receiveExtendedReads(bridge);
+        conn.setDetachedRawResponder([this](std::span<const std::uint8_t> bytes) -> Answer {
+            sent.emplace_back(bytes.begin(), bytes.end());
+            if (sent.size() > answers.size())
+                throw std::runtime_error("more commands than scripted");
+            return answers[sent.size() - 1];
+        });
+    }
+
+    void TearDown() override
+    {
+        sc_release_context(ctx);
+    }
+
+    static Answer failure(Kind kind)
+    {
+        return std::unexpected(TransportError{kind, "scripted"});
+    }
+
+    static Answer statusWord(uint8_t sw1, uint8_t sw2, std::vector<uint8_t> data = {})
+    {
+        return APDUResponse{std::move(data), sw1, sw2};
+    }
+
+    /// One command with an Le of 1000 at offset 0102.
+    int transmit(unsigned char ins = 0xB0)
+    {
+        apdu = sc_apdu_t{};
+        apdu.cse = SC_APDU_CASE_2_EXT;
+        apdu.ins = ins;
+        apdu.p1 = 0x01;
+        apdu.p2 = 0x02;
+        apdu.le = buffer.size();
+        apdu.resp = buffer.data();
+        apdu.resplen = buffer.size();
+        return bridge.reader.ops->transmit(&bridge.reader, &apdu);
+    }
+
+    PCSCConnection conn{PCSCConnection::DetachedTag{}, "FakeReaderRefusing"};
+    OpenScBridge bridge;
+    sc_context_t* ctx = nullptr;
+    std::vector<Answer> answers;
+    std::vector<std::vector<uint8_t>> sent;
+    std::vector<uint8_t> buffer = std::vector<uint8_t>(1000);
+    sc_apdu_t apdu{};
+
+    const std::vector<uint8_t> kExtended{0x00, 0xB0, 0x01, 0x02, 0x00, 0x03, 0xE8};
+    const std::vector<uint8_t> kShort{0x00, 0xB0, 0x01, 0x02, 0x00};
+};
+
+TEST_F(OpenScBridgeRefusedRead, IsRepeatedShortAndTheReaderStaysShort)
+{
+    for (const auto& refusal : {statusWord(0x67, 0x00), statusWord(0x6A, 0x86), statusWord(0x6A, 0x87),
+                                statusWord(0x6B, 0x00), failure(Kind::ProtocolError)}) {
+        receiveExtendedReads(bridge);
+        sent.clear();
+        answers = {refusal, statusWord(0x90, 0x00, std::vector<uint8_t>(256, 0x5A))};
+        ASSERT_EQ(transmit(), SC_SUCCESS);
+        EXPECT_EQ(sent, (std::vector<std::vector<uint8_t>>{kExtended, kShort}));
+        EXPECT_EQ(apdu.sw1, 0x90U);
+        EXPECT_EQ(apdu.resplen, 256U);
+        EXPECT_EQ(buffer[255], 0x5A);
+        EXPECT_EQ(bridge.reader.max_recv_size, 256U);
+        EXPECT_EQ(bridge.reader.max_send_size, 255U);
+    }
+}
+
+// The read repeated short is the last one sent, so its outcome is what OpenSC
+// gets, whatever it is; without data the reader goes on receiving extended.
+TEST_F(OpenScBridgeRefusedRead, WhenTheRepeatFailsTooItsOutcomeIsTheAnswer)
+{
+    for (const auto& refusal : {statusWord(0x67, 0x00), failure(Kind::ProtocolError)}) {
+        sent.clear();
+        answers = {refusal, statusWord(0x69, 0x82)};
+        EXPECT_EQ(transmit(), SC_SUCCESS);
+        EXPECT_EQ(apdu.sw1, 0x69U);
+        EXPECT_EQ(apdu.sw2, 0x82U);
+        EXPECT_EQ(apdu.resplen, 0U);
+        EXPECT_EQ(sent.size(), 2U);
+
+        sent.clear();
+        answers = {refusal, failure(Kind::ReaderUnavailable)};
+        EXPECT_EQ(transmit(), SC_ERROR_TRANSMIT_FAILED);
+        EXPECT_EQ(sent.size(), 2U);
+
+        sent.clear();
+        answers = {refusal, failure(Kind::CardReset)};
+        EXPECT_EQ(transmit(), SC_ERROR_CARD_RESET) << "a reset on the repeat was hidden";
+        EXPECT_EQ(sent.size(), 2U);
+        EXPECT_EQ(bridge.reader.max_recv_size, kExtendedRecvSize);
+    }
+}
+
+// A reset, any other answer of the card, and a command that is no READ BINARY
+// are not repeated.
+TEST_F(OpenScBridgeRefusedRead, NothingElseIsRepeated)
+{
+    answers = {failure(Kind::CardReset)};
+    EXPECT_EQ(transmit(), SC_ERROR_CARD_RESET);
+    EXPECT_EQ(sent.size(), 1U);
+    for (const auto& answer : {statusWord(0x62, 0x82), statusWord(0x69, 0x82), statusWord(0x6A, 0x82)}) {
+        sent.clear();
+        answers = {answer};
+        EXPECT_EQ(transmit(), SC_SUCCESS);
+        EXPECT_EQ(sent.size(), 1U);
+    }
+    sent.clear();
+    answers = {statusWord(0x67, 0x00)};
+    EXPECT_EQ(transmit(0xCA), SC_SUCCESS);
+    EXPECT_EQ(sent.size(), 1U);
+    EXPECT_EQ(bridge.reader.max_recv_size, kExtendedRecvSize);
 }

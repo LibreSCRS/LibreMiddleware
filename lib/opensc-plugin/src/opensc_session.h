@@ -160,18 +160,14 @@ struct OpenSCSession
     /// @ref runUnderChannel.
     bool bound = false;
 
-    /// Whether the operation body that is running may read the state of a PIN
-    /// or a key from the card's own objects, and whether a binding may let the
-    /// bridge receive extended reads (@ref connectAndBind). Written by
-    /// @ref ruleStateRead alone, which @ref runUnderChannel calls before the
-    /// body and the probe around its binding: set for a run on the raw branch
-    /// of a card session on which no secure-channel protocol is active, and
-    /// back to false once the body or the binding returned or threw. Everything
-    /// else only reads it. False everywhere else -- under a secure channel of
-    /// any provider, and for a body run past @ref runUnderChannel -- so those
-    /// runs ask the card nothing they did not ask before.
-    /// @guarded_by opMutex (the probe writes it while the session is its own)
-    bool stateReadAllowed = false;
+    /// Whether the driver of the card last connected is the one whose row
+    /// reads state from the card (@ref connectAndBind). Outlives the binding
+    /// (@ref resetCardState): a session is over one card.
+    bool rowReadsState = false;
+
+    /// Whether the binding was made under a secure channel. Of meaning only
+    /// while @ref bound.
+    bool boundUnderChannel = false;
 
     /// Serialises libopensc calls against THIS session. Non-recursive by
     /// design: a credential-provider callback must never synchronously invoke
@@ -473,7 +469,7 @@ using AskAuthStateFn = int (*)(sc_card_t* card, std::uint8_t number, LibreSCRS::
 /// fill @c out for CardRead::Read; @c readCertificate also for
 /// CardRead::Undecodable, with the bytes the card holds when it holds any.
 /// The two state reads are asked only on the row that reads state from the
-/// card's own objects, in a run that may (@ref OpenSCSession::stateReadAllowed).
+/// card's own objects.
 struct KeyTableSources
 {
     /// The public key of a public key object, as a DER SubjectPublicKeyInfo.
@@ -484,8 +480,8 @@ struct KeyTableSources
     ReadPinStateFn readPinState = nullptr;
     /// The life cycle status of one key; nullptr asks about none.
     ReadKeyStateFn readKeyState = nullptr;
-    /// One question for an authentication state; nullptr asks none, and the
-    /// conditions are then not resolved.
+    /// One question for an authentication state; nullptr asks none, and a
+    /// condition that needs a question then stays unresolved.
     AskAuthStateFn askAuthState = nullptr;
 };
 
@@ -535,19 +531,32 @@ struct KeyTableBuild
 /// OpenSC's PIN cache is off (@ref bindWithoutPinCache), so a read never
 /// replays one.
 ///
-/// On the row that reads state from the card's own objects, in a run that
-/// may, a newly built table then asks about the state of every PIN, after
-/// every other read. A key that names a PIN the card says is not active is
-/// described with an unknown protection (@ref keyPolicyOf). A table for
-/// which the card failed one of those reads is handed to the caller and not
-/// kept: it would go on saying that no PIN is inactive when not every PIN
-/// was asked about. A PIN the card cannot be asked about at all holds
-/// nothing back, and a table no state was read for is kept as before.
+/// Under a secure channel the row that reads state has the DFs of those files
+/// selected first (@ref selectDfsOfFiles).
+///
+/// On the row that reads state from the card's own objects a newly built table
+/// then asks about the state of every PIN, after every other read. A key that
+/// names a PIN the card says is not active is described with an unknown
+/// protection (@ref keyPolicyOf). A table for which the card failed one of
+/// those reads is handed to the caller and not kept: it would go on saying
+/// that no PIN is inactive when not every PIN was asked about. A PIN the card
+/// cannot be asked about at all holds nothing back, and a table no state was
+/// read for is kept as before.
 [[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session);
 
 /// @copydoc keyTableOf(OpenSCSession&)
 /// @param sources  The card reads to build with.
 [[nodiscard]] KeyTableBuild keyTableOf(OpenSCSession& session, const KeyTableSources& sources);
+
+/// Under a secure channel, on the row that reads state from the card, selects
+/// once each the DFs the certificates and the public keys of the bound card are
+/// in, other than the root and the application: that card answers the selection
+/// of a file by its path in plain, and so ends the channel, until its DF was
+/// selected. Without a channel, and on every other row, nothing is sent. A file
+/// whose path begins neither at the root nor at the application is passed over.
+/// A failed selection is logged.
+/// @return false when the channel ended.
+[[nodiscard]] bool selectDfsOfFiles(OpenSCSession& session);
 
 /// What a listing of the keys found: the keys, and for each the entry of the
 /// PIN that protects it where that PIN was read for it.
@@ -580,32 +589,34 @@ struct PinListing
 /// caller's runUnderChannel callback: the keys of @ref keyTableOf, each as
 /// its own object on the card stands right now.
 ///
-/// On the row that reads state from the card's own objects, in a run that
-/// may, every key is asked about through @c sources.readKeyState, in the DF
-/// its directory record names: the record's path when it is the root and one
-/// DF below it -- it names the DF, and is passed whole -- and the application's
-/// DF for a record without a path. A record that names its place any other way, one
-/// without a path on a card that gave no application DF, and one whose
-/// reference is not a key reference of the card, is not asked about. A key
-/// the card says is deactivated waits for its activation step
-/// (KeyData::activationPending); the PIN its record names is then read, and
-/// the number its activation condition names asked in the key's DF, and the
-/// key can be activated (KeyData::activatable) when the card grants that
-/// to the PIN in its normal mode. A key still being initialised, or
-/// terminated, is offered for nothing. Any other answer changes nothing,
-/// and the first read of a key or a PIN that fails ends the reads of that
-/// call. The answers go into the records that are returned: they are read
-/// again by every call and never kept with the table.
+/// On the row that reads state from the card's own objects every key is asked
+/// about through @c sources.readKeyState, in the DF its directory record
+/// names: the record's path when it is the root and one DF below it -- it
+/// names the DF, and is passed whole -- and the application's DF for a record
+/// without a path. A record that names its place any other way, one without a
+/// path on a card that gave no application DF, and one whose reference is not
+/// a key reference of the card, is not asked about. A key the card says is
+/// deactivated waits for its activation step (KeyData::activationPending); the
+/// PIN its record names is then read. Where that PIN does not grant the
+/// activation condition itself, the other PINs are read, and where none of
+/// them does, the number the condition names is asked in the key's DF. The key
+/// can be activated (KeyData::activatable) when the card grants that to the
+/// PIN in its normal mode. A key still being initialised, or terminated, is
+/// offered for nothing. Any other answer changes nothing, and the first read
+/// of a key or a PIN that fails ends the reads of that call. The answers go
+/// into the records that are returned: they are read again by every call and
+/// never kept with the table.
 [[nodiscard]] std::vector<LibreSCRS::Plugin::KeyData> readKeysOf(OpenSCSession& session,
                                                                  const KeyTableSources& sources);
 
 /// What getPINList answers for the bound session @p session, inside the
 /// caller's runUnderChannel callback: one entry per PIN of the card, with
 /// the keys of @ref keyTableOf it protects. On the row that reads state from
-/// the card's own objects, in a run that may, every PIN is asked about
-/// through @c sources.readPinState by every call, then the key of each PIN
-/// in transport mode, then each number the PINs' and those keys' conditions
-/// name, once in the DF of its object; the offers follow from the answers.
+/// the card's own objects every PIN is asked about through
+/// @c sources.readPinState by every call, then the key of each PIN in
+/// transport mode, then each number a PIN's unblock condition or such a
+/// key's activation condition names and no PIN read grants directly, once in
+/// the DF of its object; the offers follow from the answers.
 /// A PIN the card says is not active is left out. No PIN is presented.
 [[nodiscard]] std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListOf(OpenSCSession& session,
                                                                        const KeyTableSources& sources);
@@ -627,14 +638,14 @@ int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, 
 int readKeyStateFromCard(sc_pkcs15_card_t* p15card, const sc_path_t& df, unsigned int keyReference, int* lifeCycle,
                          ::pkcs15::SdoObject* object, CurrentDf* current);
 
-/// The production @ref AskAuthStateFn, through the driver's control call.
+/// The production @ref AskAuthStateFn.
 int askAuthStateOfCard(sc_card_t* card, std::uint8_t number, LibreSCRS::pkcs15::OwnNumberAnswer* answer);
 
 /// One outcome per row of @ref pinTableOf over @p card, asked through
 /// @p readFn; empty unless the row of @p driverShortName reads state from
-/// the card's own objects and @p stateReadAllowed says this run may.
+/// the card's own objects.
 std::vector<PinStateOutcome> readPinStates(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
-                                           const char* driverShortName, bool stateReadAllowed, ReadPinStateFn readFn);
+                                           const char* driverShortName, ReadPinStateFn readFn);
 
 /// The PIN entries of @p card, each derived from its directory object and
 /// from what the card said about it in @p states (@ref readPinStates).
@@ -653,18 +664,17 @@ using ChangePinFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const unsign
 using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
 
 /// The change of the PIN @p pin names, with the counter of the result from
-/// @p readStateFn when there is one and @p stateReadAllowed says this run
-/// may read, and from @p refreshFn only without a state read.
+/// @p readStateFn when there is one, and from @p refreshFn only without a
+/// state read.
 LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* const* pinObjs,
                                                    int pinCount, const LibreSCRS::Plugin::PinId& pin,
                                                    const LibreSCRS::Secure::String& oldPin,
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
-                                                   RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn,
-                                                   bool stateReadAllowed);
+                                                   RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn);
 
 /// @name The life cycle steps on the row that reads state from the card
 /// Each runs inside the caller's runUnderChannel callback, and only on that
-/// row in a run that may read state: anywhere else it is @c Unsupported
+/// row: anywhere else it is @c Unsupported
 /// before any command. In that order then: an empty value is refused
 /// (@ref LibreSCRS::Plugin::Internal::refuseEmptySecret); a fresh listing
 /// reads the card; a step that listing does not offer is @c Unsupported, and
@@ -826,10 +836,11 @@ void supplementSrbeidSigningConsent(sc_pkcs15_card_t& p15card) noexcept;
 /// to any command between the two; the transaction keeps other processes
 /// out, and the caller's card lock (sc_lock) keeps OpenSC's driver out.
 /// @param pin          Deposited PIN; empty = nothing to present.
-/// @param perOperation  The key wants its PIN for every operation (see
-///                      requiresPerOperationAuth). Without a deposited PIN such
-///                      a key's operation does not run: nothing reaches the
-///                      card. Any other key runs as it always has.
+/// @param perOperation  The operation needs its PIN presented for it: the key
+///                      wants it every time (requiresPerOperationAuth), or the
+///                      card's row asks for it. Without a deposited PIN such an
+///                      operation does not run: nothing reaches the card. Any
+///                      other key runs as it always has.
 /// @param verify        Presents the PIN; returns an OpenSC code (SC_SUCCESS = verified).
 /// @param operation     The card operation; runs only after a successful VERIFY.
 /// @return SC_SUCCESS when the operation ran; SC_ERROR_SECURITY_STATUS_NOT_SATISFIED
@@ -873,9 +884,12 @@ struct RefusedPin
 ///    none. Deposits stay where the host put them.
 ///  - @c Pin: the deposit is looked up under @c *policy.pin, the id the PIN
 ///    list publishes for that PIN, and under no other. With one, VERIFY then
-///    @p operation. Without one, @p operation runs unchanged for an ordinary
-///    key (the card decides whether the session is verified) and not at all
-///    for a key the card wants the PIN for per operation.
+///    @p operation. Without one, @p operation does not run for a key the card
+///    wants the PIN for per operation. On the row that reads state from the
+///    card it runs for no key behind a PIN, on either interface: that card
+///    answers a use nobody granted in plain, which would end a secure channel.
+///    On the other rows it runs unchanged for a key without that wish, and the
+///    card decides whether the session is verified.
 ///  - @c Unknown: @p operation does not run.
 ///
 /// OpenSC's card lock is held from before the VERIFY until @p operation
@@ -923,7 +937,8 @@ template <typename Operation>
             return RefusedPin{locked};
         held.reset(session.p15card->card);
     }
-    const int rc = verifyThenRun(depositedPin, requiresPerOperationAuth(key), verify, operation);
+    const int rc =
+        verifyThenRun(depositedPin, session.rowReadsState || requiresPerOperationAuth(key), verify, operation);
     if (rc == SC_SUCCESS)
         return std::nullopt;
     return RefusedPin{rc};
@@ -1204,51 +1219,27 @@ struct ChannelRunReport
     bool ran = false;
 };
 
-/// The ruling of @ref ruleStateRead, held for as long as it applies: on
-/// destruction @ref OpenSCSession::stateReadAllowed is false again, whichever
-/// way the scope ends.
-class StateReadRuling
-{
-public:
-    explicit StateReadRuling(OpenSCSession& session) noexcept : session(session) {}
-    ~StateReadRuling()
-    {
-        session.stateReadAllowed = false;
-    }
-    StateReadRuling(const StateReadRuling&) = delete;
-    StateReadRuling& operator=(const StateReadRuling&) = delete;
-
-private:
-    OpenSCSession& session;
-};
-
-/// The one place that rules on reading the state of a PIN or a key from the
-/// card's objects, for @p s on @p cardSession: yes on the raw branch of a
-/// card session with no secure-channel protocol active on it. Under a secure
-/// channel -- this session's own or one another provider activated -- those
-/// objects are not asked for. Sets @ref OpenSCSession::stateReadAllowed for
-/// the life of the returned ruling.
-[[nodiscard]] StateReadRuling ruleStateRead(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s) noexcept;
-
 /// Whether a binding lets the bridge and @p card take extended reads: the
-/// connected driver is srbeid2, it set SC_CARD_CAP_APDU_EXT, and
-/// @p stateReadAllowed (@ref ruleStateRead) says the run may read the card's
-/// state. False for every other driver, whether or not it set the
-/// capability.
-[[nodiscard]] bool takesExtendedReads(const sc_card_t& card, bool stateReadAllowed) noexcept;
+/// connected driver is srbeid2 and it set SC_CARD_CAP_APDU_EXT, with a secure
+/// channel and without one. False for every other driver, whether or not it
+/// set the capability.
+[[nodiscard]] bool takesExtendedReads(const sc_card_t& card) noexcept;
 
 /// Connects the card on @p s's bridge and binds it, the one binding of the
 /// probe and of the deferred bind. The bridge starts at short-APDU sizes, so
 /// a limit an earlier binding raised never outlives it. Between the two, the
 /// bridge and the card take extended reads when @ref takesExtendedReads says
-/// so for the running ruling: only the receive limit grows, the send limit
-/// stays 255. A refused extended read is the driver's to fall back from.
+/// so: only the receive limit grows, the send limit stays 255. A refused
+/// extended read is the bridge's to fall back from
+/// (@ref Bridge::receiveExtendedReads).
 /// @return the result of the connect when it failed, else of the bind.
 [[nodiscard]] int connectAndBind(OpenSCSession& s) noexcept;
 
 /// Run @p fn with the session's bridge routed through the channel this
 /// session requires (live/PACE secure channel when @ref
-/// OpenSCSession::requiresPace, raw branch otherwise), performing the
+/// OpenSCSession::requiresPace, raw branch otherwise; on the row that reads
+/// state from the card also the channel another plugin left live on a contact
+/// session, which is then bound once more under it), performing the
 /// deferred bind under the active holder when needed. Serialises on
 /// @ref OpenSCSession::opMutex. Activation goes through
 /// @c CardSession::activateChannelWithSm (riding the live protocol when one
@@ -1272,6 +1263,18 @@ private:
                                                  LibreSCRS::CancelToken token,
                                                  const std::function<void(OpenSCSession&)>& fn,
                                                  const std::function<void()>& releaseChannel);
+
+/// Performs one operation: @p body on the bound session, as @ref runUnderChannel.
+using RunOperationFn = std::function<ChannelRunReport(const std::function<void(OpenSCSession&)>& body)>;
+/// A listing of the bound session through the given reads.
+using ListingFn = std::function<void(OpenSCSession& session, const KeyTableSources& sources)>;
+
+/// One listing. When the secure channel ends in it, @p discardChannel drops
+/// the channel and the whole listing is made once more, without the questions
+/// for authentication states: the conditions they are for stay unresolved.
+/// Never more than once. The first listing stands where the second does not run.
+void listWithOneRepeat(const RunOperationFn& run, const std::function<void()>& discardChannel,
+                       const ListingFn& listing);
 
 // Activation-error vocabulary, bound per operation-result type to the
 // EXISTING LM outcome values (no new types). PIN and cancel outcomes are
