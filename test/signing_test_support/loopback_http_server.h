@@ -35,6 +35,10 @@ public:
     LoopbackHttpServer(const LoopbackHttpServer&) = delete;
     LoopbackHttpServer& operator=(const LoopbackHttpServer&) = delete;
 
+    /// Answer the first requests with a 302 to each of @p locations in turn,
+    /// ahead of the handler. Call before the first request.
+    void redirectFirst(std::vector<std::string> locations);
+
     /// Endpoint, with @p path appended (leading slash included in @p path).
     [[nodiscard]] std::string url(const std::string& path = "/") const;
 

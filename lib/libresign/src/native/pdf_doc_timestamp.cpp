@@ -24,9 +24,7 @@ namespace {
 // inside `certs` of the SignedData per RFC 3161 §2.4.2 recommendation).
 // Observed sizes across DigiCert / Sectigo / Entrust / mit.gov.rs:
 // 3.5 – 7 KiB. 16 KiB gives ~2× headroom for chains with multiple
-// intermediates or future post-quantum signature blowup without inflating
-// every B-LTA document by megabytes the way the regular signature path's
-// 4 MiB allocation would.
+// intermediates.
 constexpr std::size_t kDocTimestampContentsAlloc = 16384;
 
 // ByteRange placeholder: 4 numbers each padded to allow in-place

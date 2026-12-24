@@ -59,6 +59,7 @@ struct LoopbackHttpServer::Impl
     std::atomic<int> served{0};
     std::string contentType;
     Handler handler;
+    std::vector<std::string> redirects;
 
     void handle(int client)
     {
@@ -89,6 +90,14 @@ struct LoopbackHttpServer::Impl
             body.append(buf, static_cast<size_t>(n));
         }
         body.resize(static_cast<size_t>(contentLength));
+
+        if (const auto n = static_cast<size_t>(served.load()); n < redirects.size()) {
+            served.fetch_add(1);
+            const std::string reply = "HTTP/1.1 302 Found\r\nLocation: " + redirects[n] +
+                                      "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sendAll(client, reply.data(), reply.size());
+            return;
+        }
 
         const auto payload =
             handler(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(body.data()), body.size()));
@@ -177,6 +186,11 @@ LoopbackHttpServer::~LoopbackHttpServer()
         ::close(impl->fd);
         impl->fd = -1;
     }
+}
+
+void LoopbackHttpServer::redirectFirst(std::vector<std::string> locations)
+{
+    impl->redirects = std::move(locations);
 }
 
 std::string LoopbackHttpServer::url(const std::string& path) const

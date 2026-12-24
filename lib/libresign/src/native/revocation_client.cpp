@@ -145,13 +145,20 @@ std::vector<uint8_t> RevocationClient::fetchCrl(const std::string& url, X509* ce
     // literals before issuing the request — shared with the TSL fetch path.
     // allowPlainHttp=true: RFC 5280 CRL CDPs are legitimately plain http (the
     // CRL is signature-verified below, so transport confidentiality is moot).
-    // HttpClient does not auto-follow redirects, so this initial-URL check
-    // covers every URL we actually fetch; a 3xx returns non-200 → empty below.
-    if (!TrustedListParser::isSafeFetchUrl(url, /*allowPlainHttp=*/true))
-        return {};
-
+    // HttpClient does not follow redirects, so an authority that moved its CRL
+    // is followed here, with the same check on every address.
+    constexpr int kMaxRedirects = 3;
     HttpClient http;
-    auto response = http.get(url, timeoutSeconds);
+    HttpResponse response;
+    std::string target = url;
+    for (int i = 0; i <= kMaxRedirects; ++i) {
+        if (!TrustedListParser::isSafeFetchUrl(target, /*allowPlainHttp=*/true))
+            return {};
+        response = http.getWithHeaders(target, {}, timeoutSeconds);
+        if (response.statusCode / 100 != 3)
+            break;
+        target = response.headers["location"];
+    }
 
     if (response.statusCode != 200 || response.body.empty())
         return {};
@@ -225,7 +232,8 @@ bool RevocationClient::ocspResponseVerifies(OCSP_BASICRESP* basic, const std::ve
 }
 
 std::vector<uint8_t> RevocationClient::fetchOcsp(X509* cert, X509* issuer, const std::vector<X509*>& chain,
-                                                 const std::string& ocspUrl, int timeoutSeconds, bool anchorTerminated)
+                                                 const std::string& ocspUrl, int timeoutSeconds, bool anchorTerminated,
+                                                 bool* revoked)
 {
     if (!cert || !issuer)
         return {};
@@ -310,6 +318,8 @@ std::vector<uint8_t> RevocationClient::fetchOcsp(X509* cert, X509* issuer, const
     // self-documenting proof that the cert was revoked at signing time.
     // UNKNOWN means the responder has no information and is also not a
     // valid attestation for an LT-level signature.
+    if (revoked != nullptr && certStatus == V_OCSP_CERTSTATUS_REVOKED)
+        *revoked = true;
     if (certStatus != V_OCSP_CERTSTATUS_GOOD)
         return {};
 
@@ -353,9 +363,29 @@ RevocationData RevocationClient::collectForChain(const std::vector<X509*>& chain
         X509* cert = chain[i];
         X509* issuer = chain[i + 1];
         bool gotRevocation = false;
+        bool revoked = false;
 
-        // Try CRL — verified against issuer's public key inside fetchCrl
-        if (crlEnabled) {
+        // Try OCSP — signature verified against the chain inside fetchOcsp
+        if (ocspEnabled) {
+            auto ocspUrls = extractOcspUrls(cert);
+            for (const auto& url : ocspUrls) {
+                auto resp = fetchOcsp(cert, issuer, chain, url, 10, termination == ChainTermination::AnchorTerminated,
+                                      &revoked);
+                if (!resp.empty()) {
+                    data.ocspResponses.push_back(std::move(resp));
+                    gotRevocation = true;
+                    break; // one OCSP response per cert is sufficient
+                }
+                if (revoked)
+                    break;
+            }
+        }
+
+        // Then CRL — verified against issuer's public key inside fetchCrl. Only
+        // without an OCSP answer: every signature carries the whole list, and
+        // a national one is 30 MB. Not after a revoked answer either: the list
+        // may be older than the revocation.
+        if (!gotRevocation && !revoked && crlEnabled) {
             auto crlUrls = extractCrlUrls(cert);
             for (const auto& url : crlUrls) {
                 auto crl = fetchCrl(url, cert, issuer);
@@ -363,19 +393,6 @@ RevocationData RevocationClient::collectForChain(const std::vector<X509*>& chain
                     data.crls.push_back(std::move(crl));
                     gotRevocation = true;
                     break; // one CRL per cert is sufficient
-                }
-            }
-        }
-
-        // Try OCSP — signature verified against the chain inside fetchOcsp
-        if (ocspEnabled) {
-            auto ocspUrls = extractOcspUrls(cert);
-            for (const auto& url : ocspUrls) {
-                auto resp = fetchOcsp(cert, issuer, chain, url, 10, termination == ChainTermination::AnchorTerminated);
-                if (!resp.empty()) {
-                    data.ocspResponses.push_back(std::move(resp));
-                    gotRevocation = true;
-                    break; // one OCSP response per cert is sufficient
                 }
             }
         }

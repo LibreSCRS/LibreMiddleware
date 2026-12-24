@@ -853,17 +853,3 @@ TEST(CAdESModuleStandalone, RejectsEmptyInput)
     ASSERT_FALSE(result.success);
     EXPECT_NE(result.errorMessage.find("empty"), std::string::npos);
 }
-
-TEST(CAdESModuleStandalone, AddRevocationData_EmptyIsNoop)
-{
-    // Create a minimal CMS for testing (empty revocation data should be a no-op)
-    // This test just verifies the empty-data path doesn't crash
-    CAdESModule cades;
-    RevocationData emptyRev;
-
-    // With empty input it should just return the same bytes
-    std::vector<uint8_t> fakeCms = {0x30, 0x00}; // minimal (invalid) SEQUENCE
-    // This should throw because it's not a valid CMS, but empty rev returns early
-    auto result = cades.addRevocationData(fakeCms, emptyRev);
-    EXPECT_EQ(result, fakeCms);
-}

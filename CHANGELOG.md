@@ -1027,10 +1027,28 @@ Notable user-visible changes per release. Format follows
   now the signing certificate first and then only the certificates that
   verify as its issuers, so JAdES `x5c`, XAdES `KeyInfo` and the long-term
   chain no longer start with, or carry, the holder's other certificates.
-- **Long-term signatures with a Serbian card work again.** The ministry signed
-  its Trusted List of 2026-12-21 with a new certificate, the list no longer
-  verified, and B-LT and B-LTA signing failed for want of the issuing CA. Every
-  list signer the ministry publishes is now accepted, not one.
+- **The Serbian Trusted List verifies again.** The ministry signed its list of
+  2026-12-21 with a new certificate, the list no longer verified, and B-LT and
+  B-LTA signing failed for want of the issuing CA. Every list signer the
+  ministry publishes is now accepted, not one.
+- **A certificate revocation list that has moved, or is large, is fetched.** The
+  Serbian ID card authority redirects the CRL address its certificates name, and
+  the list is 30 MB; the redirect was not followed and the time limit was 10 s,
+  so B-LT and B-LTA signing with the card failed whenever OCSP did not answer.
+  Up to three redirects are followed, each address checked as the first one is,
+  and a CRL has 30 s. It is fetched only when OCSP gives no evidence, because
+  the document then carries all of it.
+- **A PDF long-term signature takes a CRL of any size.** The evidence was put
+  into the signature as well as the document security store, and a CRL over
+  2 MB did not fit there. It is in the store only, and the space kept for the
+  signature is 64 KB instead of 2 MB or 4 MB.
+- **A certificate OCSP calls revoked is refused for long-term signing** also
+  when the CRL does not list it yet.
+- **A CAdES long-term signature carries its OCSP evidence in the standard form.**
+  The whole OCSP response was written where the basic response belongs.
+- **An XML signature with a large CRL takes a second signer.** The document was
+  refused as malformed, because the CRL is longer than the text node the parser
+  allows by default.
 - **A Trusted List is read only where its signature covers it.** The parser
   looked for providers and pointers anywhere in the document, including inside
   the signature element, whose object content an enveloped signature does not

@@ -91,16 +91,14 @@ std::string xrefOffset(size_t offset)
 // Sizing rationale:
 //   - B-B / B-T: signing certificate + CMS structure ≈ 8 KB; the 32 KB / 64
 //     KB allotments give ~4× headroom.
-//   - B-LT: full chain + LTV revocation material (CRL fragments, OCSP
-//     responses) up to ~1.5 MB observed for some SR-issuing CAs; 2 MB
-//     covers them with margin.
-//   - B-LTA: archive timestamp adds another nested structure; 4 MB matches
-//     observed worst case + DSS dictionary growth.
+//   - B-LT / B-LTA: the same CMS as B-T. Revocation evidence goes into the
+//     DSS and the archive timestamp into its own /DocTimeStamp, both outside
+//     this space.
 inline constexpr std::array<size_t, 4> kContentsAllocByLevel = {{
-    32768,   // B_B   —  32 KB
-    65536,   // B_T   —  64 KB
-    2097152, // B_LT  —   2 MB
-    4194304, // B_LTA —   4 MB
+    32768, // B_B   —  32 KB
+    65536, // B_T   —  64 KB
+    65536, // B_LT  —  64 KB
+    65536, // B_LTA —  64 KB
 }};
 static_assert(static_cast<size_t>(libresign::SignatureLevel::B_LTA) + 1 == kContentsAllocByLevel.size(),
               "kContentsAllocByLevel must be sized to match libresign::SignatureLevel — "
@@ -662,9 +660,7 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
         //    so the DSS must be emitted post-sign.
         //
         // For B-LT+ we still collect the cert chain + revocation material
-        // up front: the same RevocationData feeds both
-        // CAdESModule::addRevocationData (CMS-side embedding) and the DSS
-        // dictionary (PDF-side LTV anchor), so we pay one CRL/OCSP fetch.
+        // up front, for the DSS: a gap must fail before the card signs.
         PdfDssMaterial dssMat;
         RevocationData revData;
         const bool wantsLT = (level >= SignatureLevel::B_LT);
@@ -728,12 +724,6 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
         // 4. Upgrade to requested level
         if (level >= SignatureLevel::B_T) {
             cms = cades.addTimestamp(cms, tsa);
-        }
-
-        if (wantsLT) {
-            // revData already collected pre-preparePdf for the DSS dictionary;
-            // reuse it here to avoid a redundant CRL/OCSP network round-trip.
-            cms = cades.addRevocationData(cms, revData);
         }
 
         // PAdES B-LTA does NOT embed a CAdES archive-timestamp; instead a

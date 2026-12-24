@@ -3,15 +3,27 @@
 
 #include <gtest/gtest.h>
 
+#include "ec_test_key.h"
+#include "loopback_http_server.h"
+#include "mock_tsa_server.h"
+#include "native/cades_module.h"
+#include "native/pades_module.h"
 #include "native/revocation_client.h"
 #include "native/trusted_list_parser.h" // isSafeFetchUrl — shared SSRF gate
+#include "native/xades_module.h"
+#include "signing_keys.h"
+#include "signing_test_support.h"
 
+#include <openssl/cms.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <atomic>
+#include <cstdlib>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
@@ -409,6 +421,268 @@ TEST(RevocationClient, CrlRevokesCertDetectsRevokedSerial)
     // Null arguments → not revoked (no crash).
     EXPECT_FALSE(RevocationClient::crlRevokesCert(nullptr, env.leaf.get()));
     EXPECT_FALSE(RevocationClient::crlRevokesCert(revokingCrl.get(), nullptr));
+}
+
+namespace {
+// Fetch the CRL of a fresh leaf from a public name, behind a server that first
+// redirects to each of @p redirects. The server stands in as the HTTP proxy, so
+// the address checks see the public names. @return the CRL size and the number
+// of requests made.
+std::pair<std::size_t, int> fetchCrlThroughRedirects(std::vector<std::string> redirects)
+{
+    auto env = makeCaAndLeaf();
+    auto crl = makeCrl(env.ca.get(), env.caKey.get(), nullptr);
+    std::vector<uint8_t> der(static_cast<std::size_t>(i2d_X509_CRL(crl.get(), nullptr)));
+    unsigned char* out = der.data();
+    i2d_X509_CRL(crl.get(), &out);
+
+    test::LoopbackHttpServer server("application/pkix-crl", [&der](std::span<const uint8_t>) { return der; });
+    server.redirectFirst(std::move(redirects));
+    ::setenv("http_proxy", server.url("").c_str(), 1);
+    ::setenv("no_proxy", "", 1);
+    const auto fetched = RevocationClient{}.fetchCrl("http://ca.example/a.crl", env.leaf.get(), env.ca.get(), 5);
+    ::unsetenv("http_proxy");
+    ::unsetenv("no_proxy");
+    return {fetched.size(), server.servedCount()};
+}
+} // namespace
+
+// An authority may move its CRL and leave a redirect at the address its
+// certificates name.
+TEST(RevocationClient, FetchCrlFollowsARedirect)
+{
+    const auto [size, requests] = fetchCrlThroughRedirects({"http://crl.example/a.crl"});
+    EXPECT_GT(size, 0U);
+    EXPECT_EQ(requests, 2);
+}
+
+TEST(RevocationClient, FetchCrlRefusesARedirectToAPrivateAddressAndAnEndlessOne)
+{
+    EXPECT_EQ(fetchCrlThroughRedirects({"http://127.0.0.1/a.crl"}), (std::pair<std::size_t, int>{0, 1}));
+    EXPECT_EQ(fetchCrlThroughRedirects(std::vector<std::string>(10, "http://crl.example/a.crl")),
+              (std::pair<std::size_t, int>{0, 4}));
+}
+
+namespace {
+// A signing key whose certificate names a CRL and an OCSP responder, and the
+// authority behind both. The CRL is 8 MB, past what a PDF signature's own
+// space takes.
+class NationalAuthority
+{
+public:
+    // @p ocspStatus: what the responder says of the certificate; without one
+    // it does not answer.
+    explicit NationalAuthority(std::optional<int> ocspStatus)
+    {
+        auto env = makeCaAndLeaf();
+        addExtension(env.leaf.get(), NID_crl_distribution_points, "URI:http://ca.example/a.crl");
+        addExtension(env.leaf.get(), NID_info_access, "OCSP;URI:http://ocsp.example/");
+        X509_sign(env.leaf.get(), env.caKey.get(), EVP_sha256());
+
+        auto list = makeCrl(env.ca.get(), env.caKey.get(), nullptr);
+        std::unique_ptr<ASN1_IA5STRING, decltype(&ASN1_IA5STRING_free)> filler(ASN1_IA5STRING_new(),
+                                                                               &ASN1_IA5STRING_free);
+        ASN1_STRING_set(filler.get(), std::string(8 * 1024 * 1024, 'x').data(), 8 * 1024 * 1024);
+        X509_CRL_add1_ext_i2d(list.get(), NID_netscape_comment, filler.get(), 0, 0);
+        X509_CRL_sign(list.get(), env.caKey.get(), EVP_sha256());
+        crl = der(i2d_X509_CRL, list.get());
+
+        if (ocspStatus)
+            ocsp = ocspAnswer(env, *ocspStatus);
+        chain = {der(i2d_X509, env.leaf.get()), der(i2d_X509, env.ca.get())};
+        softKey = {std::move(env.leafKey), chain.front(), 32};
+        key.setResolvedChain(chain, ChainTermination::AnchorTerminated);
+
+        ::setenv("http_proxy", server.url("").c_str(), 1);
+        ::setenv("no_proxy", "127.0.0.1", 1); // the timestamp authority
+        tsa.url = tsaServer.url();
+        tsa.trust.anchors = {test::MockTsaServer::trustAnchor()};
+    }
+
+    ~NationalAuthority()
+    {
+        ::unsetenv("http_proxy");
+        ::unsetenv("no_proxy");
+    }
+
+    std::vector<std::vector<uint8_t>> chain;
+    std::atomic<int> crlRequests{0};
+    LibreSCRS::TestSupport::EcTestKey softKey;
+    test::SoftSigningKey key{softKey};
+    TSAConfig tsa;
+
+private:
+    template <typename T, typename F>
+    static std::vector<uint8_t> der(F encode, T* object)
+    {
+        std::vector<uint8_t> bytes(static_cast<std::size_t>(encode(object, nullptr)));
+        unsigned char* out = bytes.data();
+        encode(object, &out);
+        return bytes;
+    }
+
+    static void addExtension(X509* cert, int nid, const char* value)
+    {
+        X509_EXTENSION* extension = X509V3_EXT_conf_nid(nullptr, nullptr, nid, value);
+        X509_add_ext(cert, extension, -1);
+        X509_EXTENSION_free(extension);
+    }
+
+    static std::vector<uint8_t> ocspAnswer(const CaAndLeaf& env, int status)
+    {
+        LibreSCRS::Internal::Crypto::OcspBasicPtr basic(OCSP_BASICRESP_new());
+        OCSP_CERTID* id = OCSP_cert_to_id(EVP_sha256(), env.leaf.get(), env.ca.get());
+        Asn1TimePtr now(X509_gmtime_adj(nullptr, 0));
+        OCSP_basic_add1_status(basic.get(), id, status, 0, status == V_OCSP_CERTSTATUS_REVOKED ? now.get() : nullptr,
+                               now.get(), nullptr);
+        OCSP_CERTID_free(id);
+        OCSP_basic_sign(basic.get(), env.ca.get(), env.caKey.get(), EVP_sha256(), nullptr, 0);
+        LibreSCRS::Internal::Crypto::OcspRespPtr response(
+            OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basic.get()));
+        return der(i2d_OCSP_RESPONSE, response.get());
+    }
+
+    std::vector<uint8_t> crl;
+    std::vector<uint8_t> ocsp; // empty: the responder does not answer
+    test::MockTsaServer tsaServer;
+    // An OCSP request is posted, a CRL is fetched with no body.
+    test::LoopbackHttpServer server{"application/octet-stream", [this](std::span<const uint8_t> body) {
+                                        if (!body.empty())
+                                            return ocsp;
+                                        ++crlRequests;
+                                        return crl;
+                                    }};
+};
+
+X509* parseDer(const std::vector<uint8_t>& bytes)
+{
+    const unsigned char* in = bytes.data();
+    return d2i_X509(nullptr, &in, static_cast<long>(bytes.size()));
+}
+} // namespace
+
+// A CRL can run to tens of megabytes and every signature carries it, so it is
+// fetched only when OCSP gives no evidence.
+TEST(RevocationClient, CrlIsFetchedOnlyWhenOcspGivesNoEvidence)
+{
+    for (const bool ocspAnswers : {true, false}) {
+        NationalAuthority authority(ocspAnswers ? std::optional<int>(V_OCSP_CERTSTATUS_GOOD) : std::nullopt);
+        X509Ptr leaf(parseDer(authority.chain[0]));
+        X509Ptr ca(parseDer(authority.chain[1]));
+        const auto data =
+            RevocationClient{}.collectForChain({leaf.get(), ca.get()}, ChainTermination::AnchorTerminated);
+        EXPECT_TRUE(data.certsWithoutRevocation.empty());
+        EXPECT_EQ(data.ocspResponses.size(), ocspAnswers ? 1U : 0U);
+        EXPECT_EQ(data.crls.size(), ocspAnswers ? 0U : 1U);
+        EXPECT_EQ(authority.crlRequests.load(), ocspAnswers ? 0 : 1);
+    }
+}
+
+// A CRL is issued now and then, so one that does not list the certificate says
+// nothing against a responder that calls it revoked.
+TEST(RevocationClient, CrlDoesNotOverruleARevokedOcspStatus)
+{
+    NationalAuthority authority(V_OCSP_CERTSTATUS_REVOKED);
+    X509Ptr leaf(parseDer(authority.chain[0]));
+    X509Ptr ca(parseDer(authority.chain[1]));
+    const auto data = RevocationClient{}.collectForChain({leaf.get(), ca.get()}, ChainTermination::AnchorTerminated);
+    EXPECT_EQ(data.certsWithoutRevocation.size(), 1U);
+    EXPECT_TRUE(data.crls.empty());
+}
+
+// RevocationValues ::= SEQUENCE { ..., ocspVals [1] SEQUENCE OF BasicOCSPResponse }
+TEST(RevocationClient, CmsLongTermSignatureCarriesABasicOcspResponse)
+{
+    NationalAuthority authority(V_OCSP_CERTSTATUS_GOOD);
+    const auto result = CAdESModule{}.sign({'a'}, authority.key, SignatureLevel::B_LT, authority.tsa);
+    ASSERT_TRUE(result.success) << result.errorMessage;
+    const unsigned char* in = result.signedDocument.data();
+    CMS_ContentInfo* cms = d2i_CMS_ContentInfo(nullptr, &in, static_cast<long>(result.signedDocument.size()));
+    ASSERT_NE(cms, nullptr);
+    CMS_SignerInfo* signer = sk_CMS_SignerInfo_value(CMS_get0_SignerInfos(cms), 0);
+    ASN1_OBJECT* oid = OBJ_txt2obj("1.2.840.113549.1.9.16.2.24", 1);
+    X509_ATTRIBUTE* values = CMS_unsigned_get_attr(signer, CMS_unsigned_get_attr_by_OBJ(signer, oid, -1));
+    ASN1_OBJECT_free(oid);
+    ASSERT_NE(values, nullptr);
+    const ASN1_STRING* sequence = X509_ATTRIBUTE_get0_type(values, 0)->value.sequence;
+    const unsigned char* at = ASN1_STRING_get0_data(sequence);
+    // RevocationValues, [1], SEQUENCE OF: step into each.
+    for (const int tag : {V_ASN1_SEQUENCE, 1, V_ASN1_SEQUENCE}) {
+        long length = 0;
+        int found = 0;
+        int cls = 0;
+        ASN1_get_object(&at, &length, &found, &cls, ASN1_STRING_length(sequence));
+        EXPECT_EQ(found, tag);
+    }
+    LibreSCRS::Internal::Crypto::OcspBasicPtr basic(
+        d2i_OCSP_BASICRESP(nullptr, &at, ASN1_STRING_get0_data(sequence) + ASN1_STRING_length(sequence) - at));
+    EXPECT_NE(basic, nullptr);
+    CMS_ContentInfo_free(cms);
+}
+
+// The evidence goes into the document security store, once. A CRL inside the
+// signature as well would not fit the space reserved for it.
+TEST(RevocationClient, PdfLongTermSignatureTakesALargeCrl)
+{
+    const auto text = test::buildTestPdf();
+    const std::vector<uint8_t> pdf(text.begin(), text.end());
+    for (const auto level : {SignatureLevel::B_LT, SignatureLevel::B_LTA}) {
+        NationalAuthority authority(std::nullopt);
+        const auto result = PAdESModule{}.sign(pdf, authority.key, level, authority.tsa, {});
+        ASSERT_TRUE(result.success) << result.errorMessage;
+        EXPECT_NE(std::string(result.signedDocument.begin(), result.signedDocument.end()).find("/CRLs"),
+                  std::string::npos);
+        EXPECT_LT(result.signedDocument.size(), 9U * 1024 * 1024);
+        if (level == SignatureLevel::B_LT) {
+            EXPECT_TRUE(test::padesSignatureVerifies(result.signedDocument, authority.chain[0]));
+        }
+    }
+}
+
+// The second signer reads the first one's CRL back as one text node.
+TEST(RevocationClient, XmlSignatureWithALargeCrlTakesASecondSigner)
+{
+    const auto text = test::buildTestXml();
+    const std::vector<uint8_t> xml(text.begin(), text.end());
+    for (const auto packaging : {SignaturePackaging::Enveloped, SignaturePackaging::Detached}) {
+        NationalAuthority authority(std::nullopt);
+        const auto first =
+            XAdESModule{}.sign(xml, "a.xml", authority.key, SignatureLevel::B_LT, packaging, authority.tsa);
+        ASSERT_TRUE(first.success) << first.errorMessage;
+        test::SoftSigningKey second(test::validSignerKey());
+        const auto both =
+            XAdESModule{}.appendSigner(first.signedDocument, xml, "a.xml", second, SignatureLevel::B_B, authority.tsa);
+        ASSERT_TRUE(both.success) << both.errorMessage;
+        const std::string signedXml(both.signedDocument.begin(), both.signedDocument.end());
+        EXPECT_NE(signedXml.find("\"Signature-1\""), std::string::npos);
+        EXPECT_NE(signedXml.find("\"Signature-2\""), std::string::npos);
+        EXPECT_GT(signedXml.size(), 11U * 1000 * 1000);
+    }
+}
+
+// Reading a long text node lifts libxml2's entity and nesting limits too, so a
+// document that needs it may not declare entities or nest deeper than 256.
+TEST(RevocationClient, XmlWithALongTextNodeMayNotCarryADoctypeOrNestDeep)
+{
+    const auto signs = [](const std::string& xml) {
+        test::SoftSigningKey key(test::validSignerKey());
+        return XAdESModule{}
+            .sign({xml.begin(), xml.end()}, "a.xml", key, SignatureLevel::B_B, SignaturePackaging::Enveloped, {})
+            .success;
+    };
+    const std::string doctype = "<!DOCTYPE a [<!ENTITY e \"x\">]>";
+    const std::string longNode = "<a>" + std::string(11 * 1000 * 1000, 'x') + "</a>";
+    EXPECT_TRUE(signs(longNode));
+    EXPECT_FALSE(signs(doctype + longNode));
+    EXPECT_TRUE(signs(doctype + "<a>x</a>"));
+    const auto nested = [&longNode](int depth) {
+        std::string xml = longNode;
+        for (int i = 0; i < depth; ++i)
+            xml = "<b>" + xml + "</b>";
+        return xml;
+    };
+    EXPECT_TRUE(signs(nested(100)));
+    EXPECT_FALSE(signs(nested(300)));
 }
 
 // A Trusted List names a subordinate CA as often as a root. An OCSP response

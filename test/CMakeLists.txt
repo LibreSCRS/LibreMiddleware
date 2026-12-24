@@ -1331,7 +1331,7 @@ target_compile_definitions(TsaFailureModesTests PRIVATE LIBRESCRS_INTERNAL_BUILD
 gtest_discover_tests(TsaFailureModesTests)
 
 add_executable(RevocationClientTests revocation_client_test.cpp)
-target_link_libraries(RevocationClientTests PRIVATE GTest::gtest_main LibreSign OpenSSL_Crypto)
+target_link_libraries(RevocationClientTests PRIVATE GTest::gtest_main LibreSign OpenSSL_Crypto SigningTestSupport)
 target_include_directories(RevocationClientTests PRIVATE
     ${LibreMiddleware_SOURCE_DIR}/lib/libresign/src
     ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include)

@@ -44,7 +44,7 @@ public:
     // Returns DER-encoded CMS SignedData.
     std::vector<uint8_t> signBB(const std::vector<uint8_t>& data, SigningKey& key, SigningTimeAttribute signingTime);
 
-    // The two upgrade helpers below act on the CMS's FIRST SignerInfo, which
+    // The upgrade helper below acts on the CMS's FIRST SignerInfo, which
     // is unambiguous only on a single-signer document (the PAdES path, where
     // each PDF signature is its own CMS). sign() runs a ladder that targets
     // its signer by pointer — a SignerInfo's position is not stable across a
@@ -53,9 +53,6 @@ public:
 
     // Upgrade B-B -> B-T: add signature timestamp.
     std::vector<uint8_t> addTimestamp(const std::vector<uint8_t>& cms, const TSAConfig& tsa);
-
-    // Upgrade B-T -> B-LT: add revocation data.
-    std::vector<uint8_t> addRevocationData(const std::vector<uint8_t>& cms, const RevocationData& revData);
 
     // Convenience: sign at requested level in one call.
     SigningResult sign(const std::vector<uint8_t>& data, SigningKey& key, SignatureLevel level, const TSAConfig& tsa);

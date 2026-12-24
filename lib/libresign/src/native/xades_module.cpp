@@ -9,6 +9,7 @@
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
+#include <libxml/parserInternals.h> // XML_MAX_TEXT_LENGTH
 #include <libxml/tree.h>
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
@@ -360,6 +361,51 @@ xmlNodePtr ensureUnsignedSignatureProperties(xmlNodePtr unsignedProps, xmlNsPtr 
 // the merge implementation calls serializeDoc() on its assembled document.
 std::vector<uint8_t> serializeDoc(xmlDocPtr doc);
 
+// Parse @p data; null when it is not well-formed. A signature can carry a CRL
+// longer than the text node libxml2 allows by default. The option that allows
+// it lifts the entity expansion and nesting limits as well, so it is used only
+// for a document that needs it, and that document may not have a DOCTYPE or
+// nest deeper than the default 256.
+XmlDocPtr parseXml(std::span<const uint8_t> data)
+{
+    constexpr int kSafeXmlOptions = XML_PARSE_NONET | XML_PARSE_NOCDATA;
+    if (data.size() > static_cast<size_t>(INT_MAX))
+        return nullptr;
+    const auto* text = reinterpret_cast<const char*>(data.data());
+    const int length = static_cast<int>(data.size());
+    if (length <= XML_MAX_TEXT_LENGTH)
+        return XmlDocPtr(xmlReadMemory(text, length, nullptr, nullptr, kSafeXmlOptions));
+    if (XmlDocPtr doc{xmlReadMemory(text, length, nullptr, nullptr, kSafeXmlOptions | XML_PARSE_NOERROR)})
+        return doc;
+
+    std::unique_ptr<xmlParserCtxt, decltype(&xmlFreeParserCtxt)> parser(xmlNewParserCtxt(), &xmlFreeParserCtxt);
+    if (!parser)
+        return nullptr;
+    // Called at the DOCTYPE, before any declaration in it is read.
+    parser->sax->internalSubset = [](void* context, const xmlChar*, const xmlChar*, const xmlChar*) {
+        auto* self = static_cast<xmlParserCtxtPtr>(context);
+        self->wellFormed = 0;
+        xmlStopParser(self);
+    };
+    XmlDocPtr doc(xmlCtxtReadMemory(parser.get(), text, length, nullptr, nullptr, kSafeXmlOptions | XML_PARSE_HUGE));
+    int depth = 0;
+    for (xmlNodePtr node = xmlDocGetRootElement(doc.get()); node != nullptr;) {
+        if (node->type == XML_ELEMENT_NODE && node->children != nullptr) {
+            if (++depth > 256)
+                return nullptr;
+            node = node->children;
+            continue;
+        }
+        while (node != nullptr && node->next == nullptr) {
+            node = node->parent;
+            --depth;
+        }
+        if (node != nullptr)
+            node = node->next;
+    }
+    return doc;
+}
+
 // ---- Merge two detached XAdES signature documents into an asic:Signatures wrapper ----
 //
 // DOM-level (not string-concatenation) merge: parse both inputs, build a
@@ -374,18 +420,14 @@ std::vector<uint8_t> serializeDoc(xmlDocPtr doc);
 // already-wrapped <asic:Signatures> container per ETSI EN 319 162-1.
 std::vector<uint8_t> mergeDetachedSignatures(std::span<const uint8_t> prior, std::span<const uint8_t> newSignature)
 {
-    constexpr int kSafeXmlOptions = XML_PARSE_NONET | XML_PARSE_NOCDATA;
-
     if (prior.size() > static_cast<size_t>(INT_MAX) || newSignature.size() > static_cast<size_t>(INT_MAX))
         throw std::runtime_error("XAdES mergeDetachedSignatures: input exceeds INT_MAX");
 
-    XmlDocPtr priorDoc(xmlReadMemory(reinterpret_cast<const char*>(prior.data()), static_cast<int>(prior.size()),
-                                     "prior.xml", nullptr, kSafeXmlOptions));
+    XmlDocPtr priorDoc(parseXml(prior));
     if (!priorDoc)
         throw std::runtime_error("XAdES mergeDetachedSignatures: failed to parse prior XML");
 
-    XmlDocPtr newDoc(xmlReadMemory(reinterpret_cast<const char*>(newSignature.data()),
-                                   static_cast<int>(newSignature.size()), "new.xml", nullptr, kSafeXmlOptions));
+    XmlDocPtr newDoc(parseXml(newSignature));
     if (!newDoc)
         throw std::runtime_error("XAdES mergeDetachedSignatures: failed to parse new signature XML");
 
@@ -636,16 +678,13 @@ SigningResult XAdESModule::signWithSuffix(const std::vector<uint8_t>& data, cons
         // wrapper, in which case @p forcedIdSuffix overrides the default and
         // also short-circuits the ENVELOPED scan below.
         std::string idSuffix = forcedIdSuffix.empty() ? std::string("1") : std::string(forcedIdSuffix);
-        std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> origDocPtr(nullptr, &xmlFreeDoc);
-        constexpr int kSafeXmlOptions = XML_PARSE_NONET | XML_PARSE_NOCDATA;
+        XmlDocPtr origDocPtr;
         if (packaging == SignaturePackaging::Enveloped) {
             if (data.size() > static_cast<size_t>(INT_MAX))
                 return makeFailure(SignFailureKind::InvalidDocument, "XAdES enveloped: input XML exceeds INT_MAX");
-            xmlDocPtr origDoc = xmlReadMemory(reinterpret_cast<const char*>(data.data()), static_cast<int>(data.size()),
-                                              nullptr, nullptr, kSafeXmlOptions);
-            if (!origDoc)
+            origDocPtr = parseXml(data);
+            if (!origDocPtr)
                 return makeFailure(SignFailureKind::InvalidDocument, "XAdES enveloped: failed to parse input XML");
-            origDocPtr.reset(origDoc);
         }
         if (packaging == SignaturePackaging::Enveloped && forcedIdSuffix.empty()) {
             xmlDocPtr origDoc = origDocPtr.get();
@@ -737,11 +776,10 @@ SigningResult XAdESModule::signWithSuffix(const std::vector<uint8_t>& data, cons
         auto tempXml = serializeDoc(ctx.doc.get());
         if (tempXml.size() > static_cast<size_t>(INT_MAX))
             return makeFailure(SignFailureKind::XmlSerializationError, "XAdES: serialized XML exceeds INT_MAX");
-        xmlDocPtr parsedDoc = xmlReadMemory(reinterpret_cast<const char*>(tempXml.data()),
-                                            static_cast<int>(tempXml.size()), nullptr, nullptr, kSafeXmlOptions);
+        ctx.doc = parseXml(tempXml);
+        xmlDocPtr parsedDoc = ctx.doc.get();
         if (!parsedDoc)
             return makeFailure(SignFailureKind::XmlSerializationError, "XAdES: failed to re-parse serialized XML");
-        ctx.doc.reset(parsedDoc);
 
         // Find key nodes in the re-parsed document by Id attributes.
         //
@@ -1092,9 +1130,7 @@ SigningResult XAdESModule::appendSigner(std::span<const uint8_t> prior, std::spa
         if (prior.size() > static_cast<size_t>(INT_MAX))
             return makeFailure(SignFailureKind::InvalidDocument, "XAdES appendSigner: prior exceeds INT_MAX");
 
-        constexpr int kSafeXmlOptions = XML_PARSE_NONET | XML_PARSE_NOCDATA;
-        XmlDocPtr probeDoc(xmlReadMemory(reinterpret_cast<const char*>(prior.data()), static_cast<int>(prior.size()),
-                                         "prior.xml", nullptr, kSafeXmlOptions));
+        XmlDocPtr probeDoc(parseXml(prior));
         if (!probeDoc)
             return makeFailure(SignFailureKind::InvalidDocument, "XAdES appendSigner: prior XML parse failed");
 
@@ -1129,9 +1165,7 @@ SigningResult XAdESModule::appendSigner(std::span<const uint8_t> prior, std::spa
             //    pattern matching that could miss Ids carried on unrelated
             //    elements (W3C XML 1.0 §3.3.1 lets any element carry an
             //    Id attribute).
-            XmlDocPtr priorIdScanDoc(xmlReadMemory(reinterpret_cast<const char*>(prior.data()),
-                                                   static_cast<int>(prior.size()), "prior.xml", nullptr,
-                                                   kSafeXmlOptions));
+            XmlDocPtr priorIdScanDoc(parseXml(prior));
             if (!priorIdScanDoc)
                 return makeFailure(SignFailureKind::InvalidDocument,
                                    "XAdES detached appendSigner: prior re-parse for Id scan failed");

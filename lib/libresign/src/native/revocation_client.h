@@ -87,8 +87,9 @@ public:
     // inject a "valid" claim for an actually-revoked signing cert. The revoked-
     // serial check keeps this path symmetric with the OCSP path's
     // V_OCSP_CERTSTATUS_GOOD gate — a CRL that revokes the cert must NOT be
-    // embedded as positive evidence.
-    std::vector<uint8_t> fetchCrl(const std::string& url, X509* cert, X509* issuer, int timeoutSeconds = 10);
+    // embedded as positive evidence. A national CRL can run to tens of
+    // megabytes, hence the longer time limit than for OCSP.
+    std::vector<uint8_t> fetchCrl(const std::string& url, X509* cert, X509* issuer, int timeoutSeconds = 30);
 
     // Fetch an OCSP response for cert/issuer and verify both that the signature
     // chain validates against `chain` and that the response is for the cert ID
@@ -98,8 +99,12 @@ public:
     //
     // @p anchorTerminated: the chain ends in a Trusted-List anchor, which may
     // be a subordinate CA rather than a self-signed root.
+    //
+    // @p revoked, when given, is set if a verified response calls the cert
+    // revoked, which an empty result alone does not tell from no answer.
     std::vector<uint8_t> fetchOcsp(X509* cert, X509* issuer, const std::vector<X509*>& chain,
-                                   const std::string& ocspUrl, int timeoutSeconds = 10, bool anchorTerminated = false);
+                                   const std::string& ocspUrl, int timeoutSeconds = 10, bool anchorTerminated = false,
+                                   bool* revoked = nullptr);
 
     // Whether @p basic is signed by a responder that chains to the last
     // element of @p chain, the one trust anchor. A chain that ends in a

@@ -31,6 +31,8 @@ using LibreSCRS::Internal::Crypto::Asn1StringPtr;
 using LibreSCRS::Internal::Crypto::BioPtr;
 using LibreSCRS::Internal::Crypto::CmsPtr;
 using LibreSCRS::Internal::Crypto::EvpPkeyPtr;
+using LibreSCRS::Internal::Crypto::OcspBasicPtr;
+using LibreSCRS::Internal::Crypto::OcspRespPtr;
 using LibreSCRS::Internal::Crypto::X509AttributePtr;
 using LibreSCRS::Internal::Crypto::X509Ptr;
 
@@ -146,8 +148,15 @@ std::vector<uint8_t> buildRevocationValues(const RevocationData& revData)
     // ocspVals [1] SEQUENCE OF BasicOCSPResponse
     if (!revData.ocspResponses.empty()) {
         std::vector<uint8_t> ocspSeqContent;
-        for (const auto& ocsp : revData.ocspResponses)
-            ocspSeqContent.insert(ocspSeqContent.end(), ocsp.begin(), ocsp.end());
+        for (const auto& ocsp : revData.ocspResponses) {
+            const unsigned char* in = ocsp.data();
+            OcspRespPtr response(d2i_OCSP_RESPONSE(nullptr, &in, static_cast<long>(ocsp.size())));
+            OcspBasicPtr basic(response ? OCSP_response_get1_basic(response.get()) : nullptr);
+            if (!basic)
+                throw std::runtime_error("OCSP response carries no BasicOCSPResponse");
+            const auto der = derEncode(i2d_OCSP_BASICRESP, basic.get());
+            ocspSeqContent.insert(ocspSeqContent.end(), der.begin(), der.end());
+        }
 
         // SEQUENCE wrapper
         auto ocspSeq = derWrap(0x30, ocspSeqContent);
@@ -372,28 +381,17 @@ void addCertificateChainTo(CMS_ContentInfo* cms, const std::vector<std::vector<u
     }
 }
 
-// ---- byte-oriented wrappers ----
+// ---- byte-oriented wrapper ----
 //
-// Single-signer entry points kept for the callers that hand a whole document
-// across a module boundary (the PAdES path embeds a CMS built one signature at
-// a time). They parse, resolve signer 0 — unambiguous on a single-signer CMS —
-// delegate to the core above, and re-encode.
+// Single-signer entry point kept for the PAdES path, which embeds a CMS built
+// one signature at a time. It parses, resolves signer 0 — unambiguous on a
+// single-signer CMS — delegates to the core above, and re-encodes.
 
 std::vector<uint8_t> CAdESModule::addTimestamp(const std::vector<uint8_t>& cmsBytes, const TSAConfig& tsa)
 {
     requireTsaUrl(tsa, "B-T");
     CmsPtr cms = parseCms(cmsBytes);
     addTimestampTo(signerInfoAt(cms.get(), 0), tsa);
-    return encodeCms(cms.get());
-}
-
-std::vector<uint8_t> CAdESModule::addRevocationData(const std::vector<uint8_t>& cmsBytes, const RevocationData& revData)
-{
-    if (revData.crls.empty() && revData.ocspResponses.empty())
-        return cmsBytes; // nothing to add
-
-    CmsPtr cms = parseCms(cmsBytes);
-    addRevocationDataTo(signerInfoAt(cms.get(), 0), revData);
     return encodeCms(cms.get());
 }
 

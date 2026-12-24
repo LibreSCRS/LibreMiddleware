@@ -9,7 +9,7 @@ ActivationProfileTests 3
 AnnexTests 31
 AtrMatchingTests 8
 AuthStateSearchTests 8
-CAdESModuleTests 11
+CAdESModuleTests 10
 CancellationNviTests 4
 CanonicalPublicKeyTests 17
 CardFileObjectTests 5
@@ -117,7 +117,7 @@ PreReadAuthDerivationTests 5
 ProbeOrderTests 3
 ReadLengthPolicyTests 26
 RefuseEmptySecretTests 3
-RevocationClientTests 20
+RevocationClientTests 28
 RsEidCoreTests 70
 RsEidDriverTests 43
 RsEidPluginTests 13
