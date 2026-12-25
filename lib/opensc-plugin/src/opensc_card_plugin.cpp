@@ -1820,7 +1820,7 @@ int readPinStateFromCard(sc_pkcs15_card_t* p15card, sc_pkcs15_object_t* pinObj, 
     // No condition is resolved here: what this one object says, by the
     // library's own rule. Without the usage part that is the counters and
     // whether the PIN is blocked.
-    *facts = LibreSCRS::pkcs15::pinCardFacts(0, std::span<const ::pkcs15::SdoObject>{&*read, 1}, {}, {}, {});
+    *facts = LibreSCRS::pkcs15::pinCardFacts(0, std::span<const ::pkcs15::SdoObject>{&*read, 1}, {}, {}, {}, {});
     return SC_SUCCESS;
 }
 
@@ -2725,7 +2725,8 @@ void readAheadIn(OpenSCSession& session, const KeyTableSources& sources, const K
 }
 
 /// What the card says of the conditions of the PINs @p states read: each
-/// read PIN whose usage part was read gets the facts its conditions give
+/// read PIN whose usage part was read gets the facts its conditions give, and
+/// where the card does not say who unblocks it, the PIN its directory names
 /// (@ref LibreSCRS::pkcs15::pinCardFacts). Before that, the key of each PIN
 /// read in transport mode is read, since leaving that mode may take the
 /// key's only activation away; then each condition's own number is asked in
@@ -2800,13 +2801,21 @@ void resolvePinConditions(OpenSCSession& session, const KeyTableSources& sources
                 : askAuthStatesIn(session.card, questionsToSend(pinsAsked, keysAsked, read), sources.askAuthState, pass,
                                   ahead.searches, controlPartsReadOf(rows, states));
 
+    // The directory's own word on who unblocks each PIN, for where the card does not say.
+    std::vector<LibreSCRS::Plugin::Internal::PinEvidence> directory;
+    directory.reserve(rows.size());
+    for (const auto& row : rows)
+        directory.push_back(
+            authEvidence(*row.object, *static_cast<const sc_pkcs15_auth_info_t*>(row.object->data), row.id));
     for (std::size_t i = 0; i < rows.size() && i < states.size(); ++i) {
         if (states[i].kind != Kind::Read || !readAt[i] || !read[*readAt[i]].usage)
             continue;
         const auto& object = read[*readAt[i]];
         const auto change = resolvedAt(object, LibreSCRS::pkcs15::kPinChangeCondition, read, answers);
         const auto unblock = resolvedAt(object, LibreSCRS::pkcs15::kPinUnblockCondition, read, answers);
-        states[i].facts = LibreSCRS::pkcs15::pinCardFacts(*readAt[i], read, readIds, change, unblock);
+        const auto named = LibreSCRS::Plugin::Internal::pinNamedByDirectory(i, directory);
+        states[i].facts = LibreSCRS::pkcs15::pinCardFacts(*readAt[i], read, readIds, change, unblock,
+                                                          named ? readAt[*named] : std::nullopt);
     }
     for (std::size_t k = 0; k < pendingKeys.size(); ++k) {
         const std::size_t r = pinOfPendingKey[k];

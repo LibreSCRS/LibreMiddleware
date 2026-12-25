@@ -77,6 +77,12 @@ bool isKeyReference(const std::array<std::uint8_t, 4>& crt)
 
 } // namespace
 
+bool conditionReaches(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
+                      std::span<const std::uint8_t> pinDf)
+{
+    return inScope(pinDf, objectDf, (condition & 0x80) == 0);
+}
+
 ResolvedCondition resolveCondition(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
                                    std::span<const ::pkcs15::SdoObject> pins,
                                    std::span<const ::pkcs15::SdoObject> authStates)
@@ -168,22 +174,31 @@ ResolvedCondition resolveFromSearch(std::uint8_t condition, std::span<const std:
         return resolveCondition(condition, objectDf, pins, {});
     if (outcome == nullptr)
         return {};
+    // The definition was not seen. Unless a PIN that was read grants the identifier, the card did not say who does.
+    const auto withoutDefinition = [&] {
+        auto resolved = resolveCondition(condition, objectDf, pins, {});
+        resolved.undefinedIdentifier = resolved.kind == ConditionKind::Unresolved;
+        return resolved;
+    };
     switch (outcome->kind) {
     case ::pkcs15::SdoSearchOutcome::Kind::Found:
         if (outcome->object)
             return resolveCondition(condition, objectDf, pins, std::span{&*outcome->object, 1});
         break;
     case ::pkcs15::SdoSearchOutcome::Kind::Absent:
-        return resolveCondition(condition, objectDf, pins, {});
+        return withoutDefinition();
     case ::pkcs15::SdoSearchOutcome::Kind::OwnNumberOnly: {
         // What the PINs grant directly still holds; that nobody else does is not known.
-        auto resolved = resolveCondition(condition, objectDf, pins, {});
+        auto resolved = withoutDefinition();
         if (resolved.kind == ConditionKind::Resolved)
             resolved.unreadReference = true;
         return resolved;
     }
-    case ::pkcs15::SdoSearchOutcome::Kind::Unresolved:
-        break;
+    case ::pkcs15::SdoSearchOutcome::Kind::Unresolved: {
+        ResolvedCondition unresolved;
+        unresolved.undefinedIdentifier = withoutDefinition().undefinedIdentifier;
+        return unresolved;
+    }
     }
     return {};
 }

@@ -47,9 +47,10 @@ struct Card
                            PinId{.reference = 0x93, .scope = PinScope::Global, .dfPath = {}},
                            PinId{.reference = 0x92, .scope = PinScope::Df, .dfPath = {0x0D, 0xF5}}};
 
-    [[nodiscard]] PinCardFacts facts(const ResolvedCondition& change, const ResolvedCondition& unblock) const
+    [[nodiscard]] PinCardFacts facts(const ResolvedCondition& change, const ResolvedCondition& unblock,
+                                     std::optional<std::size_t> namedByDirectory = {}) const
     {
-        return pinCardFacts(kTarget, pins, ids, change, unblock);
+        return pinCardFacts(kTarget, pins, ids, change, unblock, namedByDirectory);
     }
 };
 
@@ -62,6 +63,12 @@ ResolvedCondition condition(ConditionKind kind)
 const ResolvedCondition kAlways = condition(ConditionKind::Always);
 const ResolvedCondition kNever = condition(ConditionKind::Never);
 const ResolvedCondition kUnresolved = condition(ConditionKind::Unresolved);
+/// The card did not say who satisfies it: the definition of its identifier was not seen.
+const ResolvedCondition kUndefined = [] {
+    ResolvedCondition c;
+    c.undefinedIdentifier = true;
+    return c;
+}();
 
 ResolvedCondition::Grant normal(std::size_t pin)
 {
@@ -141,7 +148,7 @@ TEST(PinCardFacts, CountersOfTheTargetAreTakenNotThoseOfAnotherPin)
     Card card;
     card.pins[kUnblockingCode].counters.retriesLeft = 0;
     card.pins[kThirdPin].counters.usesLeft = 0;
-    const PinCardFacts f = pinCardFacts(kThirdPin, card.pins, card.ids, kUnresolved, kUnresolved);
+    const PinCardFacts f = pinCardFacts(kThirdPin, card.pins, card.ids, kUnresolved, kUnresolved, {});
     EXPECT_EQ(f.retriesLeft, 3);
     EXPECT_EQ(f.usesLeft, 0);
     EXPECT_TRUE(f.blocked);
@@ -467,4 +474,96 @@ TEST(PinCardFacts, BlockedTargetKeepsItsUnblockOffer)
     EXPECT_TRUE(f.blocked);
     ASSERT_TRUE(f.unblockedBy.has_value());
     EXPECT_EQ(f.recovery, PinRecovery::HolderViaPuk);
+}
+
+// ---- unblock: the PIN the directory names, where the card did not say who unblocks ----
+
+namespace {
+
+/// The target's rule carries @p change and @p unblock; every PIN lives in the root.
+Card cardWithConditions(std::uint8_t change, std::uint8_t unblock)
+{
+    Card card;
+    card.pins[kTarget].acl = {0x00, change, unblock};
+    return card;
+}
+
+} // namespace
+
+TEST(PinCardFacts, DirectoryNamesTheUnblockingPinWhereTheCardDoesNot)
+{
+    Card card = cardWithConditions(0x13, 0x13);
+    card.pins[kTarget].counters.retriesLeft = 0;
+    const PinCardFacts f = card.facts(kUndefined, kUndefined, kUnblockingCode);
+    EXPECT_TRUE(f.blocked);
+    ASSERT_TRUE(f.unblockedBy.has_value());
+    EXPECT_EQ(*f.unblockedBy, card.ids[kUnblockingCode]);
+    EXPECT_EQ(f.recovery, PinRecovery::HolderViaPuk);
+    EXPECT_EQ(f.unblockStyle, UnblockStyle::UnblockAndChange) << "who satisfies one satisfies the other";
+    EXPECT_FALSE(f.changeProven.has_value()) << "the directory proves nothing about the change";
+}
+
+TEST(PinCardFacts, DirectoryPinSetsANewValueOnlyWhereItMayChange)
+{
+    const Card card = cardWithConditions(0x2C, 0x29);
+    for (const ResolvedCondition& change : {kUndefined, kUnresolved, kNever, resolved({normal(kTarget)})}) {
+        const PinCardFacts f = card.facts(change, kUndefined, kUnblockingCode);
+        ASSERT_TRUE(f.unblockedBy.has_value());
+        EXPECT_EQ(f.unblockStyle, UnblockStyle::ResetOnly);
+    }
+    for (const ResolvedCondition& change : {kAlways, resolved({normal(kUnblockingCode)})})
+        EXPECT_EQ(card.facts(change, kUndefined, kUnblockingCode).unblockStyle, UnblockStyle::UnblockAndChange);
+    // The same byte, but what is known of the change is not that its identifier is undefined.
+    EXPECT_EQ(cardWithConditions(0x13, 0x13).facts(kUnresolved, kUndefined, kUnblockingCode).unblockStyle,
+              UnblockStyle::ResetOnly);
+}
+
+TEST(PinCardFacts, NobodyNamedByTheDirectoryIsNoOffer)
+{
+    const Card card = cardWithConditions(0x13, 0x13);
+    expectNoUnblockOffer(card.facts(kUndefined, kUndefined), PinRecovery::Unknown);
+    expectNoUnblockOffer(card.facts(kUndefined, kUndefined, kTarget), PinRecovery::Unknown);
+    expectNoUnblockOffer(card.facts(kUndefined, kUndefined, card.pins.size()), PinRecovery::Unknown);
+}
+
+TEST(PinCardFacts, WhatTheCardSaysGoesBeforeTheDirectory)
+{
+    const Card card = cardWithConditions(0x13, 0x13);
+    expectNoUnblockOffer(card.facts(kUndefined, kUnresolved, kUnblockingCode), PinRecovery::Unknown);
+    expectNoUnblockOffer(card.facts(kUndefined, kNever, kUnblockingCode), PinRecovery::IssuerProcess);
+    expectNoUnblockOffer(card.facts(kUndefined, withOtherAuthentication(resolved({})), kUnblockingCode),
+                         PinRecovery::IssuerProcess);
+    const PinCardFacts f = card.facts(kUndefined, resolved({normal(kThirdPin)}), kUnblockingCode);
+    ASSERT_TRUE(f.unblockedBy.has_value());
+    EXPECT_EQ(*f.unblockedBy, card.ids[kThirdPin]);
+}
+
+TEST(PinCardFacts, DirectoryPinTheConditionCannotAdmitIsNoOffer)
+{
+    Card card = cardWithConditions(0x93, 0x93);
+    card.pins[kTarget].df = {0x0D, 0xF5};
+    expectNoUnblockOffer(card.facts(kUndefined, kUndefined, kUnblockingCode), PinRecovery::Unknown);
+    card.pins[kTarget].acl = {0x00, 0x13, 0x13};
+    EXPECT_TRUE(card.facts(kUndefined, kUndefined, kUnblockingCode).unblockedBy.has_value());
+    card.pins[kUnblockingCode].df = {0x50, 0x15};
+    expectNoUnblockOffer(card.facts(kUndefined, kUndefined, kUnblockingCode), PinRecovery::Unknown);
+}
+
+TEST(PinCardFacts, DirectoryPinThatCannotBePresentedIsNoOffer)
+{
+    const auto withCode = [](auto&& change) {
+        Card card = cardWithConditions(0x13, 0x13);
+        change(card.pins[kUnblockingCode]);
+        return card.facts(kUndefined, kUndefined, kUnblockingCode);
+    };
+    ASSERT_TRUE(withCode([](SdoObject&) {}).unblockedBy.has_value());
+    expectNoUnblockOffer(withCode([](SdoObject& p) { p.counters.retriesLeft = 0; }), PinRecovery::Unknown);
+    expectNoUnblockOffer(withCode([](SdoObject& p) { p.counters.usesLeft = 0; }), PinRecovery::Unknown);
+    expectNoUnblockOffer(withCode([](SdoObject& p) { p.usage->transportAuthId = 0x2D; }), PinRecovery::Unknown);
+    expectNoUnblockOffer(withCode([](SdoObject& p) { p.usage.reset(); }), PinRecovery::Unknown);
+    expectNoUnblockOffer(withCode([](SdoObject& p) { p.lifeCycle = 0x04; }), PinRecovery::Unknown);
+
+    Card spent = cardWithConditions(0x13, 0x13);
+    spent.pins[kTarget].counters.unblocksLeft = 0;
+    expectNoUnblockOffer(spent.facts(kUndefined, kUndefined, kUnblockingCode), PinRecovery::Unknown);
 }

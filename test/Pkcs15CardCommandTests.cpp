@@ -1381,18 +1381,41 @@ TEST(Pkcs15UnblockAfterVerify, EmptyPukReachesNoCard)
     EXPECT_EQ(rig.card->log.size(), mark);
 }
 
-// The measured card names, for resetting the user PIN, an identifier whose definition it does not show: nobody
-// is known to unblock that PIN, and nothing is presented to try.
+// The measured card names, for resetting the user PIN, an identifier whose definition it does not show; its
+// directory names the unblocking code. The holder unblocks it and may set a new value.
+TEST(Pkcs15UnblockAfterVerify, UndefinedConditionTakesThePinTheDirectoryNames)
+{
+    for (const Secret* next : {&kNewValue, &kEmpty}) {
+        LoadedPlugin host;
+        ASSERT_NE(host.plugin, nullptr);
+        auto state = measuredShapeBCard();
+        state.defineTheUserPinConditionUnseen();
+        state.blockPin(kUserPinRef);
+        auto rig = measuredRig(next->empty() ? "Unblock Reader (user PIN)" : "Unblock Reader (user PIN, new)", state);
+
+        const auto result =
+            host.plugin->unblockPIN(*rig.session, kUserPinId, kUnblockingPinId, kUnblockingValue, *next);
+
+        EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
+        EXPECT_EQ(rig.card->pin(kUserPinRef).retriesLeft, 3);
+        EXPECT_EQ(rig.card->pin(kUserPinRef).value, next->empty() ? bytesOf(kUserValue) : bytesOf(kNewValue));
+        EXPECT_EQ(rig.card->pin(kUnblockingPinRef).usesLeft, 29);
+    }
+}
+
+// A definition the card shows and this reading does not understand is the card's word: the directory is not
+// asked instead, and nothing is presented to try.
 TEST(Pkcs15UnblockAfterVerify, UnresolvedConditionIsUnsupported)
 {
     LoadedPlugin host;
     ASSERT_NE(host.plugin, nullptr);
-    auto state = measuredShapeBCard();
-    state.blockPin(kUserPinRef);
+    auto state = cardWithTheSignaturePinBlocked();
+    constexpr std::uint8_t noOr = 0xF3;
+    state.object(kSignatureDf, state.pin(kSignaturePinRef).acl.at(kUnblockCondition)).operation = noOr;
     auto rig = measuredRig("Unblock Reader (unresolved)", state);
-    ASSERT_EQ(rig.card->pin(kUserPinRef).acl.at(kUnblockCondition), 0x13);
 
-    const auto result = host.plugin->unblockPIN(*rig.session, kUserPinId, kUnblockingPinId, kUnblockingValue, kEmpty);
+    const auto result =
+        host.plugin->unblockPIN(*rig.session, kSignaturePinId, kUnblockingPinId, kUnblockingValue, kEmpty);
 
     EXPECT_EQ(result.outcome, PINResultOutcome::Unsupported);
     EXPECT_FALSE(result.retriesLeft.has_value());
@@ -1573,9 +1596,9 @@ TEST(Pkcs15UnblockAfterVerify, EntryFollowsTheListing)
     const NotOffered cases[] = {
         {"the unblocking code has no uses left", [](ScriptedSdoCard& card) { card.exhaustPukUses(); }},
         {"the PIN has no resets left", [](ScriptedSdoCard& card) { card.exhaustUnblocks(kSignaturePinRef); }},
-        {"nothing on the card defines what resets the PIN",
+        {"what resets the PIN is defined in a way that is not understood",
          [](ScriptedSdoCard& card) {
-             card.removeAuthState(kSignatureDf, card.pin(kSignaturePinRef).acl.at(kUnblockCondition));
+             card.object(kSignatureDf, card.pin(kSignaturePinRef).acl.at(kUnblockCondition)).operation = 0xF3;
          }},
     };
     for (const auto& notOffered : cases) {

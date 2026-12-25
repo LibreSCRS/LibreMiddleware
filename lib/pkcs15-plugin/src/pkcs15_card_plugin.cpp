@@ -701,13 +701,13 @@ struct CardPinStates
 // it lives in. A PIN read whole gets what the card says of it: its mode and
 // counters, and who may change and unblock it, from the two conditions of
 // its object resolved against the PINs that were read and the
-// authentication-state objects that define them. Those are looked for
-// together, after every PIN was read, and through @p memory, so each is
-// looked for once in a session. A PIN of which
-// only the control part was read gets its counters and nothing else, its
-// mode being unknown; a PIN that was not read gets nothing. No PIN is
-// presented, with or without a value, and the card access number gets no
-// command at all.
+// authentication-state objects that define them; where the card does not
+// say who unblocks it, the PIN its directory names. Those objects are looked
+// for together, after every PIN was read, and through @p memory, so each is
+// looked for once in a session. A PIN of which only the control part was
+// read gets its counters and nothing else, its mode being unknown; a PIN that
+// was not read gets nothing. No PIN is presented, with or without a value,
+// and the card access number gets no command at all.
 //
 // Each key is asked for its own object too, after the PINs. A key read as
 // deactivated has its activation condition resolved the same way and in the
@@ -849,7 +849,9 @@ CardPinStates cardPinStates(pkcs15::PKCS15Card& card, const pkcs15::PKCS15Profil
         }
         const auto change = resolve(object, LibreSCRS::pkcs15::kPinChangeCondition);
         const auto unblock = resolve(object, LibreSCRS::pkcs15::kPinUnblockCondition);
-        e.card = LibreSCRS::pkcs15::pinCardFacts(*readAt[i], read, readIds, change, unblock);
+        const auto named = LibreSCRS::Plugin::Internal::pinNamedByDirectory(i, states.evidence);
+        e.card = LibreSCRS::pkcs15::pinCardFacts(*readAt[i], read, readIds, change, unblock,
+                                                 named ? readAt[*named] : std::nullopt);
     }
 
     // Each key that waits for its PIN: which mode of that PIN activates it.
@@ -1527,7 +1529,7 @@ public:
         }
 
         // An unblock offered on such a row has no command here: the plugin
-        // sends one only where the card's own objects say who unblocks what.
+        // sends one only where it reads the state from the card's own objects.
         result.outcome = LibreSCRS::Plugin::PINResultOutcome::Unsupported;
         return result;
     }

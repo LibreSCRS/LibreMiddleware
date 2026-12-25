@@ -194,18 +194,18 @@ void print(const Claim& claim, const Reading& r)
 }
 
 // What the records of a card whose state the plugin read from the card say
-// about its unblock conditions. Who can recover a PIN is published there only
-// from a condition the card resolved, so a recovery that is not Unknown is a
-// resolved unblock condition; Unknown is either an unresolved one or one that
-// names nobody this software can present. The change condition leaves no such
-// trace: unresolved, the record carries the family's answer instead, and the
-// two cannot be told apart from outside the plugin.
+// about its unblock conditions. Who can recover a PIN is published there from a
+// condition the card resolved or, where the card does not define it, from the
+// PIN its directory names; the record does not tell the two apart. Unknown is
+// either neither or one that names nobody this software can present. The change
+// condition leaves no such trace: unresolved, the record carries the family's
+// answer instead, and the two cannot be told apart from outside the plugin.
 void printConditions(const Reading& r)
 {
     std::cout << "[card-state]   conditions: a resolved change condition is not visible in a record\n";
     for (const auto& p : r.pinsFirst) {
-        std::cout << "[card-state]   pin " << text(p.id)
-                  << " unblockCondition=" << (p.recovery != PinRecovery::Unknown ? "resolved" : "not-shown") << "\n";
+        std::cout << "[card-state]   pin " << text(p.id) << " unblockCondition="
+                  << (p.recovery != PinRecovery::Unknown ? "resolved-or-directory" : "not-shown") << "\n";
     }
 }
 
@@ -286,11 +286,11 @@ PinId unblockingPin()
 // PIN still holds the transport value: three tries of three, twenty unblocks,
 // the holder may leave the transport mode and change the value, and the
 // unblocking PIN resets its tries without setting a value. Its user PIN is in
-// use and may be changed; nothing on the card says who recovers it. Its
-// unblocking PIN is in use, five tries of five and thirty uses of thirty, is
-// not the holder's to change and is recovered by the issuer only. The key
-// under the signature PIN waits for its activation, which the plugin can
-// run; no other key waits.
+// use and may be changed; the unblocking PIN its directory names recovers it,
+// with a new value or without. Its unblocking PIN is in use, five tries of
+// five and thirty uses of thirty, is not the holder's to change and is
+// recovered by the issuer only. The key under the signature PIN waits for its
+// activation, which the plugin can run; no other key waits.
 Findings judgeTransportPinAndDeactivatedKey(const Reading& r)
 {
     Findings out;
@@ -342,8 +342,10 @@ Findings judgeTransportPinAndDeactivatedKey(const Reading& r)
         counter(p->id, "retriesLeft", p->retriesLeft, 3);
         counter(p->id, "retriesMax", p->retriesMax, 3);
         expect(p->canChange, p->id, "cannot be changed");
-        expect(!p->unblockable, p->id, "is unblockable");
-        recovery(*p, PinRecovery::Unknown);
+        expect(p->unblockable, p->id, "is not unblockable");
+        expect(p->unblockedBy == std::optional{unblockingPin()}, p->id, "is not unblocked by the global 93");
+        expect(p->unblockStyle == UnblockStyle::UnblockAndChange, p->id, "takes no new value in its unblock");
+        recovery(*p, PinRecovery::HolderViaPuk);
     }
 
     if (const PinStatusEntry* p = pinById(r.pinsFirst, unblockingPin()); p == nullptr) {
@@ -689,6 +691,10 @@ Reading transportCard()
 
     PinStatusEntry user = entry(userPin(), PinKind::UserPin, PinState::Operational, 3);
     user.canChange = true;
+    user.unblockable = true;
+    user.unblockedBy = unblockingPin();
+    user.unblockStyle = UnblockStyle::UnblockAndChange;
+    user.recovery = PinRecovery::HolderViaPuk;
 
     PinStatusEntry puk = entry(unblockingPin(), PinKind::Puk, PinState::Operational, 5);
     puk.usesLeft = 30;
@@ -943,8 +949,11 @@ TEST(CardStateJudge, UserAndUnblockingPinClaimsAreFound)
               std::string::npos);
     EXPECT_NE(with(1, [](PinStatusEntry& p) { p.retriesLeft = 1; }).find("retriesLeft is 1, not 3"), std::string::npos);
     EXPECT_NE(with(1, [](PinStatusEntry& p) { p.canChange = false; }).find("cannot be changed"), std::string::npos);
-    EXPECT_NE(with(1, [](PinStatusEntry& p) { p.unblockable = true; }).find("is unblockable"), std::string::npos);
-    EXPECT_NE(with(1, [](PinStatusEntry& p) { p.recovery = PinRecovery::HolderViaPuk; }).find("not Unknown"),
+    EXPECT_NE(with(1, [](PinStatusEntry& p) { p.unblockable = false; }).find("is not unblockable"), std::string::npos);
+    EXPECT_NE(with(1, [](PinStatusEntry& p) { p.unblockedBy.reset(); }).find("not unblocked by"), std::string::npos);
+    EXPECT_NE(with(1, [](PinStatusEntry& p) { p.unblockStyle = UnblockStyle::ResetOnly; }).find("no new value"),
+              std::string::npos);
+    EXPECT_NE(with(1, [](PinStatusEntry& p) { p.recovery = PinRecovery::Unknown; }).find("not HolderViaPuk"),
               std::string::npos);
 
     EXPECT_NE(with(2, [](PinStatusEntry& p) { p.state = PinState::Blocked; }).find("not Operational"),

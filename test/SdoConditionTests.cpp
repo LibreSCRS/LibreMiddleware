@@ -652,3 +652,47 @@ TEST(SdoFromSearch, OnlyTheOwnNumberAskedResolvesWithAnUnreadReference)
     // Nobody read grants it: unresolved as without any object, with no flag.
     expectUnresolved(resolveFromSearch(0x30, kSignatureDf, k.pins, &ownNumberOnly));
 }
+
+// The definition was not seen, for whatever reason, and nobody read grants the identifier: the card did not say
+// who satisfies the condition.
+TEST(SdoFromSearch, AnIdentifierWhoseDefinitionWasNotSeenIsUndefined)
+{
+    const Card k = card();
+    for (const auto kind : {Outcome::Kind::Absent, Outcome::Kind::OwnNumberOnly, Outcome::Kind::Unresolved}) {
+        SCOPED_TRACE(static_cast<int>(kind));
+        const auto o = outcome(kind);
+        const auto r = resolveFromSearch(0x30, kSignatureDf, k.pins, &o);
+        EXPECT_EQ(r.kind, ConditionKind::Unresolved);
+        EXPECT_TRUE(r.undefinedIdentifier);
+        EXPECT_TRUE(r.pins.empty());
+        EXPECT_FALSE(resolveFromSearch(0x22, kSignatureDf, k.pins, &o).undefinedIdentifier) << "a PIN grants it";
+        EXPECT_FALSE(resolveFromSearch(0x7E, kSignatureDf, k.pins, &o).undefinedIdentifier) << "no identifier";
+        EXPECT_FALSE(resolveFromSearch(0xFF, kSignatureDf, k.pins, &o).undefinedIdentifier);
+    }
+}
+
+TEST(SdoFromSearch, ADefinitionThatWasSeenOrNoOutcomeIsNotUndefined)
+{
+    const Card k = card();
+    EXPECT_FALSE(resolveFromSearch(0x30, kSignatureDf, k.pins, nullptr).undefinedIdentifier);
+    auto notUnderstood = anyOf(0x30, {0x03});
+    notUnderstood.operation = 0x0D;
+    const auto found = outcome(Outcome::Kind::Found, notUnderstood);
+    const auto r = resolveFromSearch(0x30, kSignatureDf, k.pins, &found);
+    EXPECT_EQ(r.kind, ConditionKind::Unresolved);
+    EXPECT_FALSE(r.undefinedIdentifier);
+    const auto foundWithoutObject = outcome(Outcome::Kind::Found);
+    EXPECT_FALSE(resolveFromSearch(0x30, kSignatureDf, k.pins, &foundWithoutObject).undefinedIdentifier);
+}
+
+TEST(SdoConditionScope, AConditionReachesItsOwnDfAndWithoutBit7TheOnesAbove)
+{
+    using LibreSCRS::pkcs15::conditionReaches;
+    const std::vector<std::uint8_t> otherDf = {0x50, 0x15};
+    EXPECT_TRUE(conditionReaches(0x29, kSignatureDf, kSignatureDf));
+    EXPECT_TRUE(conditionReaches(0xA9, kSignatureDf, kSignatureDf));
+    EXPECT_TRUE(conditionReaches(0x29, kSignatureDf, kMf));
+    EXPECT_FALSE(conditionReaches(0xA9, kSignatureDf, kMf));
+    EXPECT_FALSE(conditionReaches(0x29, kSignatureDf, otherDf));
+    EXPECT_FALSE(conditionReaches(0x13, kMf, kSignatureDf)) << "a DF below is not above";
+}

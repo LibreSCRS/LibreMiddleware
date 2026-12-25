@@ -1308,19 +1308,20 @@ TEST(ScriptedSdoCard, PinRecordedWithBit8ClearIsFound)
     EXPECT_EQ(send(card, verifyStatus(kPukRef)), 0x6A88);
 }
 
-TEST(ScriptedSdoCard, PinWithoutAnUnblockCountIsNeverUnblocked)
+// Measured: the user PIN carries no unblock count, and once blocked the
+// unblocking code gave it its tries back, with a new value too.
+TEST(ScriptedSdoCard, PinWithoutAnUnblockCountIsUnblocked)
 {
     auto card = measuredShapeBCard();
-    // The user PIN carries no unblock count; give it a condition the
-    // unblocking code meets, so only the count stands in the way.
-    card.setAcl(kMf, 0x06, {0x00, 0x13, 0x03, 0x00, 0x0C});
+    card.defineTheUserPinConditionUnseen();
     card.blockPin(kUserPinRef);
     enter(card, kMf);
     ASSERT_EQ(send(card, verify(kPukRef, kPuk)), 0x9000);
     ASSERT_FALSE(card.pin(kUserPinRef).unblocksLeft.has_value());
 
-    EXPECT_EQ(send(card, reset(0x03, kUserPinRef)), ScriptedSdoCard::kNoUnblockLeft);
-    EXPECT_EQ(card.pin(kUserPinRef).retriesLeft, 0);
+    EXPECT_EQ(send(card, reset(0x03, kUserPinRef)), 0x9000);
+    EXPECT_EQ(card.pin(kUserPinRef).retriesLeft, 3);
+    EXPECT_FALSE(card.pin(kUserPinRef).unblocksLeft.has_value());
 }
 
 TEST(ScriptedSdoCard, SelectByAnotherAidFindsNothingAndForgetsNothing)

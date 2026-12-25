@@ -1177,3 +1177,25 @@ TEST(CardStateDerivation, RealRowWithoutTheCardFlagKeepsTodaysEntry)
     EXPECT_EQ(transport.state, PinState::Transport);
     EXPECT_TRUE(transport.activatable);
 }
+
+TEST(PinNamedByDirectory, IsTheOneOtherEntryThatCarriesTheId)
+{
+    using LibreSCRS::Plugin::Internal::pinNamedByDirectory;
+    const auto entry = [](std::vector<std::uint8_t> own, std::vector<std::uint8_t> protecting) {
+        PinEvidence e;
+        e.ownId = std::move(own);
+        e.protectingAuthId = std::move(protecting);
+        return e;
+    };
+    const std::vector<PinEvidence> card = {entry({0x06}, {0x03}), entry({0x22}, {0x03}), entry({0x03}, {})};
+    EXPECT_EQ(pinNamedByDirectory(0, card), std::optional<std::size_t>{2});
+    EXPECT_EQ(pinNamedByDirectory(1, card), std::optional<std::size_t>{2});
+    EXPECT_FALSE(pinNamedByDirectory(2, card).has_value()) << "names none";
+    EXPECT_FALSE(pinNamedByDirectory(3, card).has_value()) << "no such entry";
+
+    EXPECT_FALSE(pinNamedByDirectory(0, {entry({0x06}, {0x04}), entry({0x03}, {})}).has_value());
+    EXPECT_FALSE(pinNamedByDirectory(0, {entry({0x06}, {}), entry({}, {})}).has_value()) << "an empty id is no name";
+    EXPECT_FALSE(pinNamedByDirectory(0, {entry({0x03}, {0x03}), entry({0x06}, {})}).has_value()) << "itself";
+    EXPECT_FALSE(pinNamedByDirectory(0, {entry({0x06}, {0x03}), entry({0x03}, {}), entry({0x03}, {})}).has_value());
+    EXPECT_FALSE(pinNamedByDirectory(0, {entry({0x03}, {0x03}), entry({0x03}, {})}).has_value());
+}

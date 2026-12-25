@@ -44,7 +44,7 @@ std::optional<std::size_t> asLength(std::optional<int> length) noexcept
 /// The entry of a PIN whose state the plugin reads from the card; @p out
 /// carries id, label and kind. Two rules: change and leaving transport mode
 /// lose the row's offer only on the card's proof, unblock and recovery gain
-/// one only on the card's proof.
+/// one only from the card's facts.
 PinStatusEntry deriveFromCardState(const PinEvidence& e, PinStatusEntry out, const FamilyQuirks& quirks)
 {
     const bool familyTransport = quirks.supportsTransportPin && out.kind == PinKind::SignPin;
@@ -128,6 +128,21 @@ void resolveAuthIdChains(std::vector<PinEvidence>& evidence)
             break;
         }
     }
+}
+
+std::optional<std::size_t> pinNamedByDirectory(std::size_t target, const std::vector<PinEvidence>& evidence) noexcept
+{
+    if (target >= evidence.size() || evidence[target].protectingAuthId.empty())
+        return std::nullopt;
+    std::optional<std::size_t> named;
+    for (std::size_t i = 0; i < evidence.size(); ++i) {
+        if (evidence[i].ownId != evidence[target].protectingAuthId)
+            continue;
+        if (named.has_value())
+            return std::nullopt;
+        named = i;
+    }
+    return named == target ? std::nullopt : named;
 }
 
 PinStatusEntry derivePinStatus(const PinEvidence& e, const std::vector<PinEvidence>& allEvidence,

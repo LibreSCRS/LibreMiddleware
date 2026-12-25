@@ -126,6 +126,14 @@ struct PinEvidence
 ///        left unresolved.
 void resolveAuthIdChains(std::vector<PinEvidence>& evidence);
 
+/// @brief Which entry the directory names as the one that unblocks the PIN
+///        at @p target of @p evidence: the one whose @ref PinEvidence::ownId
+///        equals the target's @ref PinEvidence::protectingAuthId. Empty when
+///        the target names none, when no entry or more than one carries that
+///        id, and when the one that does is the target itself.
+[[nodiscard]] std::optional<std::size_t> pinNamedByDirectory(std::size_t target,
+                                                             const std::vector<PinEvidence>& evidence) noexcept;
+
 /// @brief Derives kind/state/capabilities for one credential.
 ///
 /// Precedence: quirks → evidence → conservative defaults. @p allEvidence
@@ -138,7 +146,9 @@ void resolveAuthIdChains(std::vector<PinEvidence>& evidence);
 /// the card instead. Kind is derived as always. State, counters and lengths
 /// are the card's. Change and leaving transport mode keep the row's offer
 /// unless the card proves it wrong; unblock and recovery are offered only on
-/// the card's proof, never from the directory's chain or the row. A PIN
+/// the facts of @ref PinEvidence::card, never from the row or the chain
+/// alone: whether those facts may take the unblocking PIN the directory
+/// names is decided where they are made. A PIN
 /// whose objects were not read derives as without the flag, except that it
 /// is not called operational and gets no unblock offer, recovery or guidance;
 /// the counters its evidence carries are published.

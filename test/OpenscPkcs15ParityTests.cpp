@@ -411,9 +411,8 @@ TEST(OpenscPkcs15Parity, ARefusalInADfLeavesItsQuestionsOpen)
 // The state the signature PIN's unblock asks for is held under the number
 // its change asks for. The pkcs15 plugin finds it there. The opensc plugin
 // never asks for the number of a change, and under 29 the card holds nothing:
-// it offers no unblock and the recovery is not known. Everything else is the
-// same.
-TEST(OpenscPkcs15Parity, AStateHeldUnderTheNumberOfAChangeIsNotFound)
+// it takes the unblocking code the directory names. Both offer the same.
+TEST(OpenscPkcs15Parity, AStateHeldUnderTheNumberOfAChangeIsOfferedAlike)
 {
     BothPlugins host;
     ASSERT_NE(host.opensc, nullptr);
@@ -421,14 +420,10 @@ TEST(OpenscPkcs15Parity, AStateHeldUnderTheNumberOfAChangeIsNotFound)
     const auto opensc = throughOpensc(host, state, {});
     EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x2C), 0U) << "the number of a change was asked for";
     EXPECT_EQ(controlQueriesOf(opensc.sentForPins, 0x29), 1U);
-    EXPECT_FALSE(pinOf(opensc, kScenarioSignaturePin).unblockable);
+    EXPECT_TRUE(pinOf(opensc, kScenarioSignaturePin).unblockable);
     const auto pkcs15 = throughPkcs15(host, state, {});
     EXPECT_TRUE(pinOf(pkcs15, kScenarioSignaturePin).unblockable);
-    expectTheSamePins(opensc, pkcs15,
-                      {{kScenarioSignaturePin, PinField::Unblockable},
-                       {kScenarioSignaturePin, PinField::UnblockedBy},
-                       {kScenarioSignaturePin, PinField::UnblockStyle},
-                       {kScenarioSignaturePin, PinField::Recovery}});
+    expectTheSamePins(opensc, pkcs15);
     expectTheSameKeys(opensc, pkcs15);
 }
 

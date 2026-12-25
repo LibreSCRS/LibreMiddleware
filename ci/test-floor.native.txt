@@ -72,7 +72,7 @@ OpenScBridgeTests 28
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
 OpenscChangePinSelectorTests 17
-OpenscChannelLifecycleTests 264
+OpenscChannelLifecycleTests 265
 OpenscFirstListingBudgetTests 1
 OpenscKeyPairingTests 31
 OpenscPinLifecycleTests 25
@@ -87,14 +87,14 @@ ParsedCertificateExpectedTests 3
 ParsedCertificateTests 29
 PdfFontTests 15
 PdfParserTests 34
-PinCardFactsTests 44
-PinFamilyQuirksTests 9
+PinCardFactsTests 50
+PinFamilyQuirksTests 10
 PinGuardTests 6
-PinLifecycleDerivationTests 57
+PinLifecycleDerivationTests 58
 PinLifecycleFieldsTests 4
 PinLifecycleVirtualsTests 6
 PivAidPatchTest 1
-Pkcs15CardCommandTests 88
+Pkcs15CardCommandTests 89
 Pkcs15CardStateTests 106
 Pkcs15ChangePinSelectorTests 7
 Pkcs15EcdsaSignatureTests 16
@@ -122,7 +122,7 @@ RsEidCoreTests 70
 RsEidDriverTests 43
 RsEidPluginTests 13
 ScriptedSdoCardTests 63
-SdoConditionTests 42
+SdoConditionTests 45
 SecretParameterConceptTests 1
 SecretWipeOnFreeTests 12
 SecureWipeTests 2

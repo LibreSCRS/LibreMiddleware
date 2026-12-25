@@ -69,6 +69,27 @@ bool hasOtherPin(const ResolvedCondition& unblock, std::size_t target) noexcept
     return std::ranges::any_of(unblock.pins, [&](const ResolvedCondition::Grant& g) { return g.pin != target; });
 }
 
+/// The PIN the directory names, for an unblock condition the card did not say who satisfies: another PIN than
+/// @p target that was read, living where the condition can admit it.
+std::optional<std::size_t> directoryPin(std::optional<std::size_t> named, std::size_t target,
+                                        std::span<const SdoObject> pins) noexcept
+{
+    const SdoObject& object = pins[target];
+    if (!named.has_value() || *named == target || *named >= pins.size() || object.acl.size() <= kPinUnblockCondition ||
+        !conditionReaches(object.acl[kPinUnblockCondition], object.df, pins[*named].df))
+        return std::nullopt;
+    return named;
+}
+
+/// Whether the card said of neither condition of @p object who satisfies it, and both are the same byte: who
+/// satisfies the one then satisfies the other.
+bool sameUndefinedCondition(const SdoObject& object, const ResolvedCondition& change,
+                            const ResolvedCondition& unblock) noexcept
+{
+    return change.undefinedIdentifier && unblock.undefinedIdentifier && object.acl.size() > kPinUnblockCondition &&
+           object.acl[kPinChangeCondition] == object.acl[kPinUnblockCondition];
+}
+
 /// Whether @p unblocker can be presented right now to unblock @p target.
 bool presentable(const SdoObject& unblocker, const SdoObject& target) noexcept
 {
@@ -86,7 +107,7 @@ bool presentable(const SdoObject& unblocker, const SdoObject& target) noexcept
 
 PinCardFacts pinCardFacts(std::size_t target, std::span<const SdoObject> pins,
                           std::span<const LibreSCRS::Plugin::PinId> ids, const ResolvedCondition& change,
-                          const ResolvedCondition& unblock)
+                          const ResolvedCondition& unblock, std::optional<std::size_t> namedByDirectory)
 {
     PinCardFacts facts;
     if (target >= pins.size())
@@ -111,10 +132,11 @@ PinCardFacts pinCardFacts(std::size_t target, std::span<const SdoObject> pins,
         facts.recovery = PinRecovery::IssuerProcess;
         return facts;
     }
-    if (unblock.kind != ConditionKind::Resolved)
+    if (unblock.kind != ConditionKind::Resolved && !unblock.undefinedIdentifier)
         return facts;
 
-    const std::optional<std::size_t> other = onlyOtherPin(unblock, target);
+    const std::optional<std::size_t> other =
+        unblock.undefinedIdentifier ? directoryPin(namedByDirectory, target, pins) : onlyOtherPin(unblock, target);
     if (!other.has_value()) {
         // No holder PIN at all, nothing unread, and an authentication that is not a PIN: the issuer's.
         if (!unblock.unreadReference && !hasOtherPin(unblock, target) && unblock.otherAuthentication)
@@ -127,7 +149,8 @@ PinCardFacts pinCardFacts(std::size_t target, std::span<const SdoObject> pins,
     facts.unblockedBy = ids[*other];
     facts.recovery = PinRecovery::HolderViaPuk;
     const bool mayAlsoChange = change.kind == ConditionKind::Always ||
-                               (change.kind == ConditionKind::Resolved && grants(change, *other, false));
+                               (change.kind == ConditionKind::Resolved && grants(change, *other, false)) ||
+                               sameUndefinedCondition(object, change, unblock);
     facts.unblockStyle = mayAlsoChange ? UnblockStyle::UnblockAndChange : UnblockStyle::ResetOnly;
     return facts;
 }

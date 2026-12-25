@@ -160,7 +160,17 @@ plugin publishes as `PinStatusEntry` depends on the card:
   (`Transport` included), the counters (`retriesLeft`, `retriesMax`,
   `usesLeft`, `usesMax`, `unblocksLeft`) and the lengths; the object's access
   conditions give `canChange`, `activatable`, `unblockable`, `unblockedBy`,
-  `unblockStyle` and `recovery`. A key's own object gives
+  `unblockStyle` and `recovery`. Where no object the plugin was shown defines
+  what an unblock condition names, and no PIN that was read grants it, the PIN
+  the directory record names (its `authId`) is offered instead, if that other
+  record alone in the directory carries the identifier, the condition can
+  reach the DF its PIN lives in, and that PIN was read and can be presented.
+  The unblock then takes a new value too when the change needs no PIN, when it
+  is granted to the unblocking PIN, or when the change condition is the same
+  undefined one; otherwise it only gives the tries back. A condition the card
+  does define is never overruled by the directory. This rule holds for this
+  generation alone: on every other card, one without an unblocking PIN
+  included, nothing is offered from it. A key's own object gives
   `KeyData::activationPending` (the key is deactivated) and, with its access
   conditions, `KeyData::activatable`. A PIN's and a key's own object is read
   again on each call; `maxLength` is never above `storedLength`. The objects
@@ -171,34 +181,38 @@ plugin publishes as `PinStatusEntry` depends on the card:
   Only the answer "referenced data not found" counts as the absence of an
   object: an object the card refuses to show, or an answer that does not read
   as an object, leaves what depends on it unknown (`PinState::Unknown`,
-  `false`, no counter). The PIN operations on such a card present the PIN in
-  a command of its own, then change, reset or activate in the same DF with
-  nothing selected in between; `activateSigningKey` answers `Ok` when the key
-  reads back as active. A PIN whose own object the call could not read whole
-  is not presented: `changePIN` and `activateTransportPin` answer
-  `PluginError` without `retriesLeft`. In these operations a value is filled
-  up to `storedLength` only where `needsPadding` is set; signing presents the
-  PIN as on every other card. A session under secure messaging is not read
-  this way.
+  `false`, no counter). The one exception is the unblock above: a definition
+  the card refused, or the budget cut short, is one the plugin was not shown,
+  so the PIN the directory names is offered there too. The PIN operations on
+  such a card present the PIN in a command of its own, then change, reset or
+  activate in the same DF with nothing selected in between;
+  `activateSigningKey` answers `Ok` when the key reads back as active. A PIN
+  whose own object the call could not read whole is not presented: `changePIN`
+  and `activateTransportPin` answer `PluginError` without `retriesLeft`. In
+  these operations a value is filled up to `storedLength` only where
+  `needsPadding` is set; signing presents the PIN as on every other card. A
+  session under secure messaging is not read this way.
 - **The same card through the OpenSC card plugin.** The plugin reads the same
   objects through its OpenSC driver (`sc_get_data()`):
   every PIN in its own DF, then the key of a PIN in transport mode, then the
   number the unblock condition of a PIN or the activation condition of a key
   names, asked once in the DF of the object that names it, with no search
-  past it. The number of a change condition is not asked for, nor one a PIN
-  that was read grants directly. What this does not prove is not offered: a
-  change granted only to another PIN keeps the family's answer. An unblock is
-  offered with the one other PIN that was read and satisfies its condition,
-  also where the condition names an alternative that was not read: any one of
-  them is enough. `readKeys` reads the PIN of a key that waits for its
-  activation, and offers the activation when the card grants it to that PIN
-  in normal mode; as through the PKCS#15 plugin, the step runs
-  only while the PIN is operational. Each step -- `changePIN`, `activateTransportPin`,
-  `unblockPIN`, `activateSigningKey` -- reads the state afresh and runs only
-  when that reading offers it (`Unsupported` otherwise). A value outside the
-  lengths the card takes is refused before any command (`InvalidPin`), by the
-  same rule as through the PKCS#15 plugin; for a PIN whose record asks for
-  padding the directory is read first, so that refusal follows that read.
+  past it; a number that turns out to be undefined there falls to the PIN the
+  directory names, by the rule above. The number of a change condition is not
+  asked for, nor one a PIN that was read grants directly. What this does not
+  prove is not offered: a change granted only to another PIN keeps the
+  family's answer. An unblock is offered with the one other PIN that was read
+  and satisfies its condition, also where the condition names an alternative
+  that was not read: any one of them is enough. `readKeys` reads the PIN of a
+  key that waits for its activation, and offers the activation when the card
+  grants it to that PIN in normal mode; as through the PKCS#15 plugin, the
+  step runs only while the PIN is operational. Each step -- `changePIN`,
+  `activateTransportPin`, `unblockPIN`, `activateSigningKey` -- reads the
+  state afresh and runs only when that reading offers it (`Unsupported`
+  otherwise). A value outside the lengths the card takes is refused before any
+  command (`InvalidPin`), by the same rule as through the PKCS#15 plugin; for
+  a PIN whose record asks for padding the directory is read first, so that
+  refusal follows that read.
   Under one card lock each step
   reads the directory first where the record asks for padding, selects the
   DF, for the activation reads the key's control part (it must still wait

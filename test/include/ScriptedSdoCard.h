@@ -318,6 +318,21 @@ struct ScriptedSdoCard : ScriptedPkcs15Card
                                hex(df));
     }
 
+    /// The user PIN's condition, met by that PIN and by the unblocking code. Measured: the card takes the change
+    /// after the one and the reset, with a new value too, after the other. What defines the identifier it never
+    /// shows; that it is this one of the closed objects of the root is chosen here.
+    void defineTheUserPinConditionUnseen()
+    {
+        Object& hidden = object(kMf, 0x05);
+        hidden.kind = Kind::AuthState;
+        hidden.type = {0x10, 0x43};
+        hidden.authId = 0x13;
+        hidden.operation = 0x0C;
+        hidden.crts = {{0xA4, 0x08, 0x00, 0x06}, {0xA4, 0x08, 0x00, 0x03}};
+        hidden.acl = {0xFF, 0x00, 0xFF, 0x00, 0xFF};
+        hidden.closed = true;
+    }
+
     void closeObject(std::uint16_t df, std::uint8_t orf)
     {
         object(df, orf).closed = true;
@@ -811,7 +826,7 @@ private:
             return status(0x6982);
         if (cmd.p1 == 0x02 && !satisfied(conditionAt(pin.acl, 1), found->df))
             return status(kChangeRightMissing);
-        if (pin.unblocksLeft.value_or(0) == 0) // no count at all: no unblock was ever allowed
+        if (pin.unblocksLeft == 0) // no count at all does not limit: measured on the user PIN, which carries none
             return status(kNoUnblockLeft);
         if (cmd.p1 == 0x02 && !lengthFits(pin, cmd.data.size()))
             return status(kValueLengthRefused);
@@ -819,8 +834,7 @@ private:
         if (cmd.p1 == 0x02)
             pin.value = cmd.data;
         // Measured: a reset of a PIN whose tries are all left spends no
-        // unblock. Not measured: that a reset which gives tries back spends
-        // one; kept as the card's documented count until it is.
+        // unblock, and one that gives tries back spends one.
         const bool givesTriesBack = pin.retriesLeft != pin.retriesMax;
         pin.retriesLeft = pin.retriesMax;
         if (givesTriesBack && pin.unblocksLeft.has_value())

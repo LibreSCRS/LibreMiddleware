@@ -30,7 +30,17 @@ struct ResolvedCondition
     /// satisfies the condition, and "nobody else does" must not be concluded from it. Always false unless `kind`
     /// is `Resolved`.
     bool unreadReference = false;
+    /// The object defining the identifier the condition names was not seen, and no PIN that was read grants the
+    /// identifier (@ref resolveFromSearch): the card did not say who satisfies the condition. False for a
+    /// definition that was seen and not understood. Always false unless `kind` is `Unresolved`.
+    bool undefinedIdentifier = false;
 };
+
+/// Whether a PIN living in @p pinDf is one @p condition of an object in @p objectDf can admit: in @p objectDf
+/// itself or, without bit 7 of @p condition, in a DF above it. Says nothing of the identifier. DFs have the form
+/// of SdoObject::df.
+[[nodiscard]] bool conditionReaches(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
+                                    std::span<const std::uint8_t> pinDf);
 
 /// Which holder PINs satisfy @p condition for an object living in @p objectDf. @p pins are the PIN objects read
 /// (with their usage part where it was read); @p authStates the authentication-state objects found for it.
@@ -96,7 +106,9 @@ inline constexpr std::size_t kKeyActivationCondition = 11;
 /// did not come to an end, or did not run, says nothing of the card and leaves the condition `Unresolved`: only a
 /// search that asked everywhere may be read as "no object defines it". `OwnNumberOnly` resolves with none, as
 /// far as the PINs grant directly, and a `Resolved` result then carries `unreadReference`: the rest of the DF was
-/// not asked, so another authentication may satisfy the condition too. Sends nothing.
+/// not asked, so another authentication may satisfy the condition too. An `Unresolved` result carries
+/// `undefinedIdentifier` when there is an outcome, whatever it is, in which the definition was not seen, and no PIN
+/// read grants the identifier. Sends nothing.
 [[nodiscard]] ResolvedCondition resolveFromSearch(std::uint8_t condition, std::span<const std::uint8_t> objectDf,
                                                   std::span<const ::pkcs15::SdoObject> pins,
                                                   const ::pkcs15::SdoSearchOutcome* outcome);

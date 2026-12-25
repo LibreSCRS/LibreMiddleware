@@ -1483,9 +1483,12 @@ TEST(Pkcs15CardState, MeasuredCardResolvesItsFamily)
     EXPECT_EQ(user->retriesMax, 3);
     EXPECT_TRUE(user->canChange);
     EXPECT_FALSE(user->activatable);
-    EXPECT_FALSE(user->unblockable);
-    EXPECT_FALSE(user->unblockedBy.has_value());
-    EXPECT_EQ(user->recovery, PinRecovery::Unknown);
+    // Its condition the card does not define; the directory names the unblocking code, and both of its conditions
+    // are the same one.
+    EXPECT_TRUE(user->unblockable);
+    EXPECT_EQ(user->unblockedBy, kUnblockingPinId);
+    EXPECT_EQ(user->unblockStyle, LibreSCRS::Plugin::UnblockStyle::UnblockAndChange);
+    EXPECT_EQ(user->recovery, PinRecovery::HolderViaPuk);
     EXPECT_EQ(user->minLength, 6u);
     EXPECT_EQ(user->maxLength, 6u);
 
@@ -1539,10 +1542,10 @@ TEST(Pkcs15CardState, MeasuredCardOffersUnblock)
     EXPECT_EQ(*sign->unblockedBy, (PinId{0x93, PinScope::Global, {}}));
     EXPECT_EQ(sign->unblockStyle, LibreSCRS::Plugin::UnblockStyle::ResetOnly);
     EXPECT_EQ(sign->recovery, PinRecovery::HolderViaPuk);
-    // The PIN it names is one the list publishes, and no other PIN gets the offer.
+    // The PIN it names is one the list publishes. Only the user PIN gets an offer besides.
     EXPECT_NE(entryOf(entries, *sign->unblockedBy), nullptr);
     for (const auto& entry : entries) {
-        if (entry.id == kSignaturePinId)
+        if (entry.id == kSignaturePinId || entry.id == kUserPinId)
             continue;
         EXPECT_FALSE(entry.unblockable) << entry.label;
         EXPECT_FALSE(entry.unblockedBy.has_value()) << entry.label;
@@ -1932,7 +1935,8 @@ TEST(Pkcs15CardState, SearchThatDidNotFinishLeavesTheConditionUnresolved)
     const auto* user = entryOf(entries, kUserPinId);
     ASSERT_NE(user, nullptr);
     EXPECT_TRUE(user->canChange);
-    EXPECT_FALSE(user->unblockable);
+    EXPECT_TRUE(user->unblockable) << "the directory names who unblocks it, however the search ended";
+    EXPECT_EQ(sign->unblockStyle, LibreSCRS::Plugin::UnblockStyle::ResetOnly);
 
     // The session does not search again: the time is spent for as long as it lives.
     const std::size_t mark = rig.card->log.size();
@@ -3248,7 +3252,7 @@ TEST(Pkcs15KeyState, SignAfterConfirmationByACallWithoutTheTableBuildsItAgain)
     *refusing = false;
     std::size_t mark = rig.card->log.size();
     const auto unblock =
-        host.plugin->unblockPIN(*rig.session, kUserPinId, kUnblockingPinId, kUnblockingValue, kOtherValue);
+        host.plugin->unblockPIN(*rig.session, kSignaturePinId, kUnblockingPinId, kUnblockingValue, kOtherValue);
     EXPECT_EQ(unblock.outcome, PINResultOutcome::Unsupported);
     EXPECT_EQ(readBinaryCount(rig.card->log, mark), 0u) << "the call that confirmed the family read the table's files";
     ASSERT_TRUE(host.plugin->depositPin(*rig.session, kSignaturePinId, kSignaturePinValue));

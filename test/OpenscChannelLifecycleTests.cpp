@@ -7401,6 +7401,25 @@ TEST(OpenscSecondSuiteSteps, AnUnblockIsVerifyOfTheUnblockingCodeThenReset)
     }
 }
 
+// The user PIN lives in the root and so does the code: the root, VERIFY of the
+// code, RESET RETRY COUNTER with the new value alone, and the clearing.
+TEST(OpenscSecondSuiteSteps, AnUnblockOfTheUserPinSetsTheNewValue)
+{
+    auto state = LibreSCRS::TestSupport::measuredShapeBCard();
+    state.defineTheUserPinConditionUnseen();
+    state.setRetries(0x86, 0);
+    ClaimedSecondSuiteCard card("StepsUnblockUserPinReader", std::move(state));
+    ASSERT_TRUE(card.claimed);
+    const std::size_t from = card.script.log.size();
+    const PINResult result =
+        card.h.plugin->unblockPIN(*card.session, LibreSCRS::TestSupport::kScenarioUserPin,
+                                  LibreSCRS::TestSupport::kScenarioUnblockingCode, unblockingCode(), kNewUserPin);
+    EXPECT_EQ(result.outcome, PINResultOutcome::Ok);
+    EXPECT_EQ(stepAround(card.script.log, from, 1, 3), (Steps{"00A4000C 02 3F00", "00200093 0A 38363432303937353331",
+                                                              "002C0286 06 313335373930", kSelectPkcs15Application}));
+    EXPECT_EQ(card.script.card.pin(0x86).value, bytesOf(kNewUserPin.view()));
+}
+
 // The card does not find the unblocking code (6A88 to its VERIFY): no verdict
 // on the code, no tries reported, and no reset sent.
 TEST(OpenscSecondSuiteSteps, AnUnblockingCodeTheCardDoesNotFindIsNoVerdict)
@@ -9189,8 +9208,10 @@ TEST(OpenscBothInterfaces, TheCardInUseIsListedAsItStands)
         EXPECT_EQ(user->state, LibreSCRS::Plugin::PinState::Operational);
         EXPECT_EQ(user->retriesLeft, 3);
         EXPECT_TRUE(user->canChange);
-        EXPECT_FALSE(user->unblockable);
-        EXPECT_EQ(user->recovery, LibreSCRS::Plugin::PinRecovery::Unknown);
+        EXPECT_TRUE(user->unblockable);
+        EXPECT_EQ(user->unblockedBy, kScenarioUnblockingCode);
+        EXPECT_EQ(user->unblockStyle, LibreSCRS::Plugin::UnblockStyle::UnblockAndChange);
+        EXPECT_EQ(user->recovery, LibreSCRS::Plugin::PinRecovery::HolderViaPuk);
         EXPECT_EQ(signature->state, LibreSCRS::Plugin::PinState::Operational);
         EXPECT_EQ(signature->retriesLeft, 3);
         EXPECT_EQ(signature->unblocksLeft, 20);
@@ -9247,6 +9268,45 @@ TEST(OpenscBothInterfaces, TheStepsAreTheSame)
         EXPECT_EQ(card.script().card.pin(0x93).usesLeft, 23);
         return result;
     });
+    auto userBlocked = secondSuiteCardInUse();
+    userBlocked.defineTheUserPinConditionUnseen();
+    userBlocked.setRetries(0x86, 0);
+    expectTheSameStep("unblock of the user PIN with a new value", userBlocked, PINResultOutcome::Ok, [](CardOn& card) {
+        const std::size_t from = card.log().size();
+        const auto result = card.plugin().unblockPIN(card.session(), kScenarioUserPin, kScenarioUnblockingCode,
+                                                     unblockingCode(), kNewUserPin);
+        EXPECT_EQ(countOfInstruction(card.log(), from, 0x20), 1U);
+        EXPECT_EQ(countOfInstruction(card.log(), from, 0x2C), 1U);
+        EXPECT_EQ(card.script().card.pin(0x86).retriesLeft, 3);
+        EXPECT_EQ(card.script().card.pin(0x86).value, bytesOf(kNewUserPin.view()));
+        EXPECT_EQ(card.script().card.pin(0x93).usesLeft, 23);
+        return result;
+    });
+    expectTheSameStep("unblock of the user PIN that keeps its value", userBlocked, PINResultOutcome::Ok,
+                      [](CardOn& card) {
+                          const auto result = card.plugin().unblockPIN(card.session(), kScenarioUserPin,
+                                                                       kScenarioUnblockingCode, unblockingCode(), {});
+                          EXPECT_EQ(card.script().card.pin(0x86).retriesLeft, 3);
+                          EXPECT_EQ(card.script().card.pin(0x86).value, bytesOf(userPinValue().view()));
+                          return result;
+                      });
+    expectTheSameStep(
+        "unblock of the user PIN with a wrong code", userBlocked, PINResultOutcome::InvalidPin, [](CardOn& card) {
+            const auto result = card.plugin().unblockPIN(card.session(), kScenarioUserPin, kScenarioUnblockingCode,
+                                                         LibreSCRS::Secure::String{"0000000000"}, kNewUserPin);
+            EXPECT_EQ(result.retriesLeft, 4);
+            EXPECT_EQ(countOfInstruction(card.log(), 0, 0x2C), 0U);
+            return result;
+        });
+    auto codeSpent = userBlocked;
+    codeSpent.exhaustPukUses();
+    expectTheSameStep("unblock of the user PIN by a code with no uses left", codeSpent, PINResultOutcome::Unsupported,
+                      [](CardOn& card) {
+                          const auto result = card.plugin().unblockPIN(
+                              card.session(), kScenarioUserPin, kScenarioUnblockingCode, unblockingCode(), kNewUserPin);
+                          EXPECT_EQ(countOfInstruction(card.log(), 0, 0x20), 0U);
+                          return result;
+                      });
     expectTheSameStep("activation of the key", cardWaitingForItsActivation(), PINResultOutcome::Ok, [](CardOn& card) {
         return card.plugin().activateSigningKey(card.session(), card.keyUnder(0x46), kSignaturePinInUse);
     });
@@ -9644,8 +9704,9 @@ TEST(OpenscBothInterfaces, AListingIsRepeatedOnce)
 
 // A card that does not hold the state a condition names answers the question
 // for it in plain. The listing is then made once more, without the questions
-// and under what the session has left, and is whole; the condition stays
-// open. A step ends in an error and presents nothing.
+// and under what the session has left, and is whole; the unblocks are the
+// directory's, as they would be with the answer. A step ends in an error and
+// presents nothing.
 TEST(OpenscBothInterfaces, AListingThatLosesItsChannelIsMadeOnceMoreWithoutTheQuestions)
 {
     auto state = secondSuiteCardInUse();
@@ -9658,6 +9719,12 @@ TEST(OpenscBothInterfaces, AListingThatLosesItsChannelIsMadeOnceMoreWithoutTheQu
         ASSERT_EQ(pins.size(), 3U);
         for (const auto& pin : pins)
             EXPECT_TRUE(pin.retriesLeft.has_value()) << pin.label;
+        const auto styleOf = [&](const LibreSCRS::Plugin::PinId& id) {
+            const auto* pin = listedUnder(pins, id);
+            return pin != nullptr && pin->unblockable ? pin->unblockStyle : LibreSCRS::Plugin::UnblockStyle::Unknown;
+        };
+        EXPECT_EQ(styleOf(LibreSCRS::TestSupport::kScenarioUserPin), LibreSCRS::Plugin::UnblockStyle::UnblockAndChange);
+        EXPECT_EQ(styleOf(LibreSCRS::TestSupport::kScenarioSignaturePin), LibreSCRS::Plugin::UnblockStyle::ResetOnly);
         EXPECT_FALSE(card.session->activatedProtocol().has_value());
         EXPECT_EQ(queriesFor(card.script.log, 0x29), 1U);
     }

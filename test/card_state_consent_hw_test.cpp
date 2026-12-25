@@ -21,7 +21,7 @@
 // |                                | reference                           |                                    |
 // | change-user-pin-and-back       | changePIN, twice                    | Pkcs15ChangeAfterVerify.*          |
 // | reset-signature-pin-counter    | unblockPIN                          | Pkcs15UnblockAfterVerify.*         |
-// | unblock-user-pin               | unblockPIN; SKIPs until the PIN     | Pkcs15UnblockAfterVerify.*         |
+// | unblock-user-pin               | unblockPIN; SKIPs unless the PIN    | Pkcs15UnblockAfterVerify.*         |
 // |                                | list says the user PIN is           |                                    |
 // |                                | unblockable                         |                                    |
 // | activate-signature-pin-and-key | activateTransportPin, then          | Pkcs15TransportThenKey.*           |
@@ -1326,9 +1326,8 @@ TEST_F(CardStateConsentHw, ResetSignaturePinCounter)
         expectCounters(before, after, spends);
 }
 
-// The unblocking code unblocks the user PIN. Until the PIN list offers that,
-// the step SKIPs: on the card these steps were written for the user PIN's
-// unblock condition does not resolve, and nothing is presented on a guess.
+// The unblocking code unblocks the user PIN and sets a new value. Where the
+// PIN list does not offer that, the step SKIPs and nothing is presented.
 TEST_F(CardStateConsentHw, UnblockUserPin)
 {
     consentGate(kStepUnblockUserPin, kNeedsUnblockingCode | kNeedsNewValue);

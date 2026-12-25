@@ -64,7 +64,8 @@ Notable user-visible changes per release. Format follows
     `unblockable`, `unblockedBy`, `unblockStyle` and `recovery` follow the
     card's access conditions: `activatable` is a PIN read in transport mode
     that the card lets the holder replace, and an unblock is offered only
-    where the card shows a PIN of the holder that grants it.
+    where the card shows a PIN of the holder that grants it, or, where it does
+    not define what grants it, where its directory names that PIN.
   - `KeyData::activationPending` is set for the first time: `true` for a key
     the card reports as deactivated. `KeyData::activatable` is `true` when
     the card declares that the key's PIN may activate it. `false` in either
@@ -164,6 +165,11 @@ Notable user-visible changes per release. Format follows
   - An unblock whose condition accepts the PUK is offered also where the
     condition names an alternative that is not read, through both plugins.
     Before, a signature PIN out of transport mode was listed without it.
+  - A user PIN whose unblock condition names something the card does not show
+    is offered to the PUK its directory record names, through both plugins,
+    and the unblock takes a new value. Before, a holder who blocked that PIN
+    was offered no way back. A condition the card does define still decides
+    alone, and no other card family is affected.
   - A signature or a key agreement with a key behind a PIN is sent only with
     that PIN deposited for it, on both interfaces, as through the PKCS#15
     plugin.
@@ -180,8 +186,10 @@ Notable user-visible changes per release. Format follows
   real card with an earlier version of the driver; as they are sent now they
   have run against a scripted card only. So have the fallback to short reads,
   an unblock carried out through the generic PKCS#15 plugin, and a
-  first-generation card with the shared ATR. Over PACE a blocked signature PIN
-  was unblocked with the PUK, and signed with its old value.
+  first-generation card with the shared ATR. On a real card, on both
+  interfaces, a blocked signature PIN was unblocked with the PUK and signed
+  with its old value, and a blocked user PIN was unblocked with the PUK and a
+  new value, and signed with it.
   For every other card the plugin is unchanged: a scripted characterization
   of those rows holds the commands the plugin sends and the records it
   publishes as they were before this change, apart from the repeated

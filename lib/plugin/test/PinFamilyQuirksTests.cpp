@@ -123,6 +123,18 @@ TEST(PinFamilyQuirks, PaceFamiliesFlagUsesPace)
     }
 }
 
+// What the card's own objects and its directory say about an unblock is asked
+// of one family alone: every other card keeps its row's answer.
+TEST(PinFamilyQuirks, OnlyTheSecondAppletSuiteReadsItsStateFromTheCard)
+{
+    for (auto id : {FamilyId::CurrentLkCardEdge, FamilyId::AppletSuiteGen1, FamilyId::Piv, FamilyId::AetPosta}) {
+        const auto* q = findFamilyQuirks(id);
+        ASSERT_NE(q, nullptr);
+        EXPECT_FALSE(q->stateFromCard) << static_cast<int>(id);
+    }
+    EXPECT_TRUE(findFamilyQuirks(FamilyId::AppletSuiteGen2)->stateFromCard);
+}
+
 TEST(PinFamilyQuirks, AppletSuiteGenerationsCarryIsoExecutionDefaults)
 {
     // Row-level command forms. Transport change and key activation keep the
