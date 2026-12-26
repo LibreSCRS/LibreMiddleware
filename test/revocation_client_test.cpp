@@ -664,15 +664,21 @@ TEST(RevocationClient, XmlSignatureWithALargeCrlTakesASecondSigner)
 // document that needs it may not declare entities or nest deeper than 256.
 TEST(RevocationClient, XmlWithALongTextNodeMayNotCarryADoctypeOrNestDeep)
 {
-    const auto signs = [](const std::string& xml) {
+    const auto sign = [](const std::string& xml) {
         test::SoftSigningKey key(test::validSignerKey());
-        return XAdESModule{}
-            .sign({xml.begin(), xml.end()}, "a.xml", key, SignatureLevel::B_B, SignaturePackaging::Enveloped, {})
-            .success;
+        return XAdESModule{}.sign({xml.begin(), xml.end()}, "a.xml", key, SignatureLevel::B_B,
+                                  SignaturePackaging::Enveloped, {});
     };
+    const auto signs = [&sign](const std::string& xml) { return sign(xml).success; };
     const std::string doctype = "<!DOCTYPE a [<!ENTITY e \"x\">]>";
-    const std::string longNode = "<a>" + std::string(11 * 1000 * 1000, 'x') + "</a>";
-    EXPECT_TRUE(signs(longNode));
+    // The reference splits the text; libxml2 before 2.13 can take a longer text
+    // in one piece without applying the limit.
+    const std::string text = std::string(6 * 1000 * 1000, 'x') + "&amp;" + std::string(6 * 1000 * 1000, 'y');
+    const std::string longNode = "<a>" + text + "</a>";
+    const auto whole = sign(longNode);
+    ASSERT_TRUE(whole.success) << whole.errorMessage;
+    EXPECT_TRUE(std::string(whole.signedDocument.begin(), whole.signedDocument.end()).find(text) != std::string::npos)
+        << "the signed document lost a part of its text";
     EXPECT_FALSE(signs(doctype + longNode));
     EXPECT_TRUE(signs(doctype + "<a>x</a>"));
     const auto nested = [&longNode](int depth) {

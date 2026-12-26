@@ -9,7 +9,6 @@
 
 #include <libxml/c14n.h>
 #include <libxml/parser.h>
-#include <libxml/parserInternals.h> // XML_MAX_TEXT_LENGTH
 #include <libxml/tree.h>
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
@@ -364,8 +363,8 @@ std::vector<uint8_t> serializeDoc(xmlDocPtr doc);
 // Parse @p data; null when it is not well-formed. A signature can carry a CRL
 // longer than the text node libxml2 allows by default. The option that allows
 // it lifts the entity expansion and nesting limits as well, so it is used only
-// for a document that needs it, and that document may not have a DOCTYPE or
-// nest deeper than the default 256.
+// after a read with the limits has failed, and then the document may not have a
+// DOCTYPE or nest deeper than the default 256.
 XmlDocPtr parseXml(std::span<const uint8_t> data)
 {
     constexpr int kSafeXmlOptions = XML_PARSE_NONET | XML_PARSE_NOCDATA;
@@ -373,12 +372,25 @@ XmlDocPtr parseXml(std::span<const uint8_t> data)
         return nullptr;
     const auto* text = reinterpret_cast<const char*>(data.data());
     const int length = static_cast<int>(data.size());
-    if (length <= XML_MAX_TEXT_LENGTH)
-        return XmlDocPtr(xmlReadMemory(text, length, nullptr, nullptr, kSafeXmlOptions));
-    if (XmlDocPtr doc{xmlReadMemory(text, length, nullptr, nullptr, kSafeXmlOptions | XML_PARSE_NOERROR)})
-        return doc;
+    using ParserPtr = std::unique_ptr<xmlParserCtxt, decltype(&xmlFreeParserCtxt)>;
+    {
+        const ParserPtr parser(xmlNewParserCtxt(), &xmlFreeParserCtxt);
+        if (!parser)
+            return nullptr;
+        XmlDocPtr doc(
+            xmlCtxtReadMemory(parser.get(), text, length, nullptr, nullptr, kSafeXmlOptions | XML_PARSE_NOERROR));
+        // Before 2.13 libxml2 can cut the document at a text node over the limit
+        // and still call it well-formed; that it stopped building it is what
+        // tells. Not tied to the headers: the library at run time can be older.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        const bool stopped = parser->disableSAX != 0;
+#pragma GCC diagnostic pop
+        if (doc && !stopped)
+            return doc;
+    }
 
-    std::unique_ptr<xmlParserCtxt, decltype(&xmlFreeParserCtxt)> parser(xmlNewParserCtxt(), &xmlFreeParserCtxt);
+    const ParserPtr parser(xmlNewParserCtxt(), &xmlFreeParserCtxt);
     if (!parser)
         return nullptr;
     // Called at the DOCTYPE, before any declaration in it is read.

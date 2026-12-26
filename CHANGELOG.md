@@ -1056,6 +1056,10 @@ Notable user-visible changes per release. Format follows
 - **An XML signature with a large CRL takes a second signer.** The document was
   refused as malformed, because the CRL is longer than the text node the parser
   allows by default.
+- **An XML document with a very long text is signed whole.** With libxml2 older
+  than 2.13, a text over 10 MB could be cut short without an error, for example
+  when it has an escaped character or a letter outside ASCII, and the signature
+  was made over what was left.
 - **A Trusted List is read only where its signature covers it.** The parser
   looked for providers and pointers anywhere in the document, including inside
   the signature element, whose object content an enveloped signature does not
