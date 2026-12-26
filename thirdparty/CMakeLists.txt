@@ -240,13 +240,12 @@ set(OPENSC_INCLUDE_SRC   ${OPENSC_SOURCE_DIR}/src)
 
 # The vendored OpenSC is the project's branch over an upstream commit. The
 # branch adds the driver for the second applet suite (card-srbeid2 and its
-# PKCS#15 emulation), a card control to activate a key, and two PACE helpers in
-# sm-eac; the CardEdge driver and the PIV support come from upstream. Nothing
-# is patched at build time. The stamp-invalidation guard below tracks, by
-# mtime, the files listed there: every file of the branch that is compiled
-# into libopensc.a, and the CardEdge driver. A submodule bump or an edit
-# re-links libopensc.a only when it changes one of those files; a bump that
-# moves other upstream sources needs a clean build tree.
+# PKCS#15 emulation) and a card control to activate a key; the CardEdge driver
+# and the PIV support come from upstream. Nothing is patched at build time. The
+# stamp-invalidation guard below tracks, by mtime, the files listed there: every
+# file of the branch that is compiled into libopensc.a, and the CardEdge driver.
+# A submodule bump or an edit re-links libopensc.a only when it changes one of
+# those files; a bump that moves other upstream sources needs a clean build tree.
 set(_opensc_any_patch_applied FALSE)
 
 # ExternalProject_Add tracks step completion via stamp files. Once
@@ -277,9 +276,7 @@ set(_opensc_vendored_sources
     ${OPENSC_SOURCE_DIR}/src/libopensc/cards.h
     ${OPENSC_SOURCE_DIR}/src/libopensc/ctx.c
     ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-syn.c
-    ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-syn.h
-    ${OPENSC_SOURCE_DIR}/src/sm/sm-eac.c
-    ${OPENSC_SOURCE_DIR}/src/sm/sm-eac.h)
+    ${OPENSC_SOURCE_DIR}/src/libopensc/pkcs15-syn.h)
 
 # The build is guarded against its own build stamp: a stale archive would
 # hide an edit to the driver.

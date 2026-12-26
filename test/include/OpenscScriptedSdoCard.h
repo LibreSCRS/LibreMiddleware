@@ -44,15 +44,14 @@ struct OpenscScriptedSdoCard
         return bytes;
     }
 
-    /// The application directory file, which the driver reads to find the
-    /// application and the scripted card does not carry.
+    /// The application directory file, which the driver reads on the contact
+    /// interface to confirm the card and the scripted card does not carry.
     static constexpr std::uint16_t kEfDir = 0x2F00;
     /// The token information file of the application.
     static constexpr std::uint16_t kEfTokenInfo = 0x5032;
 
-    /// @p state with the two things OpenSC does not bind a card without, and
-    /// the scripted card leaves out because the PKCS#15 layer of this project
-    /// does not ask for them:
+    /// @p state with two things OpenSC reads, and the scripted card leaves out
+    /// because the PKCS#15 layer of this project does not ask for them:
     ///  - the application directory in the root: one entry, naming the card's
     ///    application by its AID and by its path from the root;
     ///  - the token flags in the token information file, with no flag set.
@@ -77,9 +76,9 @@ struct OpenscScriptedSdoCard
     }
 
     /// The card on its contact interface, whose answer to reset the first
-    /// generation shares: EF.DIR lists the applet template beside the
-    /// application, the two marks the driver of the second suite confirms the
-    /// card by there.
+    /// generation shares: EF.DIR lists the application and the applet
+    /// template, by which the driver of the second suite confirms the card
+    /// there.
     static OpenscScriptedSdoCard onContact(ScriptedSdoCard state = measuredShapeBCard())
     {
         OpenscScriptedSdoCard contact{std::move(state)};

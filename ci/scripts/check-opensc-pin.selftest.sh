@@ -48,7 +48,7 @@ export GIT_AUTHOR_NAME=s GIT_AUTHOR_EMAIL=s@e GIT_COMMITTER_NAME=s GIT_COMMITTER
 delta='src/libopensc/Makefile.am
 src/libopensc/card-srbeid2.c
 src/libopensc/pkcs15-srbeid2.c
-src/sm/sm-eac.h'
+src/libopensc/pkcs15-syn.h'
 
 # The files the bound branch differs from upstream by: the set the gate ships
 # with. A fixture layer of exactly these files passes on the shipped set alone.
@@ -67,8 +67,6 @@ src/libopensc/ctx.c
 src/libopensc/pkcs15-srbeid2.c
 src/libopensc/pkcs15-syn.c
 src/libopensc/pkcs15-syn.h
-src/sm/sm-eac.c
-src/sm/sm-eac.h
 src/tests/unittests/Makefile.am
 src/tests/unittests/srbeid2-driver.c'
 
@@ -80,13 +78,12 @@ fatal() { echo "FATAL: $*" >&2; exit 2; }
 # touch one upstream file more. Sets `base` to the upstream commit.
 tree() {
     local dir="$1" mode="${2:-}" arg="${3:-}" p
-    mkdir -p "$dir/src/libopensc" "$dir/src/sm" || fatal "cannot create $dir"
+    mkdir -p "$dir/src/libopensc" || fatal "cannot create $dir"
     git -c init.defaultBranch=main init -q "$dir" || fatal "git init failed in $dir"
     printf 'upstream\n' > "$dir/configure.ac"
     printf 'upstream\n' > "$dir/src/libopensc/Makefile.am"
     printf 'upstream\n' > "$dir/src/libopensc/ctx.c"
     printf 'upstream\n' > "$dir/src/libopensc/card-edo.c"
-    printf 'upstream\n' > "$dir/src/sm/sm-eac.h"
     printf '*.o\nMakefile.in\n' > "$dir/.gitignore"
     git -C "$dir" add -A && git -C "$dir" commit -q -m upstream || fatal "upstream commit failed in $dir"
     base="$(git -C "$dir" rev-parse HEAD)" || fatal "no upstream commit in $dir"
@@ -163,11 +160,11 @@ verdict() {
 layer="$shipped_delta" tree "$work/case_1"
 pinned "case_1 the shipped layer on a clean tree passes" 0 "" "" "$work/case_1"
 
-# case_1a -- the shipped layer without the PACE helpers of the driver, which
-# the driver cannot be linked without.
-layer="$shipped_delta" tree "$work/case_1a" without src/sm/sm-eac.c
-pinned "case_1a a layer without src/sm/sm-eac.c is reported" 1 \
-    "(b) src/sm/sm-eac.c is an expected file" red "$work/case_1a"
+# case_1a -- the shipped layer without the card control the driver implements,
+# which it cannot be compiled without.
+layer="$shipped_delta" tree "$work/case_1a" without src/libopensc/cardctl.h
+pinned "case_1a a layer without src/libopensc/cardctl.h is reported" 1 \
+    "(b) src/libopensc/cardctl.h is an expected file" red "$work/case_1a"
 
 # case_1b -- the shipped layer without the unit test of the driver.
 layer="$shipped_delta" tree "$work/case_1b" without src/tests/unittests/srbeid2-driver.c
@@ -185,9 +182,9 @@ run "case_3 a file more than the expected set is reported" 1 \
     "(b) src/libopensc/card-edo.c" red "$work/case_3"
 
 # case_4 -- the layer leaves an expected file as upstream has it.
-tree "$work/case_4" without src/sm/sm-eac.h
+tree "$work/case_4" without src/libopensc/pkcs15-syn.h
 run "case_4 a file less than the expected set is reported" 1 \
-    "(b) src/sm/sm-eac.h" red "$work/case_4"
+    "(b) src/libopensc/pkcs15-syn.h" red "$work/case_4"
 
 # case_5 -- a tracked source file edited after checkout: what is compiled is
 # not what is bound.

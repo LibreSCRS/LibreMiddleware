@@ -566,15 +566,14 @@ Notable user-visible changes per release. Format follows
 
 - **The bundled OpenSC is built from the project's OpenSC branch, on a newer
   upstream commit, and carries the driver for the second applet suite.** The
-  branch is upstream OpenSC plus three commits:
+  branch is upstream OpenSC plus two commits:
   - a card control that activates a key delivered deactivated;
-  - two PACE helpers;
   - the `srbeid2` driver, which reads PIN and key state from the card's own
     objects without presenting a PIN. On its contact interface, whose ATR
     cards of the first generation share, it takes the card when EF.DIR lists
-    both the PKCS#15 application under its four-byte path and the applet
-    template of the suite. A first-generation card goes on to its own driver
-    as before; the one ATR both generations share costs it two commands more.
+    the applet template of the suite and the card selects the PKCS#15
+    application. A first-generation card goes on to its own driver as before;
+    the one ATR both generations share costs it one command more.
 
   Everything else the project uses from OpenSC is upstream. With the newer
   upstream commit a PIV key whose certificate does not allow key encipherment

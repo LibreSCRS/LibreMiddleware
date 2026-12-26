@@ -4805,17 +4805,16 @@ std::string statusText(const APDUResponse& answer)
 // the plugin publishes for it.
 //
 // The first generation shares this ATR, so the driver of the second suite
-// lists it as one to confirm: it selects the application and reads EF.DIR,
-// and takes the card when EF.DIR lists both the application under its
-// four-byte path and the applet template of the suite. Those are the commands
-// its initialisation sends anyway; it does not send them a second time. The
-// card is bound, and the plugin claims it and lists its certificates.
+// lists it as one to confirm: it reads EF.DIR and takes the card when that
+// lists the applet template of the suite and the card then selects the
+// application. The card is bound, and the plugin claims it and lists its
+// certificates.
 TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecognizedByContent)
 {
     using Sent = std::vector<std::string>;
     const std::string selectApplication = "00A4040C 0C A000000063504B43532D3135";
-    // SELECT of the application, SELECT of EF.DIR by its path from the root, READ BINARY of all of it.
-    const Sent recognition{selectApplication, "00A40800 02 2F00 00", "00B00000 25"};
+    // SELECT of EF.DIR by its path from the root, READ BINARY of all of it, SELECT of the application.
+    const Sent recognition{"00A40800 02 2F00 00", "00B00000 25", selectApplication};
 
     // Connected and bound directly, each answer of the card beside its command.
     {
@@ -4851,13 +4850,10 @@ TEST(OpenscSecondSuiteCard, TheContactAnswerToResetIsRecognizedByContent)
         EXPECT_TRUE(card.claim(kBarePlatformAtr));
 
         // The plugin's own SELECT of the application, the recognition as
-        // above without its own SELECT of the same application -- answered
-        // from the one just before it, in the probe's transaction -- then
-        // the binding: TokenInfo (5032), the ODF (5031) and the two
-        // directory files the ODF names.
-        ASSERT_EQ(recognition.front(), selectApplication) << "rig: the recognition starts with the same selection";
+        // above, then the binding: TokenInfo (5032), the ODF (5031) and the
+        // two directory files the ODF names.
         Sent claim{selectApplication};
-        claim.insert(claim.end(), recognition.begin() + 1, recognition.end());
+        claim.insert(claim.end(), recognition.begin(), recognition.end());
         claim.insert(claim.end(), {"00A4080C 02 5015", "00A40800 04 50155032 00", "00B00000 18",
                                    "00A40800 04 50155031 00", "00B00000 18", "00A40800 04 50154408 00", "00B00000 CF",
                                    "00A40800 04 50154400 00", "00B00000 4C"});
@@ -4946,15 +4942,13 @@ const std::map<std::string_view, std::string_view>& firstGenerationConnectTraces
 // driver's table, against what it sent before the second suite's driver
 // learned the contact interface. Every ATR but one is sent exactly that. The
 // bare platform ATR, which the contact interface of the second suite shares,
-// is sent two commands first: the second suite's driver selects the
-// application and asks for EF.DIR, which the card does not have, and lets the
-// card go. A run with LIBRESCRS_RECORD_GOLDEN=<dir> writes
-// <dir>/opensc_gen1_connect_trace.inc instead of comparing, and fails:
-// recording is never a passing run.
+// is sent one command first: the second suite's driver asks for EF.DIR, which
+// the card does not have, and lets the card go. A run with
+// LIBRESCRS_RECORD_GOLDEN=<dir> writes <dir>/opensc_gen1_connect_trace.inc
+// instead of comparing, and fails: recording is never a passing run.
 TEST(OpenscGen1Recognition, ConnectingSendsWhatItDid)
 {
-    const std::string confirmation = "  00 A4 04 0C 0C A0 00 00 00 63 50 4B 43 53 2D 31 35 -> 9000\n"
-                                     "  00 A4 08 00 02 2F 00 00 -> 6A82\n";
+    const std::string confirmation = "  00 A4 08 00 02 2F 00 00 -> 6A82\n";
     std::string recording;
     for (const std::string_view atrText : kFirstGenerationAtrs) {
         SCOPED_TRACE(std::string{atrText});
@@ -5011,27 +5005,26 @@ OneMarkOnly connectWithOneMarkOnly(OpenscScriptedSdoCard::EfDirListing listing)
 
 } // namespace
 
-// One of the two marks is not the card of the second suite: its driver
-// selects the application and reads EF.DIR, declines, and the card goes on to
-// the driver of the first generation, whose own SELECT follows. What the
-// declining driver read from EF.DIR is freed; the leak check of the sanitizer
-// build holds that.
+// The application alone is not the card of the second suite: its driver reads
+// EF.DIR, declines, and the card goes on to the driver of the first
+// generation, whose own SELECT follows. What the declining driver read from
+// EF.DIR is freed; the leak check of the sanitizer build holds that.
 TEST(OpenscSecondSuiteRecognition, TheApplicationAloneIsNotEnough)
 {
     const auto result = connectWithOneMarkOnly(OpenscScriptedSdoCard::EfDirListing::Pkcs15Application);
     EXPECT_EQ(result.driver, "srbeid");
-    // SELECT of the application, SELECT and READ BINARY of EF.DIR, then the
-    // first-generation driver's own SELECT.
-    EXPECT_EQ(result.sent, (std::vector<std::string>{kSelectPkcs15Application, "00A40800 02 2F00 00", "00B00000 16",
-                                                     kSelectPkcs15Application}));
+    // SELECT and READ BINARY of EF.DIR, then the first-generation driver's
+    // own SELECT.
+    EXPECT_EQ(result.sent, (std::vector<std::string>{"00A40800 02 2F00 00", "00B00000 16", kSelectPkcs15Application}));
 }
 
-TEST(OpenscSecondSuiteRecognition, TheAppletTemplateAloneIsNotEnough)
+// The applet template is the mark only the second suite has. That the card
+// holds the application is shown by selecting it, not by its entry in EF.DIR.
+TEST(OpenscSecondSuiteRecognition, TheAppletTemplateIsConfirmedByTheSelection)
 {
     const auto result = connectWithOneMarkOnly(OpenscScriptedSdoCard::EfDirListing::AppletTemplate);
-    EXPECT_EQ(result.driver, "srbeid");
-    EXPECT_EQ(result.sent, (std::vector<std::string>{kSelectPkcs15Application, "00A40800 02 2F00 00", "00B00000 0F",
-                                                     kSelectPkcs15Application}));
+    EXPECT_EQ(result.driver, "srbeid2");
+    EXPECT_EQ(result.sent, (std::vector<std::string>{"00A40800 02 2F00 00", "00B00000 0F", kSelectPkcs15Application}));
 }
 
 // ── an inactive PIN, and the state of a key ─────────────────────────────────
@@ -8102,15 +8095,19 @@ namespace {
 /// The card of cardWithAPaddedSignaturePin with its signature PIN in the
 /// application's DF, bound with an application that names its AID. OpenSC
 /// gives a local PIN without a path in its record that AID alone as its path
-/// (pkcs15-pin.c); the scripted card has no EF.DIR to name it, and the
-/// directory is read at the bind, so both are written here as OpenSC would
-/// have written them.
+/// (pkcs15-pin.c). The driver of the second suite has the application found by
+/// its default path, not through EF.DIR, so no application record comes from
+/// the bind: the record and the path are written here as OpenSC writes them
+/// for a card it finds through EF.DIR. OpenSC frees the record with the card.
 struct BoundWithAnApplicationAid : BoundSecondSuiteCard
 {
     BoundWithAnApplicationAid() : BoundSecondSuiteCard(cardWithAPaddedSignaturePin(0xFF, true), false)
     {
         bind();
-        if (bindRc != SC_SUCCESS || s->p15card == nullptr || s->p15card->app == nullptr)
+        if (bindRc != SC_SUCCESS || s->p15card == nullptr || s->p15card->app != nullptr)
+            return;
+        s->p15card->app = static_cast<sc_app_info_t*>(std::calloc(1, sizeof(sc_app_info_t)));
+        if (s->p15card->app == nullptr)
             return;
         sources = LibreSCRS::OpenSc::keyTableSourcesOf(s->p15card);
         // Listed first: the certificates are read by their paths before the application names an AID.

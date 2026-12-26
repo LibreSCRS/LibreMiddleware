@@ -57,28 +57,27 @@ git add thirdparty/curl-source
 **Source:** https://github.com/LibreSCRS/OpenSC, branch `feature/srbeid2-opensc-driver` —
 the project's OpenSC branch.
 **Upstream base:** `ae7eee0fc` (https://github.com/OpenSC/OpenSC, `master`). The pinned tree
-is that commit plus three commits, and nothing else tells it apart from upstream:
+is that commit plus two commits, and nothing else tells it apart from upstream:
   - `SC_CARDCTL_ACTIVATE_KEY` in `src/libopensc/cardctl.h`: a card control that activates a
     private key delivered deactivated;
-  - two PACE helpers in `src/sm/sm-eac.c` — read the configured card access number, and
-    establish PACE with it;
   - the driver for the second applet suite of the eID card (`card-srbeid2.c`,
     `pkcs15-srbeid2.c`), with a unit test over a fake reader and its entry in the
     documentation of `opensc.conf`. It confirms the card on the contact interface, whose ATR
-    first-generation cards share, by the applications EF.DIR lists. `sc_get_data()` reads the
-    control or usage part of a security data object in the current DF. A PIN change goes out
-    as VERIFY followed by CHANGE REFERENCE DATA with only the new value, an unblock as VERIFY
-    of the unblocking PIN followed by RESET RETRY COUNTER. A key is activated only while it
-    reads as deactivated, and must read as activated afterwards. The driver does not fall
-    back from a refused extended read; the bridge of the OpenSC card plugin does.
+    first-generation cards share, by the applet template EF.DIR lists and by selecting the
+    PKCS#15 application. `sc_get_data()` reads the control or usage part of a security data
+    object in the current DF. A PIN change goes out as VERIFY followed by CHANGE REFERENCE
+    DATA with only the new value, an unblock as VERIFY of the unblocking PIN followed by
+    RESET RETRY COUNTER. A key is activated only while it reads as deactivated, and must read
+    as activated afterwards. The driver does not fall back from a refused extended read; the
+    bridge of the OpenSC card plugin does.
 Everything else the project uses from OpenSC is upstream: the CardEdge driver
 (`card-srbeid.c` / `pkcs15-srbeid.c`), its RSA-2048 raw signing and decryption, and the
 PIV support in `card-piv.c`.
-**Pinned commit:** `5c283786b` (`0.27.1-672-g5c283786b`).
+**Pinned commit:** `f4298135d` (`0.27.1-671-gf4298135d`).
 **License:** LGPL-2.1
-**Vendored on:** 2026-12-24 (the pin moved to a newer upstream commit and to the driver that
-reads the data objects through `sc_get_data()`). The pin moved from upstream `master` to the
-project's branch on 2026-12-18; upstream was tracked directly from 2026-06-29 until then.
+**Vendored on:** 2026-12-26 (the driver was reduced; the upstream base did not move). The pin
+moved from upstream `master` to the project's branch on 2026-12-18; upstream was tracked
+directly from 2026-06-29 until then.
 
 Why vendored: avoid a runtime dependency on the host OpenSC version; pin to a known
 commit so the OpenSC card plugin reads the same cards irrespective of the host

@@ -33,8 +33,6 @@ src/libopensc/ctx.c
 src/libopensc/pkcs15-srbeid2.c
 src/libopensc/pkcs15-syn.c
 src/libopensc/pkcs15-syn.h
-src/sm/sm-eac.c
-src/sm/sm-eac.h
 src/tests/unittests/Makefile.am
 src/tests/unittests/srbeid2-driver.c'
 DRIVER_FILES=(src/libopensc/card-srbeid2.c src/libopensc/pkcs15-srbeid2.c)
