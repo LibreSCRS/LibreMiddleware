@@ -257,17 +257,17 @@ std::pair<LibreSCRS::Plugin::Internal::FamilyId, bool> resolveFamilyId(const pkc
     return {LibreSCRS::Plugin::Internal::FamilyId::Unknown, false};
 }
 
-/// @brief True when @p path points into @p family's signature (QSCD) DF —
-///        prefix comparison against the family's signature-DF path.
-bool inFamilySignatureDf(LibreSCRS::Plugin::Internal::FamilyId family, const std::vector<std::uint8_t>& path)
+/// @brief What the card layer's @p answer says to the caller: the tries left
+///        when the card gave them, and a refusal that leaves none as a blocked
+///        PIN, whichever status word said so.
+LibreSCRS::Plugin::PINResult resultOf(const pkcs15::PinResult& answer)
 {
-    if (family == LibreSCRS::Plugin::Internal::FamilyId::AppletSuiteGen1 ||
-        family == LibreSCRS::Plugin::Internal::FamilyId::AppletSuiteGen2) {
-        static constexpr std::array<std::uint8_t, 4> kAppletSuiteSignatureDf{0x3F, 0x00, 0x0D, 0xF5};
-        return path.size() >= kAppletSuiteSignatureDf.size() &&
-               std::equal(kAppletSuiteSignatureDf.begin(), kAppletSuiteSignatureDf.end(), path.begin());
-    }
-    return false;
+    LibreSCRS::Plugin::PINResult result;
+    if (answer.retriesLeft >= 0)
+        result.retriesLeft = answer.retriesLeft;
+    result.blocked = pkcs15::refusalBlocksPin(answer);
+    result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, answer.success);
+    return result;
 }
 
 // The path of the application this plugin works in, 3F00 first. Never empty.
@@ -384,7 +384,7 @@ LibreSCRS::Plugin::Internal::PinEvidence buildPinEvidence(const pkcs15::PinInfo&
     e.id = id;
     e.ownId = pinInfo.id;
     e.localScope = pinInfo.local;
-    e.inQscdDf = inFamilySignatureDf(family, pinInfo.path);
+    e.inQscdDf = LibreSCRS::Plugin::Internal::inFamilySignatureDf(family, pinInfo.path);
     e.soPinFlag = pinInfo.soPin;
     e.unblockingPinFlag = pinInfo.unblockingPin;
     e.unblockDisabledFlag = pinInfo.unblockDisabled;
@@ -1435,12 +1435,7 @@ public:
             return result;
         }
 
-        auto r = card.changePIN(*pinInfo, oldPin.view(), newPin.view());
-        if (r.retriesLeft >= 0)
-            result.retriesLeft = r.retriesLeft;
-        result.blocked = r.blocked;
-        result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, r.success);
-        return result;
+        return resultOf(card.changePIN(*pinInfo, oldPin.view(), newPin.view()));
     }
 
     /// @brief Unblocks a PIN with the PIN that unblocks it.
@@ -1614,10 +1609,7 @@ public:
             // Tries are those of the unblocking PIN. A reset the card
             // refused after accepting it carries none: that refusal is not
             // a verdict on any PIN.
-            if (r.retriesLeft >= 0)
-                result.retriesLeft = r.retriesLeft;
-            result.blocked = r.blocked;
-            result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, r.success);
+            result = resultOf(r);
         } catch (const std::invalid_argument&) {
             // The card layer refused the request before it sent anything --
             // a record declares a padding it does not describe. Nothing was
@@ -1779,10 +1771,7 @@ public:
                 // Tries are those of the value presented. A change the card
                 // refused after accepting it carries none: that refusal is
                 // not a verdict on the value.
-                if (r.retriesLeft >= 0)
-                    result.retriesLeft = r.retriesLeft;
-                result.blocked = r.blocked;
-                result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, r.success);
+                result = resultOf(r);
             } catch (const std::invalid_argument&) {
                 // The card layer refused the request before it sent
                 // anything -- the PIN's record declares a padding it does
@@ -1800,10 +1789,7 @@ public:
             // current||new — no separate VERIFY, so no intervening
             // verified state can leak.
             auto r = card.changeReferenceData(pinInfo, apdu.oldData, apdu.newData, apdu.p1);
-            if (r.retriesLeft >= 0)
-                result.retriesLeft = r.retriesLeft;
-            result.blocked = r.blocked;
-            result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, r.success);
+            result = resultOf(r);
         }
 
         // secStateClear: best-effort cleanup, per quirks.secStateClear.
@@ -1954,10 +1940,7 @@ public:
                 result.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;
             } else if (r->retriesLeft >= 0 || r->blocked) {
                 // The card refused the PIN: the tries are the PIN's.
-                if (r->retriesLeft >= 0)
-                    result.retriesLeft = r->retriesLeft;
-                result.blocked = r->blocked;
-                result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, false);
+                result = resultOf(*r);
             } else {
                 // The card accepted the PIN and the key is not active.
                 result.outcome = LibreSCRS::Plugin::PINResultOutcome::KeyActivationFailed;
@@ -2083,10 +2066,7 @@ public:
         }
         auto vr = card.verifyPIN(*signPinInfo, signPin.view());
         if (!vr.success) {
-            if (vr.retriesLeft >= 0)
-                result.retriesLeft = vr.retriesLeft; // attributed to the SIGN PIN
-            result.blocked = vr.blocked;
-            result.outcome = LibreSCRS::Plugin::classifyPinOutcome(result, false);
+            result = resultOf(vr); // the tries of the SIGN PIN
             return result;
         }
 

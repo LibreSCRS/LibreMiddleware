@@ -937,6 +937,28 @@ Notable user-visible changes per release. Format follows
 
 ### Fixed
 
+- **A change, an unblock or an activation refused with no tries left reports
+  the PIN as blocked.** Some cards answer the wrong value that spends the last try with
+  `63C0`, others with `6983`. `changePIN`, `unblockPIN`, `activateTransportPin`
+  and `activateSigningKey` reported the first as a wrong PIN, so a client
+  offered another try; they now report `Blocked` for both.
+
+- **The OpenSC plugin lists the signature PIN as one.** On cards that keep it
+  in a directory of its own it was listed as a user PIN, and leaving transport
+  mode was not offered for it unless the card itself said who may change it.
+  Both plugins now take the directory from the same place.
+
+- **A key whose directory record leaves its length out signs with PKCS#1
+  v1.5.** The padding was made for a length of zero and the call failed before
+  the card was asked. 2048 bits are now assumed, as for PSS.
+
+- **A data group a travel document lists and does not give is named in the
+  log**, with the reason. The read went on without a word about it. DG3 and DG4
+  are left out: they are never open to this reader.
+
+- **Certificates already read are given again without a command to the card**
+  under a secure channel too, through the OpenSC plugin.
+
 - **A command with neither data nor an expected length reaches the card under
   secure messaging.** Its MAC was computed over one padding block too many, so
   the card answered `6988` and ended the channel. An unblock with the PUK that
@@ -1694,6 +1716,10 @@ records their departure, and the SONAME moved with it.
   which would otherwise have been dead the moment the setter went.
 
 ### Security
+
+- **A protected answer without the card's status is refused.** Under secure
+  messaging the status travels in a data object of its own; an answer with a
+  valid MAC but without that object was handed on with the status `0000`.
 
 - **Fewer copies of a PIN or a key are left in freed memory.** Each of the
   following used to hand a copy back to the heap unwiped and now wipes it

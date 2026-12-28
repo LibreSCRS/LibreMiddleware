@@ -531,7 +531,7 @@ void expectAsRecordedWithoutARead(const std::vector<PinStatusEntry>& entries)
     };
     const Recorded recorded[] = {
         {"User PIN", kUserPin, PinKind::UserPin, 2, 3, false, 4, 10},
-        {"Signature PIN", kSignPin, PinKind::UserPin, std::nullopt, 3, false, 6, 10},
+        {"Signature PIN", kSignPin, PinKind::SignPin, std::nullopt, 3, false, 6, 10},
         {"PUK", kPuk, PinKind::Puk, 5, 5, false, 8, 8},
     };
     for (std::size_t i = 0; i < 3; ++i) {
@@ -563,9 +563,8 @@ void expectAsRecordedWithoutARead(const std::vector<PinStatusEntry>& entries)
 } // namespace
 
 // What the card said is the record: the state and the counters are the
-// answer's, not the directory's. A PIN in transport mode is listed as such
-// and offers neither a change nor leaving that mode through this plugin: the
-// commands for them are not the library's.
+// answer's, not the directory's. A signature PIN in transport mode is listed
+// as such, and offers a change and leaving that mode.
 TEST(OpenscCardState, ReadStateBecomesTheRecord)
 {
     ThreePinCard card;
@@ -592,10 +591,11 @@ TEST(OpenscCardState, ReadStateBecomesTheRecord)
     EXPECT_EQ(entries[1].retriesLeft, 3);
     EXPECT_EQ(entries[1].retriesMax, 3);
     // A read without the PIN's object proves nothing of its conditions: the
-    // change is the row's offer, and leaving transport mode is not, for a
-    // user PIN.
+    // change and leaving transport mode are the row's offer, for the PIN of
+    // the signature DF.
+    EXPECT_EQ(entries[1].kind, PinKind::SignPin);
     EXPECT_TRUE(entries[1].canChange);
-    EXPECT_FALSE(entries[1].activatable);
+    EXPECT_TRUE(entries[1].activatable);
 
     EXPECT_EQ(entries[2].state, PinState::Blocked);
     EXPECT_EQ(entries[2].retriesLeft, 0);
@@ -933,7 +933,25 @@ TEST(OpenscCardState, AReadWithoutCountersIsStillRead)
     EXPECT_FALSE(entries[1].retriesLeft.has_value());
     EXPECT_FALSE(entries[1].retriesMax.has_value());
     EXPECT_TRUE(entries[1].canChange);
-    EXPECT_FALSE(entries[1].activatable);
+    EXPECT_TRUE(entries[1].activatable);
+}
+
+// A signature PIN the directory says was never set, whose own object could not
+// be read: listed in transport mode, without a counter.
+TEST(OpenscCardState, AnUnreadSignaturePinThatWasNeverSetIsInTransport)
+{
+    ThreePinCard card;
+    card.signInfo.attrs.pin.flags &= ~static_cast<unsigned int>(SC_PKCS15_PIN_FLAG_INITIALIZED);
+    card.signInfo.tries_left = 2;
+    stateReads = {};
+    stateReads.answers = {{0x86, readAs(3, 3)}, {0x92, failedWith(SC_ERROR_CARD_CMD_FAILED)}, {0x93, readAs(5, 5)}};
+
+    const auto entries = card.list(card.read());
+    ASSERT_EQ(entries.size(), 3u);
+    EXPECT_EQ(entries[1].kind, PinKind::SignPin);
+    EXPECT_EQ(entries[1].state, PinState::Transport);
+    EXPECT_FALSE(entries[1].retriesLeft.has_value());
+    EXPECT_TRUE(entries[1].activatable);
 }
 
 // The form every caller had before takes no answers of the card and gives

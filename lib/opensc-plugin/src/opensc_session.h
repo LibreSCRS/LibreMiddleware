@@ -1257,10 +1257,10 @@ enum class ChannelEntry : std::uint8_t {
     /// The PKCS#15 application is selected, and the channel established where
     /// there is none.
     SelectApplication,
-    /// The open channel as it stands, for an operation that selects every DF
-    /// it reads from the root: no command, no new channel and no prompt. The
-    /// operation does not run without an open channel, nor on a session whose
-    /// card is not bound under it.
+    /// The open channel as it stands, for an operation that sends nothing or
+    /// selects every DF it reads from the root: no command, no new channel and
+    /// no prompt. The operation does not run without an open channel, nor on a
+    /// session whose card is not bound under it.
     AsItStands,
 };
 

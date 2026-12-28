@@ -378,6 +378,22 @@ TEST(Pkcs15ChangeAfterVerify, LastTryOnAWrongValueReportsThePinBlocked)
     expectSameCommands(commandsOtherThanReads(rig.card->log, 0), {verifyWith(kUserPinRef, kWrongValue)});
 }
 
+// 63C0 says the same as 6983: no tries are left. It is what some cards answer to the wrong value that spends the last.
+TEST(Pkcs15ChangeAfterVerify, NoTriesLeftInTheRefusalIsABlockedPin)
+{
+    LoadedPlugin host;
+    ASSERT_NE(host.plugin, nullptr);
+    auto rig = measuredRig("Command Reader (63C0)", cardThatLetsTheUserPinChange());
+    rig.card->refuseNext(0x20, 0x63C0);
+
+    const auto result = host.plugin->changePIN(*rig.session, kUserPinId, kWrongValue, kNewValue);
+
+    EXPECT_EQ(result.outcome, PINResultOutcome::Blocked);
+    EXPECT_TRUE(result.blocked);
+    EXPECT_EQ(result.retriesLeft, 0);
+    expectSameCommands(commandsOtherThanReads(rig.card->log, 0), {verifyWith(kUserPinRef, kWrongValue)});
+}
+
 // ---------------------------------------------------------------------------
 // Leaving transport mode.
 // ---------------------------------------------------------------------------
@@ -1190,6 +1206,21 @@ TEST(Pkcs15UnblockAfterVerify, ExhaustedPukIsBlocked)
         host.plugin->unblockPIN(*rig.session, kSignaturePinId, kUnblockingPinId, kUnblockingValue, kEmpty);
     EXPECT_EQ(again.outcome, PINResultOutcome::Unsupported);
     EXPECT_TRUE(commandsOtherThanReads(rig.card->log, mark).empty());
+}
+
+TEST(Pkcs15UnblockAfterVerify, NoTriesLeftInTheRefusalIsABlockedCode)
+{
+    LoadedPlugin host;
+    ASSERT_NE(host.plugin, nullptr);
+    auto rig = measuredRig("Unblock Reader (63C0)", cardWithTheSignaturePinBlocked());
+    rig.card->refuseNext(0x20, 0x63C0);
+
+    const auto result =
+        host.plugin->unblockPIN(*rig.session, kSignaturePinId, kUnblockingPinId, kWrongUnblockingValue, kEmpty);
+
+    EXPECT_EQ(result.outcome, PINResultOutcome::Blocked);
+    EXPECT_TRUE(result.blocked);
+    EXPECT_EQ(result.retriesLeft, 0);
 }
 
 // A status word that reads like tries left, answered to the reset after the card accepted the unblocking code,

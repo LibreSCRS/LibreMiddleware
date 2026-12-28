@@ -483,3 +483,32 @@ TEST(SecureMessagingTest, UnprotectReadsAnAnswerInDo85)
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(result->data, plain);
 }
+
+// ICAO 9303-11 puts the card's status in every protected answer, in DO'99.
+// Without it there is no status to report, however right the MAC is.
+TEST(SecureMessagingTest, UnprotectRefusesAnAnswerWithoutItsStatus)
+{
+    for (const std::vector<uint8_t>& do99 : {std::vector<uint8_t>{}, std::vector<uint8_t>{0x99, 0x01, 0x90}}) {
+        SCOPED_TRACE(do99.size());
+        SessionKeys keys;
+        keys.encKey = std::vector<uint8_t>(16, 0x01);
+        keys.macKey = std::vector<uint8_t>(16, 0x02);
+        keys.ssc = std::vector<uint8_t>(8, 0x00);
+        SecureMessaging sm(keys, SMAlgorithm::DES3);
+
+        std::vector<uint8_t> macInput = keys.ssc;
+        detail::incrementSSC(macInput);
+        macInput.insert(macInput.end(), do99.begin(), do99.end());
+        auto mac = detail::retailMAC(keys.macKey, detail::pad(macInput, 8));
+        mac.resize(8);
+
+        std::vector<uint8_t> response = do99;
+        response.push_back(0x8E);
+        response.push_back(0x08);
+        response.insert(response.end(), mac.begin(), mac.end());
+        response.push_back(0x90);
+        response.push_back(0x00);
+
+        EXPECT_FALSE(sm.unprotectWithSW(response).has_value());
+    }
+}

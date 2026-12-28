@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace LibreSCRS::Plugin::Internal {
 
@@ -154,5 +155,9 @@ struct FamilyQuirks
 ///         nullptr on allocation failure while the table is first built
 ///         (callers already treat nullptr as "no family knowledge").
 [[nodiscard]] const FamilyQuirks* findFamilyQuirks(FamilyId id) noexcept;
+
+/// @brief True when @p path, from the master file, points into the DF that
+///        holds the signature PIN and key of @p family's cards.
+[[nodiscard]] bool inFamilySignatureDf(FamilyId family, std::span<const std::uint8_t> path) noexcept;
 
 } // namespace LibreSCRS::Plugin::Internal

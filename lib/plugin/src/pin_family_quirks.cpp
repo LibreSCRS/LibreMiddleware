@@ -5,6 +5,8 @@
 
 #include <LibreSCRS/LocalizedText.h>
 
+#include <algorithm>
+
 namespace LibreSCRS::Plugin::Internal {
 
 namespace {
@@ -231,6 +233,14 @@ try {
     // allocate): degrade to "no family knowledge". The failed static
     // initialization retries on the next call.
     return nullptr;
+}
+
+bool inFamilySignatureDf(FamilyId family, std::span<const std::uint8_t> path) noexcept
+{
+    if (family != FamilyId::AppletSuiteGen1 && family != FamilyId::AppletSuiteGen2)
+        return false;
+    static constexpr std::array<std::uint8_t, 4> kSignatureDf{0x3F, 0x00, 0x0D, 0xF5};
+    return path.size() >= kSignatureDf.size() && std::ranges::equal(kSignatureDf, path.first(kSignatureDf.size()));
 }
 
 } // namespace LibreSCRS::Plugin::Internal

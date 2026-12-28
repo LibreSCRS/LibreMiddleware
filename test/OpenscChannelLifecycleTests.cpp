@@ -7732,6 +7732,20 @@ TEST(OpenscSecondSuiteSteps, ARefusedStepAfterAnAcceptedVerifyIsAnError)
     }
 }
 
+// 63C0 on the VERIFY of a step: refused, and no tries are left.
+TEST(OpenscSecondSuiteSteps, NoTriesLeftInTheRefusalIsABlockedPin)
+{
+    ClaimedSecondSuiteCard card("StepsNoTriesLeftReader", cardWithTheSignaturePinBlocked());
+    ASSERT_TRUE(card.claimed);
+    card.script.card.refuseNext(0x20, 0x63C0);
+    const PINResult result =
+        card.h.plugin->unblockPIN(*card.session, LibreSCRS::TestSupport::kScenarioSignaturePin,
+                                  LibreSCRS::TestSupport::kScenarioUnblockingCode, unblockingCode(), {});
+    EXPECT_EQ(result.outcome, PINResultOutcome::Blocked);
+    EXPECT_TRUE(result.blocked);
+    EXPECT_EQ(result.retriesLeft, 0);
+}
+
 // A card reset on the step is no verdict either: the change and the
 // activation end in an error, neither a wrong PIN nor a failed activation.
 TEST(OpenscSecondSuiteSteps, AResetOnTheStepIsNoVerdict)
@@ -9234,6 +9248,54 @@ TEST(OpenscBothInterfaces, TheCardInUseIsListedAsItStands)
         EXPECT_FALSE(applicationKey.alwaysAuthenticate);
         EXPECT_TRUE(applicationKey.canSign);
     }
+}
+
+// The certificates the session already has cost no command, under a channel
+// as on contact.
+TEST(OpenscBothInterfaces, CertificatesAlreadyReadSendNothing)
+{
+    for (const Interface interface : {Interface::Contact, Interface::Pace}) {
+        SCOPED_TRACE(interface == Interface::Contact ? "contact" : "PACE");
+        CardOn card(interface, secondSuiteCardInUse());
+        ASSERT_TRUE(card.claimed);
+        const auto first = card.plugin().readCertificates(card.session());
+        ASSERT_FALSE(first.empty());
+
+        const std::size_t from = card.log().size();
+        const auto again = card.plugin().readCertificates(card.session());
+        EXPECT_EQ(card.log().size(), from) << "a command was sent for what is already known";
+        ASSERT_EQ(again.size(), first.size());
+        for (std::size_t i = 0; i < first.size(); ++i)
+            EXPECT_EQ(again[i].derBytes, first[i].derBytes);
+    }
+}
+
+// Under a channel they are given only with the card in the reader and the
+// channel open: a card that is gone refuses the transaction.
+TEST(OpenscBothInterfaces, CertificatesAlreadyReadAreNotGivenWithoutTheCard)
+{
+    {
+        CardOn card(Interface::Pace, secondSuiteCardInUse());
+        ASSERT_TRUE(card.claimed);
+        ASSERT_FALSE(card.plugin().readCertificates(card.session()).empty());
+        auto& connection = LibreSCRS::SmartCard::Internal::connectionOf(card.session());
+        connection.setDetachedTransactionFailure(SCARD_W_REMOVED_CARD);
+        EXPECT_TRUE(card.plugin().readCertificates(card.session()).empty());
+        connection.setDetachedTransactionFailure(SCARD_S_SUCCESS);
+        EXPECT_FALSE(card.plugin().readCertificates(card.session()).empty());
+    }
+    CardOn card(Interface::Pace, secondSuiteCardInUse());
+    ASSERT_TRUE(card.claimed);
+    ASSERT_FALSE(card.plugin().readCertificates(card.session()).empty());
+    card.endsItsChannel = true;
+    auto closed = std::make_unique<LibreSCRS::SecureChannel::PaceChannel>(
+        LibreSCRS::SmartCard::Internal::connectionOf(card.session()), pkcs15Aid(),
+        LibreSCRS::SecureChannel::SessionKeys{});
+    closed->close();
+    LibreSCRS::SmartCard::detail::ChannelInjector::installForTesting(
+        card.session(), std::move(closed), SmProtocolRequest{PaceRequest{LibreSCRS::Auth::PaceSecretKind::Can}});
+    ASSERT_FALSE(card.session().hasLiveSecureChannel());
+    EXPECT_TRUE(card.plugin().readCertificates(card.session()).empty()) << "no channel, and none can be made here";
 }
 
 TEST(OpenscBothInterfaces, TheStepsAreTheSame)

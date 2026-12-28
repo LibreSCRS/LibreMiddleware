@@ -31,7 +31,7 @@ DecipherTypesTest 4
 DocpParserTests 29
 DssOracleArchiveTests 1
 ECSigningTests 9
-EMRTDCryptoTests 266
+EMRTDCryptoTests 267
 EMRTDPluginTests 86
 EMRTDTests 21
 EfDirTests 3
@@ -76,10 +76,10 @@ OpenScBridgeTests 28
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
 OpenscChangePinSelectorTests 17
-OpenscChannelLifecycleTests 281
+OpenscChannelLifecycleTests 284
 OpenscFirstListingBudgetTests 1
 OpenscKeyPairingTests 31
-OpenscPinLifecycleTests 25
+OpenscPinLifecycleTests 26
 OpenscPkcs15ParityTests 7
 OpenscRoutingTests 2
 PAdESDssOracleTests 1
@@ -98,7 +98,7 @@ PinLifecycleDerivationTests 58
 PinLifecycleFieldsTests 4
 PinLifecycleVirtualsTests 7
 PivAidPatchTest 1
-Pkcs15CardCommandTests 90
+Pkcs15CardCommandTests 92
 Pkcs15CardStateTests 106
 Pkcs15ChangePinSelectorTests 7
 Pkcs15EcdsaSignatureTests 16
@@ -108,7 +108,7 @@ Pkcs15PairingHwTest 12
 Pkcs15PinLifecycleTests 41
 Pkcs15PluginRigTests 4
 Pkcs15ProbeEfDirTests 2
-Pkcs15ProfileReadCensusTests 64
+Pkcs15ProfileReadCensusTests 65
 Pkcs15ReadTokenInfoPartialTests 2
 Pkcs15SecondSuiteScenarioTests 13
 Pkcs15SignByKeyIdTests 13

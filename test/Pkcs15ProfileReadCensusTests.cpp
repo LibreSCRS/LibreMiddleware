@@ -805,6 +805,28 @@ TEST(Pkcs15CardSignPin, APinRefusedWithoutACountIsPresentedOnce)
     EXPECT_EQ(presented() - before, 2);
 }
 
+// A private key record may leave the key's length out. The padded forms are
+// then made for the length such a key has almost always, 2048 bits.
+TEST(Pkcs15CardSignPin, AKeyOfUnsaidLengthSigns)
+{
+    for (const auto scheme : {pkcs15::SignScheme::RsaPkcs1, pkcs15::SignScheme::RsaPssSha256}) {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        auto rig = makeSigningRig("AA Card Reader 4", true);
+        auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+        PlainChannel channel(conn, pkcs15Aid());
+        pkcs15::PKCS15Card card(channel);
+        const auto profile = card.readProfile();
+        ASSERT_FALSE(profile.privateKeys.empty());
+        ASSERT_FALSE(profile.pins.empty());
+        auto key = profile.privateKeys[0];
+        key.keySizeBits = 0;
+
+        const auto signature = card.sign(key, "1234", profile.pins[0], kToBeSigned, kToBeSigned, scheme,
+                                         [](std::span<const std::uint8_t>) { return true; });
+        EXPECT_EQ(signature.size(), 256U);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The public key a public key directory record names
 // ---------------------------------------------------------------------------

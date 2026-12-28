@@ -1171,7 +1171,10 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
         throw std::invalid_argument("PKCS15: sign needs a signature check");
     auto pinData = encodePIN(pin, pinInfo);
     auto keyRef = resolveKeyRef(key);
-    uint16_t sigLen = key.keySizeBits > 0 ? (key.keySizeBits / 8) : 256;
+    // A record may leave the key's length out; every padding below is then made
+    // for the length such a key has almost always.
+    const uint16_t keySizeBits = key.keySizeBits > 0 ? key.keySizeBits : 2048;
+    const uint16_t sigLen = keySizeBits / 8;
     if (LibreSCRS::Internal::signTraceOn()) {
         LibreSCRS::Internal::tracePrintf(LibreSCRS::log::TraceChannel::Sign,
                                          "[PKCS15] sign(): keyRef=%d keyPath=%s keySizeBits=%d scheme=%d",
@@ -1196,7 +1199,7 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
         attempts.push_back({sig_algo::RSA_PKCS1_V15, digestInfo});
         // Some cards (e.g. SafeSign) accept algo 0x02 but expect full padded block
         if (sigLen > digestInfo.size() + 11) {
-            auto padded = applyPkcs1v15Padding(digestInfo, key.keySizeBits);
+            auto padded = applyPkcs1v15Padding(digestInfo, keySizeBits);
             attempts.push_back({sig_algo::RSA_PKCS1_V15, padded});
             // True-RAW path: pre-pad on host, card does only the RSA private
             // operation. Required by certain IAS-ECC hash-on-card SSCDs
@@ -1260,18 +1263,15 @@ std::vector<uint8_t> PKCS15Card::sign(const PrivateKeyInfo& key, std::string_vie
     } else if (scheme == SignScheme::RsaPssSha256) {
         auto h = computeHash(EVP_sha256(), rawData);
         attempts.push_back({sig_algo::RSASSA_PSS_SHA256, h});
-        attempts.push_back(
-            {sig_algo::RSA_RAW, applyPssPadding(h, EVP_sha256(), key.keySizeBits > 0 ? key.keySizeBits : 2048)});
+        attempts.push_back({sig_algo::RSA_RAW, applyPssPadding(h, EVP_sha256(), keySizeBits)});
     } else if (scheme == SignScheme::RsaPssSha384) {
         auto h = computeHash(EVP_sha384(), rawData);
         attempts.push_back({sig_algo::RSASSA_PSS_SHA384, h});
-        attempts.push_back(
-            {sig_algo::RSA_RAW, applyPssPadding(h, EVP_sha384(), key.keySizeBits > 0 ? key.keySizeBits : 2048)});
+        attempts.push_back({sig_algo::RSA_RAW, applyPssPadding(h, EVP_sha384(), keySizeBits)});
     } else if (scheme == SignScheme::RsaPssSha512) {
         auto h = computeHash(EVP_sha512(), rawData);
         attempts.push_back({sig_algo::RSASSA_PSS_SHA512, h});
-        attempts.push_back(
-            {sig_algo::RSA_RAW, applyPssPadding(h, EVP_sha512(), key.keySizeBits > 0 ? key.keySizeBits : 2048)});
+        attempts.push_back({sig_algo::RSA_RAW, applyPssPadding(h, EVP_sha512(), keySizeBits)});
     } else if (scheme == SignScheme::EcdsaRaw) {
         // ECDSA: send pre-hashed data directly to PSO:CDS, no DigestInfo wrapping.
         attempts.push_back({sig_algo::ECDSA_PLAIN, digestInfo});

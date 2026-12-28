@@ -1962,6 +1962,7 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
     // SC_PIN_STATE_NEEDS_CHANGE onto the logged state.
     const auto pins = pinTableOf(card, pinObjs, pinCount);
     const auto stateOf = [&](std::size_t i) { return i < states.size() ? states[i].kind : Kind::NotAsked; };
+    const auto family = familyFromDriverShortName(driverShortName);
     std::vector<Internal::PinEvidence> evidence;
     std::vector<const sc_pkcs15_auth_info_t*> infos; // aligned with evidence
     evidence.reserve(pins.size());
@@ -1969,7 +1970,7 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
     for (std::size_t i = 0; i < pins.size(); ++i) {
         const auto& pin = pins[i];
         const auto* info = static_cast<const sc_pkcs15_auth_info_t*>(pin.object->data);
-        evidence.push_back(LibreSCRS::OpenSc::authEvidence(*pin.object, *info, pin.id));
+        evidence.push_back(LibreSCRS::OpenSc::authEvidence(*pin.object, *info, pin.id, family));
         infos.push_back(info);
         Internal::PinEvidence& ev = evidence.back();
         switch (stateOf(i)) {
@@ -1978,8 +1979,10 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
             ev.card = states[i].facts;
             break;
         case Kind::Failed:
-            // Asked for and not read: what the directory object holds about
-            // the state is not put in the card's place.
+            // Asked for and not read: the counter and the state the directory
+            // object carries are not put in the card's place. Only its word
+            // that a signature PIN was never set is kept, as the PKCS#15
+            // plugin keeps it; a step reads the PIN again before it is sent.
             ev.cardConsulted = true;
             ev.blocked = false;
             ev.needsChangeSignal = false;
@@ -1993,7 +1996,7 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
     // Pass 2: the AODF authId protection chain, resolved by the engine's own rule.
     Internal::resolveAuthIdChains(evidence);
 
-    const Internal::FamilyQuirks* quirks = Internal::findFamilyQuirks(familyFromDriverShortName(driverShortName));
+    const Internal::FamilyQuirks* quirks = Internal::findFamilyQuirks(family);
     const bool readsFromCard = readsStateFromCard(driverShortName);
 
     for (std::size_t i = 0; i < evidence.size(); ++i) {
@@ -2880,8 +2883,8 @@ void resolvePinConditions(OpenSCSession& session, const KeyTableSources& sources
     std::vector<LibreSCRS::Plugin::Internal::PinEvidence> directory;
     directory.reserve(rows.size());
     for (const auto& row : rows)
-        directory.push_back(
-            authEvidence(*row.object, *static_cast<const sc_pkcs15_auth_info_t*>(row.object->data), row.id));
+        directory.push_back(authEvidence(*row.object, *static_cast<const sc_pkcs15_auth_info_t*>(row.object->data),
+                                         row.id, familyFromDriverShortName(driverShortNameOf(session.card))));
     for (std::size_t i = 0; i < rows.size() && i < states.size(); ++i) {
         if (states[i].kind != Kind::Read || !readAt[i] || !read[*readAt[i]].usage)
             continue;
@@ -3376,13 +3379,15 @@ PINResult changeStep(OpenSCSession& session, const KeyTableSources& sources, con
 std::optional<PINResult> verifyRefusal(int rc, const sc_pin_cmd_pin& presented)
 {
     PINResult result;
-    if (rc == SC_ERROR_PIN_CODE_INCORRECT) {
+    // The caller sets the count to -1 before the command, so a zero is the
+    // card's: 63C0, a refusal that leaves no tries.
+    if (rc == SC_ERROR_PIN_CODE_INCORRECT && presented.tries_left != 0) {
         result.outcome = PINResultOutcome::InvalidPin;
         if (presented.tries_left >= 0)
             result.retriesLeft = presented.tries_left;
         return result;
     }
-    if (rc == SC_ERROR_AUTH_METHOD_BLOCKED) {
+    if (rc == SC_ERROR_PIN_CODE_INCORRECT || rc == SC_ERROR_AUTH_METHOD_BLOCKED) {
         result.outcome = PINResultOutcome::Blocked;
         result.retriesLeft = 0;
         result.blocked = true;
@@ -4004,6 +4009,30 @@ public:
         auto s = pinnedSession(cardSession);
         if (!s)
             return result;
+        // A kept table answers without a command, so an open channel is taken
+        // as it stands and the application is not selected for it. A card
+        // that is gone or another one in its place refuses the transaction
+        // the channel is taken in; a card that was only reset is the same
+        // card, and what it holds is what the table says.
+        bool kept = false;
+        {
+            std::lock_guard lock(s->opMutex);
+            kept = s->keyTable.has_value();
+        }
+        if (kept) {
+            bool answered = false;
+            (void)LibreSCRS::OpenSc::runUnderChannel(
+                cardSession, *s, LibreSCRS::CancelToken{},
+                [&](OpenSCSession& session) {
+                    if (session.p15card == nullptr || !session.keyTable)
+                        return;
+                    result = session.keyTable->certificates;
+                    answered = true;
+                },
+                LibreSCRS::OpenSc::ChannelEntry::AsItStands);
+            if (answered)
+                return result;
+        }
         (void)LibreSCRS::OpenSc::runUnderChannel(cardSession, *s, LibreSCRS::CancelToken{},
                                                  [&](OpenSCSession& session) {
                                                      if (!session.p15card)

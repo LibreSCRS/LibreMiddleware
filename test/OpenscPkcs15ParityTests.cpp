@@ -220,6 +220,7 @@ void expectTheSamePins(const Published& opensc, const Published& pkcs15,
             }
             return false;
         };
+        EXPECT_EQ(a.kind, b->kind);
         if (!may(PinField::State)) {
             EXPECT_EQ(a.state, b->state);
         }
@@ -343,7 +344,8 @@ TEST(OpenscPkcs15Parity, AChangeGrantedByThePinItselfIsProven)
 // DF, finds nothing there and concludes that only the other PIN grants the
 // change: no change is offered. The opensc plugin asks only that number; the
 // card does not hold it, which says nothing of the rest of the DF, and the
-// offer is the row's. Everything else is the same.
+// offer is the row's. Leaving transport mode is the same change, so it goes
+// with it. Everything else is the same.
 TEST(OpenscPkcs15Parity, AChangeGrantedOnlyToAnotherPinIsTheRowsWhereOnlyItsNumberWasAsked)
 {
     BothPlugins host;
@@ -353,7 +355,10 @@ TEST(OpenscPkcs15Parity, AChangeGrantedOnlyToAnotherPinIsTheRowsWhereOnlyItsNumb
     const auto pkcs15 = throughPkcs15(host, state, {});
     EXPECT_TRUE(pinOf(opensc, kScenarioSignaturePin).canChange);
     EXPECT_FALSE(pinOf(pkcs15, kScenarioSignaturePin).canChange);
-    expectTheSamePins(opensc, pkcs15, {{kScenarioSignaturePin, PinField::CanChange}});
+    EXPECT_TRUE(pinOf(opensc, kScenarioSignaturePin).activatable);
+    EXPECT_FALSE(pinOf(pkcs15, kScenarioSignaturePin).activatable);
+    expectTheSamePins(opensc, pkcs15,
+                      {{kScenarioSignaturePin, PinField::CanChange}, {kScenarioSignaturePin, PinField::Activatable}});
     expectTheSameKeys(opensc, pkcs15);
 }
 

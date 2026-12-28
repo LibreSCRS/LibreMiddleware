@@ -5,6 +5,7 @@
 #endif
 #pragma once
 
+#include "pin_family_quirks.h"
 #include "pin_lifecycle_derivation.h"
 
 #include <LibreSCRS/Plugin/KeyIdentity.h>
@@ -113,11 +114,13 @@ struct PinTableRow
 }
 
 /// @brief The derivation evidence of one AODF PIN object as OpenSC parsed it.
-///        The generic OpenSC path has no signature-DF map and no PACE
-///        evidence, so @c inQscdDf and @c paceEvidence stay false.
-/// @param id  What names the object: its row of @ref pinTableOf.
-[[nodiscard]] inline LibreSCRS::Plugin::Internal::PinEvidence
-authEvidence(const sc_pkcs15_object_t& obj, const sc_pkcs15_auth_info_t& info, const LibreSCRS::Plugin::PinId& id)
+///        OpenSC gives no PACE evidence, so @c paceEvidence stays false.
+/// @param id      What names the object: its row of @ref pinTableOf.
+/// @param family  The card's family, which says where its signature PIN is.
+[[nodiscard]] inline LibreSCRS::Plugin::Internal::PinEvidence authEvidence(const sc_pkcs15_object_t& obj,
+                                                                           const sc_pkcs15_auth_info_t& info,
+                                                                           const LibreSCRS::Plugin::PinId& id,
+                                                                           LibreSCRS::Plugin::Internal::FamilyId family)
 {
     LibreSCRS::Plugin::Internal::PinEvidence ev;
     ev.id = id;
@@ -128,6 +131,7 @@ authEvidence(const sc_pkcs15_object_t& obj, const sc_pkcs15_auth_info_t& info, c
     ev.protectingAuthId.assign(obj.auth_id.value, obj.auth_id.value + obj.auth_id.len);
     const unsigned int flags = info.attrs.pin.flags;
     ev.localScope = (flags & SC_PKCS15_PIN_FLAG_LOCAL) != 0;
+    ev.inQscdDf = LibreSCRS::Plugin::Internal::inFamilySignatureDf(family, {info.path.value, info.path.len});
     ev.soPinFlag = (flags & SC_PKCS15_PIN_FLAG_SO_PIN) != 0;
     ev.unblockingPinFlag = (flags & SC_PKCS15_PIN_FLAG_UNBLOCKING_PIN) != 0;
     ev.unblockDisabledFlag = (flags & SC_PKCS15_PIN_FLAG_UNBLOCK_DISABLED) != 0;

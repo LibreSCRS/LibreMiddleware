@@ -323,12 +323,12 @@ std::optional<UnprotectResult> SecureMessaging::unprotectWithSW(const std::vecto
     if (receivedMAC.size() < 8 || CRYPTO_memcmp(expectedMAC.data(), receivedMAC.data(), 8) != 0)
         return std::nullopt;
 
-    // Extract inner SW from DO'99
+    // The card's status is in DO'99, which every protected answer carries.
+    if (do99Value.size() != 2)
+        return std::nullopt;
     UnprotectResult result;
-    if (do99Value.size() >= 2) {
-        result.sw1 = do99Value[0];
-        result.sw2 = do99Value[1];
-    }
+    result.sw1 = do99Value[0];
+    result.sw2 = do99Value[1];
 
     // Decrypt DO'87 if present
     if (!do87Value.empty()) {

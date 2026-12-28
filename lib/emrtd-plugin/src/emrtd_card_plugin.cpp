@@ -83,6 +83,29 @@ LibreSCRS::Secure::String buildMrzInfo(std::string_view docNumber, std::string_v
     return LibreSCRS::Secure::String{std::move(scratch)};
 }
 
+// Why a data group has no content, for the log.
+const char* unreadReasonOf(emrtd::DGReadStatus status) noexcept
+{
+    switch (status) {
+    case emrtd::DGReadStatus::OK:
+        return "the file is empty";
+    case emrtd::DGReadStatus::ACCESS_DENIED:
+        return "the card denied access";
+    case emrtd::DGReadStatus::NOT_PRESENT:
+        return "the card has no such file";
+    case emrtd::DGReadStatus::ERROR:
+        return "the read failed";
+    }
+    return "unknown";
+}
+
+// Every data group the document lists and does not give, but for DG3 and DG4,
+// which this reader may not read at all.
+void warnUnread(int dg, emrtd::DGReadStatus status)
+{
+    LibreSCRS::log::warnf("eMRTD: the document lists DG{}, but it could not be read: {}", dg, unreadReasonOf(status));
+}
+
 // Pre-auth EF.CardAccess capability verdict. Drives BAC ONLY when PACE is
 // DEFINITIVELY absent — never a blanket fallback; Unknown fails closed to
 // PACE-CAN.
@@ -692,6 +715,8 @@ private:
                     chipAuthUpgraded = plainRead;
                     plainRead = false;
                 }
+            } else {
+                warnUnread(14, dg14Result.status);
             }
         }
 
@@ -721,6 +746,8 @@ private:
                 caResult.activeAuthentication = aaResult.activeAuthentication;
                 if (aaResult.errorDetail.size() > caResult.errorDetail.size())
                     caResult.errorDetail = aaResult.errorDetail;
+            } else {
+                warnUnread(15, dg15Result.status);
             }
         }
 
@@ -797,6 +824,8 @@ private:
             const emrtd::DGReadResult& dgResult = dgRead;
             if (dgResult.status == emrtd::DGReadStatus::OK && !dgResult.data.empty()) {
                 dgRawData[dg] = dgResult.data;
+            } else if (dg != 3 && dg != 4) {
+                warnUnread(dg, dgResult.status);
             }
 
             // Parse and emit based on DG number

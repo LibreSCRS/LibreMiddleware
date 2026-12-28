@@ -29,6 +29,7 @@
 
 #include "chip_auth_fake_chip.h"
 #include "emrtd-crypto/synthetic_masterlist.h"
+#include "include/log_capture.h"
 
 #include <unistd.h> // getpid, for a per-process anchor directory name
 
@@ -1457,16 +1458,25 @@ TEST(EmrtdPlugin, ACardAnswerOnOneGroupDoesNotStopTheRead)
     ASSERT_NE(plugin, nullptr);
     auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Scripted Contact Reader");
     rig = installLinkFailure(*session, std::nullopt, TransportError::Kind::IntegrityFailure);
-    rig->lds->files.erase(0x010B); // the card answers 6A82 for DG11
+    // COM: DG1, DG2, DG11, DG12, DG14 and DG15, of which the card answers 6A82
+    // for DG11, DG14 and DG15.
+    rig->lds->files[0x011E] = {0x60, 0x18, 0x5F, 0x01, 0x04, '0',  '1',  '0',  '8',  0x5F, 0x36, 0x06, '0',
+                               '4',  '0',  '0',  '0',  '0',  0x5C, 0x06, 0x61, 0x75, 0x6B, 0x6C, 0x6E, 0x6F};
+    for (const std::uint16_t fid : {0x010B, 0x010E, 0x010F})
+        rig->lds->files.erase(fid);
     session->setCredentialProvider(
         [](const LibreSCRS::Auth::AuthRequirement&) { return LibreSCRS::Auth::CredentialResult::cancelled(); });
     ASSERT_TRUE(plugin->canHandleConnection({}, *session));
     rig->selected.clear();
 
+    const LibreSCRS::TestSupport::LogCapture log;
     auto rr = plugin->readCard(*session);
 
     ASSERT_EQ(rr.status, ReadResult::Status::Ok);
     ASSERT_TRUE(rr.data.has_value());
+    for (const char* missing : {"DG11", "DG14", "DG15"})
+        EXPECT_TRUE(log.mentions(missing)) << missing << " is listed and is missing without a word";
+    EXPECT_FALSE(log.mentions("DG12"));
     EXPECT_NE(std::ranges::find(rig->selected, 0x010C), rig->selected.end()) << "DG12 is still read";
     EXPECT_FALSE(fieldText(*rr.data, "security_status", "read_interrupted").has_value());
     EXPECT_FALSE(fieldText(*rr.data, "security_status", "annex_skipped").has_value());
