@@ -37,6 +37,15 @@ public:
         return *this;
     }
 
+    /// Object @p number holds the /Length of the object stream of the next
+    /// revision, the way Cairo writes it.
+    PdfRevisions& withStreamLengthIn(int number)
+    {
+        streamLength = number;
+        size = std::max(size, number + 1);
+        return *this;
+    }
+
     /// Add a revision with a cross-reference table: @p plain objects, and
     /// @p freed object numbers. With @p compressed objects the revision is a
     /// hybrid one: they are in an object stream that only the stream named by
@@ -127,9 +136,13 @@ private:
             entries[obj] = {2, static_cast<std::size_t>(stream), index++};
         }
         entries[stream] = {1, pdf.size(), 0};
-        pdf +=
-            std::format("{} 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n{}{}\nendstream\nendobj\n",
-                        stream, objects.size(), header.size(), header.size() + values.size(), header, values);
+        const auto length = std::to_string(header.size() + values.size());
+        const int lengthIn = std::exchange(streamLength, 0);
+        pdf += std::format(
+            "{} 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n{}{}\nendstream\nendobj\n", stream,
+            objects.size(), header.size(), lengthIn != 0 ? std::format("{} 0 R", lengthIn) : length, header, values);
+        if (lengthIn != 0)
+            entries.merge(writeObjects({{lengthIn, length}}));
         return entries;
     }
 
@@ -173,6 +186,7 @@ private:
     std::string pdf;
     std::size_t previousXref = 0;
     bool hasPrevious = false;
+    int streamLength = 0; ///< 0 when the length is written in place
     int size = 1;
     int rootObj = 1;
 };

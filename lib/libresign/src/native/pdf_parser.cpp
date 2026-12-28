@@ -857,6 +857,10 @@ std::vector<uint8_t> PdfParser::extractStreamData(int objNum) const
 
     // Get /Length
     PdfValue lengthVal = streamDict.get("Length");
+    // It may be an object of its own, though not one in an object stream
+    // (ISO 32000-1 §7.5.7), which would also let streams wait on each other.
+    if (lengthVal.type() == PdfValueType::Ref && plainOffset(lengthVal.asRef().objNum))
+        lengthVal = readObject(lengthVal.asRef().objNum);
     if (lengthVal.type() != PdfValueType::Int)
         throw std::runtime_error("PdfParser: object stream missing /Length");
     size_t streamLength = safeStreamSize(lengthVal.asInt(), "object stream /Length");

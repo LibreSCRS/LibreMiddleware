@@ -1065,6 +1065,27 @@ TEST(PdfParserRevisions, AnotherObjectInTheStreamIsNotTakenForIt)
     EXPECT_THROW(parser.readObject(3), std::runtime_error);
 }
 
+TEST(PdfParserRevisions, TheLengthOfAnObjectStreamMayBeAnObjectOfItsOwn)
+{
+    const auto bytes = test::PdfRevisions().withStreamLengthIn(4).withStream(test::onePageObjects()).bytes();
+    PdfParser parser(bytes);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_EQ(parser.readObject(1).get("Type").serialize(), "/Catalog");
+    EXPECT_EQ(parser.pageReference(0).objNum, 3);
+}
+
+// ISO 32000-1 §7.5.7 keeps that object out of object streams. Here a later
+// revision moves it into one, with a value the stream could be read by.
+TEST(PdfParserRevisions, TheLengthOfAnObjectStreamIsNotReadFromAnObjectStream)
+{
+    const auto bytes =
+        test::PdfRevisions().withStreamLengthIn(4).withStream(test::onePageObjects()).withStream({{4, "200"}}).bytes();
+    PdfParser parser(bytes);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_EQ(parser.readObject(4).serialize(), "200");
+    EXPECT_THROW(parser.readObject(3), std::runtime_error);
+}
+
 TEST(PdfParserTest, ParsesWhenStartxrefOffsetIsStale)
 {
     auto good = buildMinimalPdf();

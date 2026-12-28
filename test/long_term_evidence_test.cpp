@@ -472,6 +472,8 @@ TEST_F(LongTermEvidence, APdfIsSignedAsItsLastRevisionHasIt)
     };
     const std::pair<const char*, std::vector<std::uint8_t>> cases[] = {
         {"plain, then in an object stream", PdfRevisions().withTable(onePageObjects()).withStream(changed).bytes()},
+        {"in an object stream with its length elsewhere",
+         PdfRevisions().withTable(onePageObjects()).withStreamLengthIn(8).withStream(changed).bytes()},
         {"in an object stream, then plain", PdfRevisions().withStream(onePageObjects()).withTable(changed).bytes()},
         {"hybrid", PdfRevisions().withTable(onePageObjects()).withTable({}, {}, changed).bytes()},
     };

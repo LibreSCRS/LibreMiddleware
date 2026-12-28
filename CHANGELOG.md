@@ -1096,6 +1096,9 @@ Notable user-visible changes per release. Format follows
   revision before, so signing could bring back an old page or catalog and drop
   evidence added to the document's security store. A document whose hybrid
   cross-reference section is damaged is refused.
+- **A PDF whose object streams keep their length in an object of its own can
+  be signed.** Cairo writes PDFs that way; they were refused as having no
+  document catalog.
 - **Signing a PDF keeps the form, the fields and the annotations it has.** In a
   document whose `/AcroForm` or its `/Fields` is an object of its own, as many
   programs write it, the new form had only our field: the document's other

@@ -87,7 +87,7 @@ PKCS15PluginTests 7
 ParsedCertificateExpectedTests 3
 ParsedCertificateTests 29
 PdfFontTests 15
-PdfParserTests 45
+PdfParserTests 47
 PinCardFactsTests 50
 PinFamilyQuirksTests 10
 PinGuardTests 10
