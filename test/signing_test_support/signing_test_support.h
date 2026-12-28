@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "pin_failed_latch.h"
+
 #include "types.h"
 #include <gtest/gtest.h>
 #include <cstdint>
@@ -23,7 +25,7 @@ struct TestConfig
 {
     std::string pin;        // LIBRESCRS_TEST_PIN
     std::string readerName; // LIBRESCRS_TEST_READER (full PCSC reader name)
-    std::string keyAlias;   // LIBRESCRS_TEST_KEY_ALIAS (empty = first signing key)
+    std::string keyAlias;   // LIBRESCRS_TEST_KEY_ALIAS (empty = first signing key under the PIN)
     std::string dssJarPath; // auto-detected
 };
 
@@ -37,16 +39,9 @@ struct TestConfigResult
 TestConfigResult readTestConfig();
 
 // ---- PIN guard ----
-extern bool g_pinFailed;
-/// Latch @ref g_pinFailed and skip when the card refused the PIN or reports it
+/// Latch LibreSCRS::Tests::E2E::g_pinFailed and skip when the card refused the PIN or reports it
 /// blocked, so no later test spends another try.
 void checkPinFailure(const SigningResult& result);
-
-#define SKIP_IF_PIN_FAILED()                                                                                           \
-    do {                                                                                                               \
-        if (::libresign::test::g_pinFailed)                                                                            \
-            GTEST_SKIP() << "Skipped: previous PIN failure";                                                           \
-    } while (0)
 
 // ---- DSS test environment (shared instance for signing + validation) ----
 class SigningTestEnvironment : public ::testing::Environment

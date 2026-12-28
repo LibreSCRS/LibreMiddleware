@@ -12,7 +12,9 @@
 // Preconditions (all tests SKIP when unmet):
 //   * a second-generation card on a contactless reader
 //   * LIBRESCRS_TEST_CAN  (the card's CAN; hidden by the emulator)
-//   * LIBRESCRS_TEST_PIN  (the user PIN, guarded)
+//   * LIBRESCRS_TEST_PIN  (the PIN of the key to sign with, guarded)
+//   * LIBRESCRS_TEST_PIN_REF (that PIN's reference, e.g. 86; a card with
+//     several PINs is not signed with until it is named)
 //   * the vendored libopensc carrying the srbeid2 driver (without it
 //     opensc declines the card)
 
@@ -161,15 +163,12 @@ TEST_F(SrbEid2ContactlessHw, FullContactlessFlowThroughPlugin)
     const auto certs = plugin->readCertificates(*session);
     ASSERT_FALSE(certs.empty()) << "no certificates enumerated";
     const auto keys = plugin->readKeys(*session);
-    const LibreSCRS::Plugin::CertificateData* signing = nullptr;
-    const LibreSCRS::Plugin::KeyData* signingKey = nullptr;
-    for (const auto& c : certs) {
-        signingKey = ::LibreSCRS::Tests::E2E::pinProtectedKeyOf(keys, c);
-        if (signingKey != nullptr) {
-            signing = &c;
-            break;
-        }
-    }
+    const auto choice =
+        ::LibreSCRS::Tests::E2E::chooseSigningCertificate(certs, keys, pins, {}, std::getenv("LIBRESCRS_TEST_PIN_REF"));
+    if (!choice.refusal.empty())
+        GTEST_SKIP() << choice.refusal;
+    const auto* signing = choice.certificate;
+    const auto* signingKey = choice.key;
     ASSERT_NE(signing, nullptr) << "no certificate names a key a PIN protects";
     // The field size comes from the certificate's own public key.
     const unsigned char* der = signing->derBytes.data();
@@ -180,10 +179,10 @@ TEST_F(SrbEid2ContactlessHw, FullContactlessFlowThroughPlugin)
     ASSERT_GT(fieldBits, 0);
 
     // The PIN is deposited and presented through the tunnel inside the sign's
-    // own transaction. Guard the retry counter: a refused PIN marks the suite
-    // PIN-failed and aborts, so a wrong value can never burn a second attempt
-    // on the card.
-    ASSERT_TRUE(plugin->depositPin(*session, *signingKey->pin, LibreSCRS::Secure::String{*pin}));
+    // own transaction. Guard the retry counter: nothing is presented below 3
+    // tries left, and a refused PIN marks the suite PIN-failed and aborts, so
+    // a wrong value can never burn a second attempt on the card.
+    DEPOSIT_PIN_OR_SKIP(*plugin, *session, pins, *signingKey->pin, *pin, nullptr);
 
     // Pre-hashed ECDSA over SHA-384 (P-384 card): sign the digest of a fixed
     // payload and require the canonical fixed-width r||s length.

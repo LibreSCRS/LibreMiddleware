@@ -601,7 +601,7 @@ if(APPLE)
     # case without LIBRESCRS_HW_CTK reads as Skipped, not Passed. The pattern
     # matches anywhere in the output and cannot be replaced from here, so no
     # case in the source skips after a failure.
-    gtest_discover_tests(CtkSessionHardwareTests PROPERTIES LABELS "HARDWARE")
+    gtest_discover_tests(CtkSessionHardwareTests PROPERTIES LABELS "HARDWARE" RESOURCE_LOCK card-pin)
 
     # Hardware checks of MonitorService's CryptoTokenKit events with real
     # readers. Every case skips unless LIBRESCRS_HW_MONITOR=1 (see the header of
@@ -943,7 +943,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
     )
     add_dependencies(OpenSCFallbackIntegrationTest opensc-plugin)
     gtest_discover_tests(OpenSCFallbackIntegrationTest
-        PROPERTIES LABELS "HARDWARE"
+        PROPERTIES LABELS "HARDWARE" RESOURCE_LOCK card-pin
     )
 endif()
 
@@ -975,7 +975,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
     )
     add_dependencies(OpenScSrbEid2HwTest opensc-plugin)
     gtest_discover_tests(OpenScSrbEid2HwTest
-        PROPERTIES LABELS "HARDWARE"
+        PROPERTIES LABELS "HARDWARE" RESOURCE_LOCK card-pin
     )
 endif()
 
@@ -1095,7 +1095,7 @@ if(LIBRESCRS_VENDOR_OPENSC)
     add_dependencies(CardStateConsentHwTest opensc-plugin)
 endif()
 gtest_discover_tests(CardStateConsentHwTest
-    PROPERTIES LABELS "HARDWARE"
+    PROPERTIES LABELS "HARDWARE" RESOURCE_LOCK card-pin
 )
 
 # Downstream-patch presence guard for vendored OpenSC. Pure source-text
@@ -1225,9 +1225,17 @@ target_link_libraries(SigningE2ETests PRIVATE CardSigningKeySupport)
 # Mixed target: only the AllBackends/SigningE2ETest and SigningHwNativeBLT
 # instantiations are card-gated; the InMemory/SigningE2ETest instantiation
 # of the SAME parameterized fixture signs with a key held in memory, not a
-# card. `PROPERTIES LABELS` applies to the whole target (and cannot
-# distinguish instantiations of one suite), so it is not added here.
-gtest_discover_tests(SigningE2ETests DISCOVERY_TIMEOUT 30)
+# card. Discovered in two halves for that: a case that signs on the card holds
+# the card-pin lock. Each case is a process that reads the PIN's counter and
+# then presents the PIN, so side by side they would all read it before the
+# first refusal.
+gtest_discover_tests(SigningE2ETests DISCOVERY_TIMEOUT 30
+    TEST_FILTER "-AllBackends/*:SigningHwNativeBLT.*"
+    TEST_LIST SigningE2ETests_InMemory)
+gtest_discover_tests(SigningE2ETests DISCOVERY_TIMEOUT 30
+    TEST_FILTER "AllBackends/*:SigningHwNativeBLT.*"
+    TEST_LIST SigningE2ETests_Card
+    PROPERTIES RESOURCE_LOCK card-pin)
 
 # ETSI conformance suite: every case signs against the software token and
 # is graded by the independent validator. Its own main registers the
@@ -1262,7 +1270,7 @@ gtest_discover_tests(SigningProviderKeymgmtTests)
 # The key that signs through a card plugin on a held session, against a
 # plugin that records every deposit and sign: no card.
 add_executable(PluginSigningKeyTests PluginSigningKeyTests.cpp)
-target_link_libraries(PluginSigningKeyTests PRIVATE SigningTestSupport LibreSignPluginKey CardPlugin_Impl
+target_link_libraries(PluginSigningKeyTests PRIVATE CardSigningKeySupport SigningTestSupport LibreSignPluginKey CardPlugin_Impl
     LibreSCRS_SmartCard LibreSCRS_SmartCardTesting SmartCard_Impl OpenSSL_Crypto GTest::gtest_main)
 target_include_directories(PluginSigningKeyTests PRIVATE ${LibreMiddleware_SOURCE_DIR}/lib/smartcard/src)
 gtest_discover_tests(PluginSigningKeyTests)
@@ -1503,7 +1511,7 @@ target_link_libraries(ECSigningTests PRIVATE GTest::gtest_main LibreSign CardSig
 # Every case in this binary (ECSigningTest, ECMatrix/ECSigningMatrixTest)
 # GTEST_SKIPs without a real card; the whole target is card-gated.
 gtest_discover_tests(ECSigningTests DISCOVERY_TIMEOUT 30
-    PROPERTIES LABELS "HARDWARE"
+    PROPERTIES LABELS "HARDWARE" RESOURCE_LOCK card-pin
 )
 
 # A census of the PC/SC handles one document signature opens.

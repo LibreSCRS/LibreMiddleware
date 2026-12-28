@@ -6,11 +6,15 @@
 // - SKIP_IF_PIN_FAILED first line of every real-card test
 // - LOGIN_OR_ABORT wraps real-card C_Login; aborts the suite on PIN
 //   failure so the retry counter cannot be exhausted by repeat tests.
+// - chooseSigningCertificate names the key a case signs with, and refuses a
+//   card whose keys are under several PINs unless the case says which.
 // - DEPOSIT_PIN_OR_SKIP hands a plugin the PIN only for a card whose retry
 //   counter is known to stand at 3 or more; a case that uses it needs no
 //   earlier case to have checked the counter, so it is safe run on its own.
 
 #pragma once
+
+#include "pin_failed_latch.h"
 
 #include <gtest/gtest.h>
 
@@ -22,24 +26,18 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 
 #include <algorithm>
-#include <atomic>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace LibreSCRS::Tests::E2E {
-
-inline std::atomic<bool> g_pinFailed{false};
-
-#define SKIP_IF_PIN_FAILED()                                                                                           \
-    do {                                                                                                               \
-        if (::LibreSCRS::Tests::E2E::g_pinFailed.load(std::memory_order_relaxed))                                      \
-            GTEST_SKIP() << "PIN previously failed in this suite; aborting to avoid lockout.";                         \
-    } while (0)
 
 [[nodiscard]] inline std::string env(const char* name)
 {
@@ -125,6 +123,81 @@ pinProtectedKeyOf(const std::vector<LibreSCRS::Plugin::KeyData>& keys,
             return key.protection == LibreSCRS::Plugin::KeyProtection::Pin && key.pin ? &key : nullptr;
     }
     return nullptr;
+}
+
+/// What a real-card case signs with. At most one of @ref certificate and
+/// @ref refusal is set; neither when the card offers nothing that fits.
+struct SigningChoice
+{
+    const LibreSCRS::Plugin::CertificateData* certificate = nullptr;
+    const LibreSCRS::Plugin::KeyData* key = nullptr; ///< the key @ref certificate names
+    std::string refusal;                             ///< why the case must not go on with this card
+};
+
+/// The first of @p certificates whose key a PIN protects: only the one
+/// labelled @p label when that is not empty, and only a key under the PIN
+/// @p pinReference names (the text of LIBRESCRS_TEST_PIN_REF: the reference
+/// byte in hexadecimal, "86" or "0x86") when that is given.
+///
+/// A case has one PIN to present. On a card with more than one, taking the
+/// first key would present it for a PIN it may not be the value of and spend a
+/// try. So such a card is refused until a label or a reference says which, and
+/// every PIN counts: one that a key or @p pins names, whether or not a
+/// certificate leads to it, because the certificate the case was meant for may
+/// be the one that was not read. The same for a reference that cannot be read.
+[[nodiscard]] inline SigningChoice
+chooseSigningCertificate(const std::vector<LibreSCRS::Plugin::CertificateData>& certificates,
+                         const std::vector<LibreSCRS::Plugin::KeyData>& keys,
+                         const std::vector<LibreSCRS::Plugin::PinStatusEntry>& pins, std::string_view label,
+                         const char* pinReference)
+{
+    const auto refused = [](std::string why) {
+        SigningChoice choice;
+        choice.refusal = std::move(why);
+        return choice;
+    };
+    static constexpr const char* kSeveralPins =
+        "the card has more than one PIN; name the one the test's PIN is the value of with LIBRESCRS_TEST_PIN_REF";
+
+    std::optional<std::uint8_t> reference;
+    if (pinReference != nullptr && *pinReference != '\0') {
+        std::string_view text{pinReference};
+        if (text.starts_with("0x"))
+            text.remove_prefix(2);
+        std::uint8_t value = 0;
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value, 16);
+        if (error != std::errc{} || end != text.data() + text.size())
+            return refused("LIBRESCRS_TEST_PIN_REF is not a reference byte in hexadecimal");
+        reference = value;
+    }
+    if (!reference && label.empty()) {
+        std::set<LibreSCRS::Plugin::PinId> named;
+        for (const auto& key : keys) {
+            if (key.pin)
+                named.insert(*key.pin);
+        }
+        for (const auto& entry : pins) {
+            if (entry.kind != LibreSCRS::Plugin::PinKind::Puk && entry.kind != LibreSCRS::Plugin::PinKind::Can)
+                named.insert(entry.id);
+        }
+        if (named.size() > 1)
+            return refused(kSeveralPins);
+    }
+    SigningChoice choice;
+    for (const auto& certificate : certificates) {
+        if (!label.empty() && certificate.label != label)
+            continue;
+        const auto* key = pinProtectedKeyOf(keys, certificate);
+        if (key == nullptr || (reference && key->pin->reference != *reference))
+            continue;
+        if (choice.key == nullptr) {
+            choice.certificate = &certificate;
+            choice.key = key;
+        } else if (*choice.key->pin != *key->pin) {
+            return refused(kSeveralPins);
+        }
+    }
+    return choice;
 }
 
 /// Deposits @p pin with @p plugin under @p depositFor -- the PIN the key of

@@ -19,6 +19,7 @@
 
 using LibreSCRS::Plugin::PinKind;
 using LibreSCRS::Plugin::PinStatusEntry;
+using LibreSCRS::Tests::E2E::chooseSigningCertificate;
 using LibreSCRS::Tests::E2E::depositPinIfTriesKnown;
 using LibreSCRS::Tests::E2E::g_pinFailed;
 using LibreSCRS::Tests::E2E::knownPinTriesLeft;
@@ -130,4 +131,94 @@ TEST_F(PinGuard, APukAndACanDoNotCount)
                          nullptr));
     EXPECT_TRUE(deposits({pinEntry(PinKind::UserPin, 0x01, 3), pinEntry(PinKind::Puk, 0x02, 1)}, nullptr));
     EXPECT_FALSE(deposits({pinEntry(PinKind::Puk, 0x02, 10)}, nullptr)) << "a PUK's counter is not the PIN's";
+}
+
+namespace {
+
+// Two keys under PINs of their own, as on the second-generation eID.
+struct TwoPinCard
+{
+    std::vector<LibreSCRS::Plugin::CertificateData> certificates;
+    std::vector<LibreSCRS::Plugin::KeyData> keys;
+    std::vector<PinStatusEntry> pins{pinEntry(PinKind::UserPin, 0x92, 3), pinEntry(PinKind::SignPin, 0x86, 3),
+                                     pinEntry(PinKind::Puk, 0x93, 5)};
+
+    TwoPinCard()
+    {
+        add("AUTH", 0x01, 0x92);
+        add("SIGN", 0x02, 0x86);
+    }
+
+    void add(const char* label, std::uint8_t identity, std::uint8_t pinReference)
+    {
+        LibreSCRS::Plugin::KeyData key;
+        key.id.bytes.fill(identity);
+        key.protection = LibreSCRS::Plugin::KeyProtection::Pin;
+        key.pin.emplace().reference = pinReference;
+        LibreSCRS::Plugin::CertificateData certificate;
+        certificate.label = label;
+        certificate.key = key.id;
+        keys.push_back(key);
+        certificates.push_back(certificate);
+    }
+
+    std::string chosen(const char* pinReference, std::string_view label = {}) const
+    {
+        const auto choice = chooseSigningCertificate(certificates, keys, pins, label, pinReference);
+        EXPECT_EQ(choice.certificate == nullptr, choice.key == nullptr);
+        if (!choice.refusal.empty()) {
+            EXPECT_EQ(choice.certificate, nullptr) << "a refusal names no certificate";
+            return "refused";
+        }
+        return choice.certificate != nullptr ? choice.certificate->label : "none";
+    }
+};
+
+} // namespace
+
+// The one PIN a case has would be presented for the first key, whichever it is.
+TEST(SigningChoice, KeysUnderSeveralPinsAreRefusedUntilThePinIsNamed)
+{
+    const TwoPinCard card;
+    EXPECT_EQ(card.chosen(nullptr), "refused");
+    EXPECT_EQ(card.chosen(""), "refused");
+    EXPECT_EQ(card.chosen("86"), "SIGN");
+    EXPECT_EQ(card.chosen("0x92"), "AUTH");
+    EXPECT_EQ(card.chosen(nullptr, "SIGN"), "SIGN") << "a label that leaves one PIN names it as well";
+    EXPECT_EQ(card.chosen("92", "SIGN"), "none");
+    EXPECT_EQ(card.chosen("01"), "none");
+}
+
+TEST(SigningChoice, KeysUnderOnePinNeedNoName)
+{
+    TwoPinCard card;
+    card.keys[1].pin = card.keys[0].pin;
+    card.pins.erase(card.pins.begin() + 1);
+    EXPECT_EQ(card.chosen(nullptr), "AUTH");
+}
+
+// The certificate the case was meant for may be the one that was not read.
+TEST(SigningChoice, APinNoCertificateLeadsToStillCounts)
+{
+    TwoPinCard unread;
+    unread.certificates.pop_back();
+    EXPECT_EQ(unread.chosen(nullptr), "refused");
+    EXPECT_EQ(unread.chosen("86"), "none") << "never the other key";
+
+    TwoPinCard listedOnly = unread;
+    listedOnly.keys.pop_back();
+    EXPECT_EQ(listedOnly.chosen(nullptr), "refused");
+
+    TwoPinCard describedOnly = unread;
+    describedOnly.pins.clear();
+    EXPECT_EQ(describedOnly.chosen(nullptr), "refused");
+}
+
+TEST(SigningChoice, AReferenceNobodyCanReadIsNotIgnored)
+{
+    const TwoPinCard card;
+    for (const char* notAReference : {"x", "0x", "86x", "186", " 86", "-1"}) {
+        SCOPED_TRACE(notAReference);
+        EXPECT_EQ(card.chosen(notAReference), "refused");
+    }
 }

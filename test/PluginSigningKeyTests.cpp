@@ -12,6 +12,8 @@
 #include <LibreSCRS/Plugin/PinDeposit.h>
 #include "types.h"
 
+#include "card_signing_key.h"
+
 #include "ec_test_key.h"
 #include "rsa_test_key.h"
 #include "signing_stub_plugin.h"
@@ -772,4 +774,40 @@ TEST_F(ScopedPinDepositLog, ASinkThatThrowsDoesNotEscapeTheDestructor)
     };
     EXPECT_NO_THROW(scope());
     EXPECT_EQ(plugin.events, (std::vector<std::string>{"pin:deposit", "pin:erase"}));
+}
+
+// ---- The key of the real-card tests ----
+
+// It reads the counter before every signature, not once: after a refusal the
+// second signature of a case must not reach the card.
+TEST(GuardedByCounter, TheCounterIsReadBeforeEverySignature)
+{
+    auto plugin = std::make_shared<SigningStubPlugin>();
+    plugin->respond = signedByTheKey;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("Guarded Key Reader");
+    std::optional<int> triesLeft = 3;
+    int reads = 0;
+    const auto key = libresign::test::guardedByCounter(
+        [&] {
+            ++reads;
+            LibreSCRS::Plugin::PinStatusEntry entry;
+            entry.kind = LibreSCRS::Plugin::PinKind::SignPin;
+            entry.retriesLeft = triesLeft;
+            return std::vector{entry};
+        },
+        std::make_unique<PluginSigningKey>(plugin, session, candidate(), signerKey(), LibreSCRS::Secure::Buffer{kPin},
+                                           std::vector<std::vector<std::uint8_t>>{signerRsa().certDer}, std::nullopt,
+                                           LibreSCRS::CancelToken{}));
+
+    EXPECT_EQ(key->sign(kDigestInfo, "SHA256withRSA", kMessage), signatureOverMessage());
+    EXPECT_EQ(reads, 1);
+    ASSERT_EQ(plugin->count("pin:deposit"), 1);
+
+    for (const std::optional<int> left : {std::optional<int>{2}, std::optional<int>{0}, std::optional<int>{}}) {
+        triesLeft = left;
+        EXPECT_EQ(kindOf([&] { (void)key->sign(kDigestInfo, "SHA256withRSA", kMessage); }), SignFailureKind::PinFailed);
+        EXPECT_EQ(plugin->count("pin:deposit"), 1) << "no PIN may reach the plugin";
+        EXPECT_EQ(plugin->count("sign"), 1);
+    }
+    EXPECT_EQ(reads, 4);
 }

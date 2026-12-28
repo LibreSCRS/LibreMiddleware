@@ -52,15 +52,13 @@ bool dssTrustConfigRequested()
 
 // ---- PIN guard ----
 
-bool g_pinFailed = false;
-
 void checkPinFailure(const SigningResult& result)
 {
     if (result.success)
         return;
 
     if (result.failureKind == SignFailureKind::PinFailed || result.failureKind == SignFailureKind::PinBlocked) {
-        g_pinFailed = true;
+        LibreSCRS::Tests::E2E::g_pinFailed.store(true, std::memory_order_relaxed);
         GTEST_SKIP() << "PIN failure detected, skipping remaining tests: " << result.errorMessage;
     }
 }

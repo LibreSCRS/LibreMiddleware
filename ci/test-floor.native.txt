@@ -90,7 +90,7 @@ PdfFontTests 15
 PdfParserTests 45
 PinCardFactsTests 50
 PinFamilyQuirksTests 10
-PinGuardTests 6
+PinGuardTests 10
 PinLifecycleDerivationTests 58
 PinLifecycleFieldsTests 4
 PinLifecycleVirtualsTests 7
@@ -112,7 +112,7 @@ Pkcs15SignByKeyIdTests 13
 PluginAbiVersionTest 1
 PluginIntegrationTests 7
 PluginSessionPathTests 14
-PluginSigningKeyTests 26
+PluginSigningKeyTests 27
 PluginTests 24
 PreReadAuthDerivationTests 5
 ProbeOrderTests 3
