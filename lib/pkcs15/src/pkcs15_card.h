@@ -232,15 +232,15 @@ public:
     /// @param keyDf        The DF the key's object lives in.
     /// @param pin          The PIN the key's directory record names.
     /// @param pinValue     Its value. Never empty.
-    /// @return Nothing when the card neither accepted nor refused the PIN: the key was not read as deactivated
-    ///         or the DF did not select, and nothing was presented; or the card answered the presentation with
-    ///         what is no verdict on the PIN, and the key got no command. What the card said of @p pinValue
+    /// @return Nothing when the card did not accept the PIN and gave nothing to report of it: the key was not
+    ///         read as deactivated or the DF did not select, and nothing was presented; or the card answered the
+    ///         presentation with what is no verdict on the PIN, or refused it and told neither the tries left nor
+    ///         that it is blocked (6300), and the key got no command. What the card said of @p pinValue
     ///         when it refused it (the tries left, or blocked): the key got no command then either. Once the
     ///         card accepted the PIN: success exactly when it took the command and the key's object, read
     ///         again, shows the key active. Anything else -- a refusal of the command, whatever its status word
     ///         reads like, or a key that does not read back as active -- is a failure that carries no tries.
-    ///         A caller tells that failure from a refused PIN by the tries and the blocked mark alone: this
-    ///         relies on the classification of a VERIFY answer never yielding a failure that has neither.
+    ///         A caller tells that failure from a refused PIN by the tries and the blocked mark alone.
     /// @throws std::invalid_argument before anything is sent: for an empty value, and for a value the PIN's
     ///         record does not let encode (see @ref changeAfterVerify).
     /// @throws std::runtime_error when the reader or the channel fails.
@@ -360,7 +360,7 @@ public:
         return lastSignatureRefused;
     }
     /// The card's refusal of the PIN the last @ref sign presented: a wrong
-    /// PIN (63Cx) or a blocked one (6983). @c std::nullopt when the card
+    /// PIN (63Cx, 6300) or a blocked one (6983). @c std::nullopt when the card
     /// accepted it or never answered with a refusal -- so an empty signature
     /// that carries no refusal is a failure the PIN did not cause.
     [[nodiscard]] const std::optional<PinResult>& pinRefusal() const noexcept
@@ -394,7 +394,7 @@ private:
     // Fold one inline VERIFY answer into lastPinRefusal: a refusal (wrong or blocked PIN) sets it, success clears
     // it, an answer that is no verdict on the PIN leaves it.
     void recordPinRefusal(const LibreSCRS::SmartCard::Internal::APDUResponse& resp);
-    // Returns: 1=success, 0=PIN refused (wrong 0x63Cx or blocked 0x6983), -1=other failure
+    // Returns: 1=success, 0=PIN refused (wrong 0x63Cx or 0x6300, blocked 0x6983), -1=other failure
     int verifyPinInline(const PinInfo& pinInfo, const LibreSCRS::SmartCard::Internal::SecureBuffer& pinData);
     // VERIFY on the PIN's reference and, when the card does not know it and
     // the profile allows it, on the reference without the local bit. With

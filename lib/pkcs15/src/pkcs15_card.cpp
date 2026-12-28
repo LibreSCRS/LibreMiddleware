@@ -513,8 +513,8 @@ int PKCS15Card::getPINTriesLeft(const PinInfo& pin)
         selectByPath(pin.path);
 
     // The status form of VERIFY: 63Cx counts the tries left, 6983 is a
-    // blocked PIN (no tries left), 9000 an already-verified one (count
-    // unknown).
+    // blocked PIN (no tries left); 9000 (already verified) and 6300 do not
+    // tell the count.
     const auto verdict = verifyLadder(pin, nullptr);
     if (!verdict || verdict->success)
         return -1;
@@ -787,16 +787,19 @@ namespace {
 
 // Shared SW classification for the ISO PIN verbs (VERIFY / CHANGE REFERENCE
 // DATA / RESET RETRY COUNTER): 9000 → success; 63Cx → wrong value with x
-// retries left; 6983 → blocked. Any other SW yields std::nullopt so each
-// verb applies its own fallback / default mapping (every unclassified SW is
-// a plugin-level condition, never a PIN-guess signal: retriesLeft stays
-// absent so the caller's classifier lands on PluginError, not InvalidPin).
+// retries left; 6300 → wrong value, retries left not said; 6983 → blocked.
+// Any other SW yields std::nullopt so each verb applies its own fallback /
+// default mapping (every unclassified SW is a plugin-level condition, never
+// a PIN-guess signal: retriesLeft stays absent so the caller's classifier
+// lands on PluginError, not InvalidPin).
 std::optional<PinResult> classifyPinSw(const LibreSCRS::SmartCard::Internal::APDUResponse& resp)
 {
     if (resp.isSuccess())
         return PinResult{true, -1, false};
     if (resp.sw1 == 0x63 && (resp.sw2 & 0xF0) == 0xC0)
         return PinResult{false, resp.sw2 & 0x0F, false};
+    if (resp.statusWord() == 0x6300)
+        return PinResult{false, -1, false};
     if (resp.statusWord() == 0x6983)
         return PinResult{false, 0, true};
     return std::nullopt;
@@ -980,8 +983,13 @@ std::optional<PinResult> PKCS15Card::activateKeyObject(std::uint8_t keyReference
     // The reference is the one the PIN's record carries, so a card that does not know it is not asked under
     // another.
     const auto verdict = classifyPinSw(sendVerify(pin.pinReference, &pinData));
-    if (!verdict || !verdict->success)
-        return verdict;
+    if (!verdict)
+        return std::nullopt;
+    if (!verdict->success) {
+        // A refusal that says neither the tries left nor blocked would read as a key that did not activate.
+        const bool told = verdict->blocked || verdict->retriesLeft >= 0;
+        return told ? verdict : std::nullopt;
+    }
 
     // The card accepted the PIN, so nothing it answers now is a verdict on it: no tries are read from it. The
     // identifier is the object's own, as it was read.
@@ -1052,9 +1060,9 @@ PKCS15Card::sendVerify(uint8_t reference, const LibreSCRS::SmartCard::Internal::
 std::optional<PinResult> PKCS15Card::verifyLadder(const PinInfo& pin,
                                                   const LibreSCRS::SmartCard::Internal::SecureBuffer* pinData)
 {
-    // A verdict on the PIN (accepted, wrong 63Cx, blocked 6983) ends the
-    // ladder: a wrong PIN tried on another reference would burn another
-    // try, and a blocked one is not "no reference worked".
+    // A verdict on the PIN (accepted, wrong 63Cx or 6300, blocked 6983)
+    // ends the ladder: a wrong PIN tried on another reference would burn
+    // another try, and a blocked one is not "no reference worked".
     if (auto verdict = classifyPinSw(sendVerify(pin.pinReference, pinData)))
         return verdict;
     // The card did not recognise the reference (6A86/6A88/...): try it

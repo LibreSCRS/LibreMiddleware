@@ -1945,9 +1945,10 @@ public:
             const auto r = card.activateKeyObject(keyInfo.keyReference, keyObjectDf(keyInfo, applicationPathOf(card)),
                                                   *pinInfo, pinValue);
             if (!r) {
-                // The card neither accepted nor refused the PIN: the key
-                // did not read as deactivated a second time, or the card
-                // gave no verdict on the PIN. The key got no command.
+                // The card did not accept the PIN: the key did not read as
+                // deactivated a second time, or the card gave no verdict on
+                // the PIN or refused it without a count. The key got no
+                // command.
                 result.outcome = LibreSCRS::Plugin::PINResultOutcome::PluginError;
             } else if (r->success) {
                 result.outcome = LibreSCRS::Plugin::PINResultOutcome::Ok;

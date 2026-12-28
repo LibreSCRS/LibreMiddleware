@@ -2008,6 +2008,11 @@ void knowNoSuchPin(SdoRig& rig, CardPlugin&)
     rig.card->refuseNext(0x20, 0x6A88);
 }
 
+void refuseThePinWithoutACount(SdoRig& rig, CardPlugin&)
+{
+    rig.card->refuseNext(0x20, 0x6300);
+}
+
 void stopAnsweringAfterThePin(SdoRig& rig, CardPlugin&)
 {
     rig.card->dropAfter(0x20);
@@ -2043,6 +2048,7 @@ constexpr ActivationScenario kActivationScenarios[] = {
     {"blocked PIN", cardWithADeactivatedKeyAndABlockedPin, &kSignaturePinValue, nullptr},
     {"unread PIN", cardWithADeactivatedKeyAndAnUnreadPin, &kSignaturePinValue, nullptr},
     {"wrong PIN", measuredCardWithKeysOutOfTransport, &kWrongSignaturePinValue, nullptr},
+    {"wrong PIN, no count", measuredCardWithKeysOutOfTransport, &kSignaturePinValue, refuseThePinWithoutACount},
     {"short PIN", measuredCardWithKeysOutOfTransport, &kShortValue, nullptr},
     {"unknown PIN reference", measuredCardWithKeysOutOfTransport, &kSignaturePinValue, knowNoSuchPin},
     {"strict select", cardWithADeactivatedKeyAndStrictSelect, &kSignaturePinValue, nullptr},
@@ -2206,6 +2212,18 @@ TEST(Pkcs15KeyObjectActivation, RefusalAfterAnAcceptedPinIsNotAPinVerdict)
     EXPECT_FALSE(run.result.retriesLeft.has_value());
     EXPECT_FALSE(run.result.blocked);
     EXPECT_EQ(run.card().pin(kSignaturePinRef).retriesLeft, 3);
+}
+
+// A PIN refused without a count of tries was still refused: the failure is not one of the key's activation.
+TEST(Pkcs15KeyObjectActivation, PinRefusedWithoutACountIsNotAnAcceptedPin)
+{
+    const auto run = activation("wrong PIN, no count");
+    ASSERT_NE(run.rig.card, nullptr);
+
+    EXPECT_EQ(run.result.outcome, PINResultOutcome::PluginError);
+    EXPECT_FALSE(run.result.retriesLeft.has_value());
+    EXPECT_FALSE(run.result.blocked);
+    expectSameCommands(commandsOtherThanReads(run.log(), 0), {verifyWith(kSignaturePinRef, kSignaturePinValue)});
 }
 
 // A key that is active needs nothing: its PIN is not presented.
@@ -2591,10 +2609,10 @@ TEST(Pkcs15KeyObjectActivation, CardLayerTellsAnAcceptedPinFromOneThatWasNot)
         EXPECT_EQ(result->retriesLeft, 2);
         EXPECT_EQ(countWith(rig.card.log, 0x44), 0u);
     }
-    {
-        SCOPED_TRACE("no verdict on the PIN");
+    for (const std::uint16_t statusWord : {0x6A88, 0x6300}) {
+        SCOPED_TRACE(statusWord);
         KeyLayerRig rig;
-        rig.card.refuseNext(0x20, 0x6A88);
+        rig.card.refuseNext(0x20, statusWord);
         pkcs15::PKCS15Card card(rig.channel);
         const auto result = card.activateKeyObject(kSignatureKeyObject, kInSignatureDf, signaturePinRecord(),
                                                    kSignaturePinValue.view());

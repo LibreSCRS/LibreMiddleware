@@ -134,6 +134,8 @@ struct CensusCard : ScriptedPkcs15Card
     /// The wrong PIN that spends the last try is answered 63C0 rather than
     /// 6983 (some cards do); the VERIFY after it is 6983 either way.
     bool lastTryAnswers63C0 = false;
+    /// A wrong PIN is answered 6300: refused, with no count of the tries left.
+    bool countsNoTries = false;
     /// MSE SET and PSO COMPUTE DIGITAL SIGNATURE (a fixed 256-byte signature).
     bool answersSigning = false;
     /// PSO COMPUTE DIGITAL SIGNATURE body when signing is answered. Unset: the
@@ -185,6 +187,8 @@ protected:
                 return APDUResponse{{}, 0x90, 0x00};
             }
             --triesLeft;
+            if (countsNoTries)
+                return APDUResponse{{}, 0x63, 0x00};
             if (triesLeft == 0)
                 return lastTryAnswers63C0 ? APDUResponse{{}, 0x63, 0xC0} : APDUResponse{{}, 0x69, 0x83};
             return APDUResponse{{}, 0x63, static_cast<std::uint8_t>(0xC0 | triesLeft)};
@@ -767,6 +771,38 @@ TEST(Pkcs15CardSignPin, RefusedPinIsPresentedOnceAndKeptForTheCaller)
             EXPECT_TRUE(pkcs15::refusalBlocksPin(*card.pinRefusal()));
         }
     }
+}
+
+// ISO/IEC 7816-4: 6300 is a wrong PIN too, from a card that does not say how
+// many tries are left.
+TEST(Pkcs15CardSignPin, APinRefusedWithoutACountIsPresentedOnce)
+{
+    auto rig = makeSigningRig("AA Card Reader 3", true);
+    rig.card->countsNoTries = true;
+    auto& conn = LibreSCRS::SmartCard::Internal::connectionOf(*rig.session);
+    PlainChannel channel(conn, pkcs15Aid());
+    pkcs15::PKCS15Card card(channel);
+    const auto profile = card.readProfile();
+    ASSERT_FALSE(profile.privateKeys.empty());
+    ASSERT_FALSE(profile.pins.empty());
+    auto pin = profile.pins[0];
+    pin.localBitFallback = true;
+    pin.path = {0x3F, 0x00, 0x50, 0x15};
+
+    const auto presented = [&log = rig.card->log] { return std::ranges::count_if(log, isVerifyWithPin); };
+    const auto before = presented();
+    EXPECT_THROW((void)card.sign(profile.privateKeys[0], "0000", pin, kToBeSigned, kToBeSigned,
+                                 pkcs15::SignScheme::RsaPkcs1, [](std::span<const std::uint8_t>) { return true; }),
+                 std::runtime_error);
+    EXPECT_EQ(presented() - before, 1);
+    ASSERT_TRUE(card.pinRefusal().has_value());
+    EXPECT_FALSE(card.pinRefusal()->success);
+    EXPECT_FALSE(pkcs15::refusalBlocksPin(*card.pinRefusal()));
+
+    const auto verdict = card.verifyPIN(pin, "0000");
+    EXPECT_FALSE(verdict.success);
+    EXPECT_EQ(verdict.retriesLeft, -1);
+    EXPECT_EQ(presented() - before, 2);
 }
 
 // ---------------------------------------------------------------------------

@@ -1195,6 +1195,10 @@ Notable user-visible changes per release. Format follows
   failure read as an unavailable reader; it is now classified by the PC/SC
   code, on Linux and macOS alike (`NoCardPresent`, `ProtocolError`,
   `SessionRefused`).
+- **A wrong PIN is sent once to a card that does not count the tries.** A card
+  may refuse a PIN with `6300`, which does not say how many tries are left. The
+  PKCS#15 plugin did not take that for a refusal and sent the same PIN again,
+  under another reference or path; each time could cost a try.
 - **Card answers and PINs are wiped from transport buffers**, and an OpenSC
   RSA decryption no longer leaves its plaintext in freed memory. The OpenSC
   plugin also finds every key and certificate on a card that holds more than
