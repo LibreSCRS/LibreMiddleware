@@ -40,13 +40,15 @@ nlohmann::json entryEtsiU(const nlohmann::json& entry)
 }
 
 /// True when @p etsiU carries at least one component named @p key
-/// (`sigTst`, `rVals`, `arcTst`).
+/// (`sigTst`, `rVals`, `arcTst`). A component is the base64url string of its
+/// JSON.
 bool etsiUHasComponent(const nlohmann::json& etsiU, const char* key)
 {
     if (!etsiU.is_array())
         return false;
     for (const auto& component : etsiU) {
-        if (component.is_object() && component.contains(key))
+        const auto json = libresign::native_utils::base64urlDecode(component.get<std::string>());
+        if (nlohmann::json::parse(json).contains(key))
             return true;
     }
     return false;

@@ -3,6 +3,8 @@
 
 #include "signing_test_support.h"
 
+#include "native/native_utils.h"
+
 #include <gmock/gmock.h>
 
 #include <algorithm>
@@ -14,11 +16,11 @@
 #include <iostream>
 #include <memory>
 #include <string_view>
-#include <thread>
 
 #include <openssl/bio.h>
 #include <openssl/cms.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/x509.h>
 
 #ifdef LIBRESIGN_HAS_DSS_ORACLE
@@ -109,15 +111,15 @@ struct SigningTestEnvironment::Impl
 std::unique_ptr<SigningTestEnvironment::Impl> SigningTestEnvironment::impl;
 
 namespace {
-/// Hard-stop when the run declared the ETSI validator mandatory and it is not
-/// there.
+/// Hard-stop when the ETSI validator the run needs is not there, or is not the
+/// one the source beside it describes.
 ///
 /// Deliberately not `FAIL()`. Measured: a fatal failure inside a global
 /// `Environment::SetUp` makes gtest skip every test and still exit **0**, so a
 /// CI leg with no validator archive printed the diagnostic and reported a
 /// green run — the exact failure mode the mandatory mode exists to remove. A
 /// non-zero process exit is the only signal `ctest` reads.
-[[noreturn]] void dieBecauseOracleIsMandatory(const std::string& why)
+[[noreturn]] void dieWithoutOracle(const std::string& why)
 {
     std::cerr << "[SigningTestEnvironment] " << why << "\n";
     std::cerr.flush();
@@ -133,9 +135,8 @@ void SigningTestEnvironment::SetUp()
 
     if (!std::filesystem::exists(jarPath)) {
         if (dssOracleIsMandatory())
-            dieBecauseOracleIsMandatory("LIBRESCRS_REQUIRE_DSS_ORACLE=1 but the ETSI validator archive is missing at " +
-                                        jarPath +
-                                        ". Build it with: mvn -B -DskipTests -f tools/dss-service/pom.xml package");
+            dieWithoutOracle("LIBRESCRS_REQUIRE_DSS_ORACLE=1 but the ETSI validator archive is missing at " + jarPath +
+                             ". Build it with: mvn -B -DskipTests -f tools/dss-service/pom.xml package");
         std::cerr << "[SigningTestEnvironment] DSS JAR not found at " << jarPath << ", validation will be skipped\n";
         return;
     }
@@ -147,9 +148,12 @@ void SigningTestEnvironment::SetUp()
     impl->dssManager = std::make_unique<DSSServiceManager>(std::move(cfg));
     auto result = impl->dssManager->ensureRunning();
     if (!result) {
+        // An archive that is there but old would judge by yesterday's service,
+        // so it stops the run whether or not the validator is mandatory.
+        if (result.stale)
+            dieWithoutOracle(result.error);
         if (dssOracleIsMandatory())
-            dieBecauseOracleIsMandatory("LIBRESCRS_REQUIRE_DSS_ORACLE=1 but the ETSI validator failed to start: " +
-                                        result.error);
+            dieWithoutOracle("LIBRESCRS_REQUIRE_DSS_ORACLE=1 but the ETSI validator failed to start: " + result.error);
         std::cerr << "[SigningTestEnvironment] DSS failed to start: " << result.error << "\n";
         impl->dssManager.reset();
         return;
@@ -157,31 +161,6 @@ void SigningTestEnvironment::SetUp()
 
     impl->baseUrl = result.baseUrl;
     impl->socketPath = impl->dssManager->unixSocketPath();
-
-    // Spring Boot reactive bind can lag a few seconds behind subprocess
-    // spawn; under j4 parallel tests the very first POST otherwise sees
-    // "HTTP 0: Could not connect to server". Poll /health for up to 30s
-    // before declaring the oracle ready.
-    {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-        bool ready = false;
-        while (std::chrono::steady_clock::now() < deadline) {
-            auto h = dss_http::get(impl->socketPath, impl->baseUrl + "/health", 1);
-            if (h.statusCode == 200) {
-                ready = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        }
-        if (!ready) {
-            if (dssOracleIsMandatory())
-                dieBecauseOracleIsMandatory(
-                    "LIBRESCRS_REQUIRE_DSS_ORACLE=1 but the ETSI validator did not become ready within 30s");
-            std::cerr << "[SigningTestEnvironment] DSS oracle did not become ready within 30s\n";
-            impl->dssManager.reset();
-            return;
-        }
-    }
 
     // Configure trust with the national TL. Opt-in: the levels and the
     // structural warnings this suite asserts are properties of the bytes and
@@ -244,6 +223,18 @@ libresign::DSSServiceManager* SigningTestEnvironment::manager()
 bool SigningTestEnvironment::trustConfigured()
 {
     return impl && impl->trustOk;
+}
+
+bool SigningTestEnvironment::trustOnly(const std::vector<std::vector<std::uint8_t>>& anchors)
+{
+    if (!available())
+        return false;
+    nlohmann::json config;
+    config["trustedCertificates"] = nlohmann::json::array();
+    for (const auto& der : anchors)
+        config["trustedCertificates"].push_back(native_utils::base64Encode(der));
+    const auto response = dss_http::postJson(impl->socketPath, impl->baseUrl + "/config", config.dump(), 30);
+    return response.statusCode == 200;
 }
 
 // ---- Validate signature ----
@@ -351,6 +342,10 @@ libresign::DSSServiceManager* SigningTestEnvironment::manager()
     return nullptr;
 }
 bool SigningTestEnvironment::trustConfigured()
+{
+    return false;
+}
+bool SigningTestEnvironment::trustOnly(const std::vector<std::vector<std::uint8_t>>& /*anchors*/)
 {
     return false;
 }

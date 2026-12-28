@@ -29,6 +29,7 @@ public:
     {
         std::string baseUrl; // empty on failure
         std::string error;   // empty on success
+        bool stale = false;  // the archive was built from other sources than those beside it
         explicit operator bool() const noexcept
         {
             return error.empty();
@@ -63,6 +64,9 @@ public:
     }
 
 private:
+    // Why the running archive was not built from the project it lies in; empty
+    // when it was, or when no project surrounds it.
+    std::string staleAgainstSources() const;
     bool waitForHealth(std::chrono::seconds timeout);
 
     // CDS (Class Data Sharing) support for faster JVM startup.

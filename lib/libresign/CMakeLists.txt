@@ -35,8 +35,8 @@ set(LIBRESIGN_SOURCES
     src/native/cades_module.cpp
     src/native/pades_module.cpp
     src/native/pdf_dss.cpp
+    src/native/pdf_form.cpp
     src/native/pdf_doc_timestamp.cpp
-    src/native/jcs.cpp
     src/native/jades_module.cpp
     src/native/xades_module.cpp
     src/native/asic_module.cpp
@@ -66,8 +66,8 @@ set(LIBRESIGN_HEADERS
     src/native/cades_module.h
     src/native/pades_module.h
     src/native/pdf_dss.h
+    src/native/pdf_form.h
     src/native/pdf_doc_timestamp.h
-    src/native/jcs.h
     src/native/jades_module.h
     src/native/xades_module.h
     src/native/asic_module.h

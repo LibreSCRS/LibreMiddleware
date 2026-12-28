@@ -3,7 +3,6 @@
 
 #include <gtest/gtest.h>
 
-#include "ec_test_key.h"
 #include "loopback_http_server.h"
 #include "mock_tsa_server.h"
 #include "native/cades_module.h"
@@ -13,17 +12,19 @@
 #include "native/xades_module.h"
 #include "signing_keys.h"
 #include "signing_test_support.h"
+#include "test_authority.h"
 
 #include <openssl/cms.h>
 #include <openssl/evp.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
-#include <atomic>
+#include <algorithm>
 #include <cstdlib>
 #include <ctime>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
@@ -464,94 +465,23 @@ TEST(RevocationClient, FetchCrlRefusesARedirectToAPrivateAddressAndAnEndlessOne)
 }
 
 namespace {
-// A signing key whose certificate names a CRL and an OCSP responder, and the
-// authority behind both. The CRL is 8 MB, past what a PDF signature's own
-// space takes.
-class NationalAuthority
+// The test authority with the chain already completed from a Trusted List, for
+// the modules below the service that completes it. Its CRL is 8 MB, past what a
+// PDF signature's own space takes.
+class NationalAuthority : public test::TestAuthority
 {
 public:
-    // @p ocspStatus: what the responder says of the certificate; without one
-    // it does not answer.
+    // @p ocspStatus: what the responder says of the signer's and of the
+    // time-stamping certificate; without one it does not answer.
     explicit NationalAuthority(std::optional<int> ocspStatus)
+        : TestAuthority({.ocspStatus = ocspStatus, .tsaOcspStatus = ocspStatus, .crlBytes = 8 * 1024 * 1024})
     {
-        auto env = makeCaAndLeaf();
-        addExtension(env.leaf.get(), NID_crl_distribution_points, "URI:http://ca.example/a.crl");
-        addExtension(env.leaf.get(), NID_info_access, "OCSP;URI:http://ocsp.example/");
-        X509_sign(env.leaf.get(), env.caKey.get(), EVP_sha256());
-
-        auto list = makeCrl(env.ca.get(), env.caKey.get(), nullptr);
-        std::unique_ptr<ASN1_IA5STRING, decltype(&ASN1_IA5STRING_free)> filler(ASN1_IA5STRING_new(),
-                                                                               &ASN1_IA5STRING_free);
-        ASN1_STRING_set(filler.get(), std::string(8 * 1024 * 1024, 'x').data(), 8 * 1024 * 1024);
-        X509_CRL_add1_ext_i2d(list.get(), NID_netscape_comment, filler.get(), 0, 0);
-        X509_CRL_sign(list.get(), env.caKey.get(), EVP_sha256());
-        crl = der(i2d_X509_CRL, list.get());
-
-        if (ocspStatus)
-            ocsp = ocspAnswer(env, *ocspStatus);
-        chain = {der(i2d_X509, env.leaf.get()), der(i2d_X509, env.ca.get())};
-        softKey = {std::move(env.leafKey), chain.front(), 32};
-        key.setResolvedChain(chain, ChainTermination::AnchorTerminated);
-
-        ::setenv("http_proxy", server.url("").c_str(), 1);
-        ::setenv("no_proxy", "127.0.0.1", 1); // the timestamp authority
-        tsa.url = tsaServer.url();
+        key().setResolvedChain(chain(), ChainTermination::AnchorTerminated);
+        tsa.url = tsaUrl();
         tsa.trust.anchors = {test::MockTsaServer::trustAnchor()};
     }
 
-    ~NationalAuthority()
-    {
-        ::unsetenv("http_proxy");
-        ::unsetenv("no_proxy");
-    }
-
-    std::vector<std::vector<uint8_t>> chain;
-    std::atomic<int> crlRequests{0};
-    LibreSCRS::TestSupport::EcTestKey softKey;
-    test::SoftSigningKey key{softKey};
     TSAConfig tsa;
-
-private:
-    template <typename T, typename F>
-    static std::vector<uint8_t> der(F encode, T* object)
-    {
-        std::vector<uint8_t> bytes(static_cast<std::size_t>(encode(object, nullptr)));
-        unsigned char* out = bytes.data();
-        encode(object, &out);
-        return bytes;
-    }
-
-    static void addExtension(X509* cert, int nid, const char* value)
-    {
-        X509_EXTENSION* extension = X509V3_EXT_conf_nid(nullptr, nullptr, nid, value);
-        X509_add_ext(cert, extension, -1);
-        X509_EXTENSION_free(extension);
-    }
-
-    static std::vector<uint8_t> ocspAnswer(const CaAndLeaf& env, int status)
-    {
-        LibreSCRS::Internal::Crypto::OcspBasicPtr basic(OCSP_BASICRESP_new());
-        OCSP_CERTID* id = OCSP_cert_to_id(EVP_sha256(), env.leaf.get(), env.ca.get());
-        Asn1TimePtr now(X509_gmtime_adj(nullptr, 0));
-        OCSP_basic_add1_status(basic.get(), id, status, 0, status == V_OCSP_CERTSTATUS_REVOKED ? now.get() : nullptr,
-                               now.get(), nullptr);
-        OCSP_CERTID_free(id);
-        OCSP_basic_sign(basic.get(), env.ca.get(), env.caKey.get(), EVP_sha256(), nullptr, 0);
-        LibreSCRS::Internal::Crypto::OcspRespPtr response(
-            OCSP_response_create(OCSP_RESPONSE_STATUS_SUCCESSFUL, basic.get()));
-        return der(i2d_OCSP_RESPONSE, response.get());
-    }
-
-    std::vector<uint8_t> crl;
-    std::vector<uint8_t> ocsp; // empty: the responder does not answer
-    test::MockTsaServer tsaServer;
-    // An OCSP request is posted, a CRL is fetched with no body.
-    test::LoopbackHttpServer server{"application/octet-stream", [this](std::span<const uint8_t> body) {
-                                        if (!body.empty())
-                                            return ocsp;
-                                        ++crlRequests;
-                                        return crl;
-                                    }};
 };
 
 X509* parseDer(const std::vector<uint8_t>& bytes)
@@ -567,14 +497,14 @@ TEST(RevocationClient, CrlIsFetchedOnlyWhenOcspGivesNoEvidence)
 {
     for (const bool ocspAnswers : {true, false}) {
         NationalAuthority authority(ocspAnswers ? std::optional<int>(V_OCSP_CERTSTATUS_GOOD) : std::nullopt);
-        X509Ptr leaf(parseDer(authority.chain[0]));
-        X509Ptr ca(parseDer(authority.chain[1]));
+        X509Ptr leaf(parseDer(authority.chain()[0]));
+        X509Ptr ca(parseDer(authority.chain()[1]));
         const auto data =
             RevocationClient{}.collectForChain({leaf.get(), ca.get()}, ChainTermination::AnchorTerminated);
         EXPECT_TRUE(data.certsWithoutRevocation.empty());
         EXPECT_EQ(data.ocspResponses.size(), ocspAnswers ? 1U : 0U);
         EXPECT_EQ(data.crls.size(), ocspAnswers ? 0U : 1U);
-        EXPECT_EQ(authority.crlRequests.load(), ocspAnswers ? 0 : 1);
+        EXPECT_EQ(authority.crlRequests(), ocspAnswers ? 0 : 1);
     }
 }
 
@@ -583,41 +513,45 @@ TEST(RevocationClient, CrlIsFetchedOnlyWhenOcspGivesNoEvidence)
 TEST(RevocationClient, CrlDoesNotOverruleARevokedOcspStatus)
 {
     NationalAuthority authority(V_OCSP_CERTSTATUS_REVOKED);
-    X509Ptr leaf(parseDer(authority.chain[0]));
-    X509Ptr ca(parseDer(authority.chain[1]));
+    X509Ptr leaf(parseDer(authority.chain()[0]));
+    X509Ptr ca(parseDer(authority.chain()[1]));
     const auto data = RevocationClient{}.collectForChain({leaf.get(), ca.get()}, ChainTermination::AnchorTerminated);
     EXPECT_EQ(data.certsWithoutRevocation.size(), 1U);
     EXPECT_TRUE(data.crls.empty());
 }
 
-// RevocationValues ::= SEQUENCE { ..., ocspVals [1] SEQUENCE OF BasicOCSPResponse }
-TEST(RevocationClient, CmsLongTermSignatureCarriesABasicOcspResponse)
+// A CAdES baseline signature carries its evidence in SignedData.crls, an OCSP
+// response as id-ri-ocsp-response, and may not carry revocation-values.
+TEST(RevocationClient, CmsLongTermSignatureCarriesItsEvidenceInTheSignedData)
 {
-    NationalAuthority authority(V_OCSP_CERTSTATUS_GOOD);
-    const auto result = CAdESModule{}.sign({'a'}, authority.key, SignatureLevel::B_LT, authority.tsa);
-    ASSERT_TRUE(result.success) << result.errorMessage;
-    const unsigned char* in = result.signedDocument.data();
-    CMS_ContentInfo* cms = d2i_CMS_ContentInfo(nullptr, &in, static_cast<long>(result.signedDocument.size()));
-    ASSERT_NE(cms, nullptr);
-    CMS_SignerInfo* signer = sk_CMS_SignerInfo_value(CMS_get0_SignerInfos(cms), 0);
-    ASN1_OBJECT* oid = OBJ_txt2obj("1.2.840.113549.1.9.16.2.24", 1);
-    X509_ATTRIBUTE* values = CMS_unsigned_get_attr(signer, CMS_unsigned_get_attr_by_OBJ(signer, oid, -1));
-    ASN1_OBJECT_free(oid);
-    ASSERT_NE(values, nullptr);
-    const ASN1_STRING* sequence = X509_ATTRIBUTE_get0_type(values, 0)->value.sequence;
-    const unsigned char* at = ASN1_STRING_get0_data(sequence);
-    // RevocationValues, [1], SEQUENCE OF: step into each.
-    for (const int tag : {V_ASN1_SEQUENCE, 1, V_ASN1_SEQUENCE}) {
-        long length = 0;
-        int found = 0;
-        int cls = 0;
-        ASN1_get_object(&at, &length, &found, &cls, ASN1_STRING_length(sequence));
-        EXPECT_EQ(found, tag);
+    constexpr unsigned char kOcspResponse[] = {0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x10, 0x02};
+    for (const bool ocspAnswers : {true, false}) {
+        SCOPED_TRACE(ocspAnswers ? "OCSP" : "CRL");
+        NationalAuthority authority(ocspAnswers ? std::optional(V_OCSP_CERTSTATUS_GOOD) : std::nullopt);
+        const auto result = CAdESModule{}.sign({'a'}, authority.key(), SignatureLevel::B_LT, authority.tsa);
+        ASSERT_TRUE(result.success) << result.errorMessage;
+        const unsigned char* in = result.signedDocument.data();
+        const LibreSCRS::Internal::Crypto::CmsPtr cms(
+            d2i_CMS_ContentInfo(nullptr, &in, static_cast<long>(result.signedDocument.size())));
+        ASSERT_NE(cms, nullptr);
+        CMS_SignerInfo* signer = sk_CMS_SignerInfo_value(CMS_get0_SignerInfos(cms.get()), 0);
+        const LibreSCRS::Internal::Crypto::Asn1ObjectPtr values(OBJ_txt2obj("1.2.840.113549.1.9.16.2.24", 1));
+        EXPECT_LT(CMS_unsigned_get_attr_by_OBJ(signer, values.get(), -1), 0);
+
+        // One CRL covers the signer and the time-stamping certificate; an OCSP
+        // response is about one certificate.
+        STACK_OF(X509_CRL)* crls = CMS_get1_crls(cms.get());
+        EXPECT_EQ(crls ? sk_X509_CRL_num(crls) : 0, ocspAnswers ? 0 : 1);
+        sk_X509_CRL_pop_free(crls, X509_CRL_free);
+        int responses = 0;
+        std::span<const uint8_t> rest(result.signedDocument);
+        for (auto hit = std::ranges::search(rest, kOcspResponse); !hit.empty();
+             hit = std::ranges::search(rest, kOcspResponse)) {
+            ++responses;
+            rest = {hit.end(), rest.end()};
+        }
+        EXPECT_EQ(responses, ocspAnswers ? 2 : 0);
     }
-    LibreSCRS::Internal::Crypto::OcspBasicPtr basic(
-        d2i_OCSP_BASICRESP(nullptr, &at, ASN1_STRING_get0_data(sequence) + ASN1_STRING_length(sequence) - at));
-    EXPECT_NE(basic, nullptr);
-    CMS_ContentInfo_free(cms);
 }
 
 // The evidence goes into the document security store, once. A CRL inside the
@@ -628,13 +562,13 @@ TEST(RevocationClient, PdfLongTermSignatureTakesALargeCrl)
     const std::vector<uint8_t> pdf(text.begin(), text.end());
     for (const auto level : {SignatureLevel::B_LT, SignatureLevel::B_LTA}) {
         NationalAuthority authority(std::nullopt);
-        const auto result = PAdESModule{}.sign(pdf, authority.key, level, authority.tsa, {});
+        const auto result = PAdESModule{}.sign(pdf, authority.key(), level, authority.tsa, {});
         ASSERT_TRUE(result.success) << result.errorMessage;
         EXPECT_NE(std::string(result.signedDocument.begin(), result.signedDocument.end()).find("/CRLs"),
                   std::string::npos);
         EXPECT_LT(result.signedDocument.size(), 9U * 1024 * 1024);
         if (level == SignatureLevel::B_LT) {
-            EXPECT_TRUE(test::padesSignatureVerifies(result.signedDocument, authority.chain[0]));
+            EXPECT_TRUE(test::padesSignatureVerifies(result.signedDocument, authority.chain()[0]));
         }
     }
 }
@@ -647,7 +581,7 @@ TEST(RevocationClient, XmlSignatureWithALargeCrlTakesASecondSigner)
     for (const auto packaging : {SignaturePackaging::Enveloped, SignaturePackaging::Detached}) {
         NationalAuthority authority(std::nullopt);
         const auto first =
-            XAdESModule{}.sign(xml, "a.xml", authority.key, SignatureLevel::B_LT, packaging, authority.tsa);
+            XAdESModule{}.sign(xml, "a.xml", authority.key(), SignatureLevel::B_LT, packaging, authority.tsa);
         ASSERT_TRUE(first.success) << first.errorMessage;
         test::SoftSigningKey second(test::validSignerKey());
         const auto both =

@@ -13,6 +13,7 @@
 #include <climits>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtrCms.h>
 #include <LibreSCRS_internal/Crypto/SystemCaStore.h>
@@ -32,12 +33,30 @@ using LibreSCRS::Internal::Crypto::Asn1IntegerPtr;
 using LibreSCRS::Internal::Crypto::BnPtr;
 using LibreSCRS::Internal::Crypto::TsReqPtr;
 using LibreSCRS::Internal::Crypto::TsRespPtr;
+using LibreSCRS::Internal::Crypto::X509StackBorrowedPtr;
 using LibreSCRS::Internal::Crypto::X509StorePtr;
+
+/// The path of @p token's signer that verifies against @p store, DER; what it
+/// holds is said at TSAResult::signerChain.
+std::vector<std::vector<uint8_t>> signerPath(PKCS7* token, X509_STORE* store)
+{
+    const X509StackBorrowedPtr signers(PKCS7_get0_signers(token, nullptr, 0));
+    const std::unique_ptr<X509_STORE_CTX, decltype(&X509_STORE_CTX_free)> ctx(X509_STORE_CTX_new(),
+                                                                              &X509_STORE_CTX_free);
+    if (!signers || sk_X509_num(signers.get()) != 1 || !ctx ||
+        X509_STORE_CTX_init(ctx.get(), store, sk_X509_value(signers.get(), 0), token->d.sign->cert) != 1 ||
+        X509_STORE_CTX_set_purpose(ctx.get(), X509_PURPOSE_TIMESTAMP_SIGN) != 1 || X509_verify_cert(ctx.get()) != 1)
+        throw std::runtime_error("cannot rebuild the path of a verified time-stamp token: " + opensslError());
+    std::vector<std::vector<uint8_t>> path;
+    const STACK_OF(X509)* certs = X509_STORE_CTX_get0_chain(ctx.get());
+    for (int i = 0; i < sk_X509_num(certs); ++i)
+        path.push_back(derEncode(i2d_X509, sk_X509_value(certs, i)));
+    return path;
+}
 
 /// Empty when @p token's signer chains to @p anchors or, if @p systemStore, to
 /// the operating system's store (the one chain validation and the https client
-/// trust); otherwise
-/// why it does not.
+/// trust); otherwise why it does not.
 ///
 /// TS_RESP_verify_signature checks the CMS signature over the TSTInfo, that
 /// the ESS signing-certificate attribute names the certificate that signed,
@@ -46,7 +65,10 @@ using LibreSCRS::Internal::Crypto::X509StorePtr;
 /// §2.3). A Trusted List names a time-stamping unit as often as the CA above
 /// it, so every certificate in the store is an anchor as it is
 /// (PARTIAL_CHAIN), the rule TrustStore::validateChain applies.
-std::string untrustedSigner(PKCS7* token, const std::vector<std::vector<uint8_t>>& anchors, bool systemStore)
+///
+/// On success @p chain receives the path from the signer to its anchor.
+std::string untrustedSigner(PKCS7* token, const std::vector<std::vector<uint8_t>>& anchors, bool systemStore,
+                            std::vector<std::vector<uint8_t>>& chain)
 {
     X509StorePtr store(X509_STORE_new());
     if (!store)
@@ -61,9 +83,10 @@ std::string untrustedSigner(PKCS7* token, const std::vector<std::vector<uint8_t>
     X509_STORE_set_flags(store.get(), X509_V_FLAG_PARTIAL_CHAIN);
 
     ERR_clear_error();
-    if (TS_RESP_verify_signature(token, nullptr, store.get(), nullptr) == 1)
-        return {};
-    return opensslError();
+    if (TS_RESP_verify_signature(token, nullptr, store.get(), nullptr) != 1)
+        return opensslError();
+    chain = signerPath(token, store.get());
+    return {};
 }
 
 } // namespace
@@ -243,12 +266,12 @@ TSAResult TSAClient::timestamp(const std::vector<uint8_t>& hash, const TSAReques
     //    echo them into a token of their own; only a signature that chains to
     //    an anchor says a trusted authority issued it. The deferred anchors
     //    are asked for only when the token does not verify without them.
-    auto why = untrustedSigner(token, request.trust.anchors, request.trust.includeSystemTrustStore);
+    auto why = untrustedSigner(token, request.trust.anchors, request.trust.includeSystemTrustStore, result.signerChain);
     if (!why.empty() && request.trust.deferredAnchors) {
         auto anchors = request.trust.deferredAnchors();
         if (!anchors.empty()) {
             anchors.insert(anchors.end(), request.trust.anchors.begin(), request.trust.anchors.end());
-            why = untrustedSigner(token, anchors, request.trust.includeSystemTrustStore);
+            why = untrustedSigner(token, anchors, request.trust.includeSystemTrustStore, result.signerChain);
         }
     }
     if (!why.empty()) {

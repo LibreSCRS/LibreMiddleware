@@ -3,6 +3,7 @@
 
 #include "pdf_value.h"
 
+#include <algorithm>
 #include <format>
 #include <stdexcept>
 #include <string_view>
@@ -212,6 +213,37 @@ std::string pdfEscapeString(const std::string& s)
     return out;
 }
 
+namespace {
+
+/// The bytes @p value as a string token. They are what the document has, in
+/// whatever encoding, so unlike the text pdfEscapeString takes they are not
+/// converted.
+std::string stringToken(const std::string& value)
+{
+    if (std::ranges::all_of(value, [](unsigned char c) { return c < 0x80; }))
+        return pdfEscapeString(value);
+    std::string token = "<";
+    for (const unsigned char c : value)
+        token += std::format("{:02X}", c);
+    return token + ">";
+}
+
+/// @p name as a name token, ISO 32000-1 §7.3.5.
+std::string nameToken(const std::string& name)
+{
+    constexpr std::string_view kEscaped = "#()<>[]{}/%";
+    std::string token = "/";
+    for (const unsigned char c : name) {
+        if (c > ' ' && c < 0x7F && !kEscaped.contains(static_cast<char>(c)))
+            token += static_cast<char>(c);
+        else
+            token += std::format("#{:02X}", c);
+    }
+    return token;
+}
+
+} // namespace
+
 std::string PdfValue::serialize() const
 {
     return std::visit(
@@ -241,13 +273,9 @@ std::string PdfValue::serialize() const
                 }
                 return s;
             } else if constexpr (std::is_same_v<T, std::string>) {
-                // pdfEscapeString returns a complete PDF string token —
-                // either "(escaped)" for ASCII input or "<FEFFhex>" for
-                // input containing any non-ASCII byte (F21). No outer
-                // wrapping required.
-                return pdfEscapeString(arg);
+                return stringToken(arg);
             } else if constexpr (std::is_same_v<T, NameTag>) {
-                return "/" + arg.value;
+                return nameToken(arg.value);
             } else if constexpr (std::is_same_v<T, ArrayType>) {
                 std::string s = "[";
                 for (size_t i = 0; i < arg.size(); ++i) {
@@ -260,7 +288,7 @@ std::string PdfValue::serialize() const
             } else if constexpr (std::is_same_v<T, DictType>) {
                 std::string s = "<< ";
                 for (auto& [k, v] : arg) {
-                    s += "/" + k + " " + v.serialize() + " ";
+                    s += nameToken(k) + " " + v.serialize() + " ";
                 }
                 s += ">>";
                 return s;

@@ -8,6 +8,14 @@
 #include <string>
 #include <vector>
 
+struct ValidationTimestampInfo
+{
+    std::string indication;
+    std::string subIndication;
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
+};
+
 struct ValidationSignatureInfo
 {
     std::string level;
@@ -16,6 +24,7 @@ struct ValidationSignatureInfo
     std::string subIndication;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
+    std::vector<ValidationTimestampInfo> timestamps;
 };
 
 struct ValidationResult
@@ -34,7 +43,8 @@ public:
     {}
 
     ValidationResult validate(std::span<const uint8_t> signedDocument, const std::string& format,
-                              const std::string& packaging, std::span<const uint8_t> originalDocument = {});
+                              const std::string& packaging, std::span<const uint8_t> originalDocument = {},
+                              int timeoutSeconds = 60, const std::string& originalName = "original");
 
 private:
     std::string baseUrl;

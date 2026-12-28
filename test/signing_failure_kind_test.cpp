@@ -35,11 +35,12 @@ constexpr SignFailureKind kAll[] = {
     SignFailureKind::InvalidDocument,
     SignFailureKind::CertificateChainIncomplete,
     SignFailureKind::PinBlocked,
+    SignFailureKind::TsaRevocationFetchFailed,
 };
 
 TEST(SignFailureKindTest, ArrayLocksCardinality)
 {
-    EXPECT_EQ(sizeof(kAll) / sizeof(kAll[0]), 16u);
+    EXPECT_EQ(sizeof(kAll) / sizeof(kAll[0]), 17u);
 }
 
 TEST(SignFailureKindTest, EveryKindMapsToNonEmptyUserMessage)
@@ -80,6 +81,35 @@ TEST(SignFailureKindTest, DocumentContentKindsClassifyToInvalidDocument)
     EXPECT_EQ(classify(SignFailureKind::InvalidDocument), S::InvalidDocument);
     EXPECT_EQ(classify(SignFailureKind::PdfPreparationError), S::InvalidDocument);
     EXPECT_EQ(classify(SignFailureKind::InvalidInput), S::InvalidRequest);
+}
+
+// The caller learns from the status which certificate a long-term signature
+// was refused for, with the message of that reason and the engine's detail.
+TEST(SignFailureKindTest, LongTermRefusalsReachTheCallerWithTheirReason)
+{
+    using S = LibreSCRS::Signing::SigningResult::Status;
+    const struct
+    {
+        SignFailureKind kind;
+        S status;
+        const char* key;
+    } cases[] = {
+        {SignFailureKind::CertificateChainIncomplete, S::CertificateChainIncomplete,
+         "librescrs.error.sign.certificate_chain_incomplete"},
+        {SignFailureKind::RevocationFetchFailed, S::RevocationUnavailable,
+         "librescrs.error.sign.revocation_fetch_failed"},
+        {SignFailureKind::TsaRevocationFetchFailed, S::TsaRevocationUnavailable,
+         "librescrs.error.sign.tsa_revocation_fetch_failed"},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.key);
+        const auto result =
+            LibreSCRS::Signing::detail::engineFailure(libresign::makeFailure(c.kind, "which certificate, and why"));
+        EXPECT_EQ(result.status, c.status);
+        EXPECT_EQ(result.userMessage.key, c.key);
+        EXPECT_EQ(result.diagnosticDetail, "which certificate, and why");
+        EXPECT_FALSE(result.signedDocumentBytes.has_value());
+    }
 }
 
 } // namespace

@@ -115,7 +115,8 @@ HttpResponse postJson(const std::string& socketPath, const std::string& url, con
 
 HttpResponse postMultipart(const std::string& socketPath, const std::string& url, std::span<const uint8_t> document,
                            const std::string& fileName, const std::string& jsonMeta,
-                           std::span<const uint8_t> originalDocument, int timeoutSeconds)
+                           std::span<const uint8_t> originalDocument, int timeoutSeconds,
+                           const std::string& originalName)
 {
     std::string body;
     auto c = open(socketPath, url, timeoutSeconds, body);
@@ -125,7 +126,7 @@ HttpResponse postMultipart(const std::string& socketPath, const std::string& url
         const std::span meta(reinterpret_cast<const uint8_t*>(jsonMeta.data()), jsonMeta.size());
         addPart(mime.get(), "metadata", meta, nullptr, "application/json");
         if (!originalDocument.empty())
-            addPart(mime.get(), "originalDocument", originalDocument, "original", "application/octet-stream");
+            addPart(mime.get(), "originalDocument", originalDocument, originalName.c_str(), "application/octet-stream");
         curl_easy_setopt(c.get(), CURLOPT_MIMEPOST, mime.get());
     }
     return perform(c.get(), body);

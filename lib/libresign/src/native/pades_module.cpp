@@ -6,6 +6,7 @@
 #include "native/pdf_doc_timestamp.h"
 #include "utf8.h"
 #include "native/pdf_dss.h"
+#include "native/pdf_form.h"
 #include "native/signing_key.h"
 #include "native/visual_signature_layout.h"
 #include "native/revocation_client.h"
@@ -201,6 +202,24 @@ AppearanceData PAdESModule::createAppearanceStream(const VisualSignatureParams& 
     };
 }
 
+namespace {
+
+/// Whether @p page or a node above it has a /MediaBox (ISO 32000-1 §7.7.3.4).
+bool hasMediaBox(const PdfParser& parser, const PdfValue::DictType& page)
+{
+    // The nodes may lead in a circle; no real page tree is this deep.
+    constexpr int kMaxDepth = 256;
+    auto node = PdfValue::dict(page);
+    for (int i = 0; i < kMaxDepth && node.type() == PdfValueType::Dict; ++i) {
+        if (node.get("MediaBox").type() != PdfValueType::Null)
+            return true;
+        node = parser.resolve(node.get("Parent"));
+    }
+    return false;
+}
+
+} // namespace
+
 // ---- preparePdf ----
 
 PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdfData,
@@ -231,8 +250,8 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
     } else {
         pageIndex = visual.page - 1;
     }
-    int origPageObjNum = parser.pageObjectNumber(pageIndex);
-    std::string pageRef = std::format("{} 0 R", origPageObjNum);
+    const PdfRef origPage = parser.pageReference(pageIndex);
+    std::string pageRef = std::format("{} {} R", origPage.objNum, origPage.genNum);
 
     // 2. Allocate object numbers
     //    New objects: sigDict, sigField, catalog, [appearance + 6 font objects]
@@ -305,36 +324,12 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
     sigField << "<< /Type /Annot\n";
     sigField << "   /Subtype /Widget\n";
     sigField << "   /FT /Sig\n";
-    // PAdES multi-sign: every signature field MUST carry a unique /T
-    // name. DSS (and Adobe Acrobat) group signatures by field name; reusing
-    // "LibreSCRS_Sig" across incremental updates causes the second sig to
-    // be treated as a re-signing of the first, and the validator only
-    // reports one. Count prior sig fields in the existing AcroForm and
-    // suffix accordingly (LibreSCRS_Sig_1, _2, …) — the bare base name is
-    // kept for the first signature so existing PAdES single-sign outputs
-    // stay byte-compatible.
-    int priorSigFieldCount = 0;
-    if (catalog.type() == PdfValueType::Dict) {
-        auto existingAcroForm = catalog.get("AcroForm");
-        if (existingAcroForm.type() == PdfValueType::Dict) {
-            auto existingFields = existingAcroForm.get("Fields");
-            if (existingFields.type() == PdfValueType::Array) {
-                for (const auto& f : existingFields.asArray()) {
-                    if (f.type() == PdfValueType::Ref) {
-                        auto fieldObj = parser.readObject(f.asRef().objNum);
-                        if (fieldObj.type() == PdfValueType::Dict) {
-                            auto ft = fieldObj.get("FT");
-                            if (ft.type() == PdfValueType::Name && ft.asName() == "Sig")
-                                ++priorSigFieldCount;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    std::string sigFieldName = "LibreSCRS_Sig";
-    if (priorSigFieldCount > 0)
-        sigFieldName += "_" + std::to_string(priorSigFieldCount + 1);
+    // Every signature field must have a /T of its own: validators and Acrobat
+    // go by the name, and take a second field of the same name for the first
+    // one signed again. The number follows the signature fields there are; the
+    // first one has none.
+    const PdfForm form(parser, catalog);
+    const auto sigFieldName = form.freeName("LibreSCRS_Sig", form.signatureFields() + 1);
     sigField << "   /T (" << sigFieldName << ")\n";
     sigField << "   /V " << sigDictObj << " 0 R\n";
 
@@ -417,25 +412,7 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
         if (catDict.find("Pages") == catDict.end())
             catDict["Pages"] = PdfValue::ref(pagesRefVal.objNum, pagesRefVal.genNum);
 
-        // Build /AcroForm, preserving existing fields from original AcroForm
-        PdfValue::ArrayType fields;
-        auto existingAcroForm = catalog.get("AcroForm");
-        if (existingAcroForm.type() == PdfValueType::Dict) {
-            auto existingFields = existingAcroForm.get("Fields");
-            if (existingFields.type() == PdfValueType::Array)
-                fields = existingFields.asArray();
-        }
-        fields.push_back(PdfValue::ref(static_cast<int>(sigFieldObj)));
-
-        PdfValue::DictType acroForm;
-        // Copy existing AcroForm entries (DR, DA, etc.)
-        if (existingAcroForm.type() == PdfValueType::Dict) {
-            acroForm = existingAcroForm.asDict();
-        }
-        acroForm["Fields"] = PdfValue::array(std::move(fields));
-        acroForm["SigFlags"] = PdfValue::integer(3);
-
-        catDict["AcroForm"] = PdfValue::dict(std::move(acroForm));
+        catDict["AcroForm"] = form.withSignature(sigFieldObj);
 
         auto serialized = PdfValue::dict(std::move(catDict)).serialize();
         incr << std::format("{} 0 obj\n{}\nendobj\n", catalogObj, serialized);
@@ -443,10 +420,10 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
 
     // -- Updated page with /Annots array (preserves all original attributes) --
     {
-        objOffsets.push_back({static_cast<size_t>(origPageObjNum), incr.str().size()});
+        objOffsets.push_back({static_cast<size_t>(origPage.objNum), incr.str().size()});
 
         // Get the full original page dictionary via PdfParser
-        auto pageDict = parser.readObject(origPageObjNum);
+        auto pageDict = parser.readObject(origPage.objNum);
         PdfValue::DictType modifiedDict;
         if (pageDict.type() == PdfValueType::Dict)
             modifiedDict = pageDict.asDict();
@@ -456,20 +433,13 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
             modifiedDict["Type"] = PdfValue::name("Page");
         if (modifiedDict.find("Parent") == modifiedDict.end())
             modifiedDict["Parent"] = PdfValue::ref(pagesRefVal.objNum, pagesRefVal.genNum);
-        if (modifiedDict.find("MediaBox") == modifiedDict.end())
+        // One the page inherits stays where it is.
+        if (!hasMediaBox(parser, modifiedDict))
             modifiedDict["MediaBox"] = PdfValue::array(
                 {PdfValue::integer(0), PdfValue::integer(0), PdfValue::integer(612), PdfValue::integer(792)});
 
         // Add signature annotation to /Annots, preserving existing annotations
-        PdfValue::ArrayType annotsArr;
-        auto existingAnnots = pageDict.get("Annots");
-        if (existingAnnots.type() == PdfValueType::Array) {
-            annotsArr = existingAnnots.asArray();
-        } else if (existingAnnots.type() == PdfValueType::Ref) {
-            auto resolved = parser.readObject(existingAnnots.asRef().objNum);
-            if (resolved.type() == PdfValueType::Array)
-                annotsArr = resolved.asArray();
-        }
+        auto annotsArr = existingArray(parser, pageDict.get("Annots"), "The page's /Annots");
         annotsArr.push_back(PdfValue::ref(static_cast<int>(sigFieldObj)));
         modifiedDict["Annots"] = PdfValue::array(std::move(annotsArr));
 
@@ -477,7 +447,7 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
         auto serialized = PdfValue::dict(std::move(modifiedDict)).serialize();
 
         std::ostringstream pg;
-        pg << origPageObjNum << " 0 obj\n";
+        pg << origPage.objNum << " " << origPage.genNum << " obj\n";
         pg << serialized << "\n";
         pg << "endobj\n";
         incr << pg.str();
@@ -509,7 +479,9 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
 
         xrefTable << startObj << " " << count << "\n";
         for (size_t j = 0; j < count; ++j) {
-            xrefTable << xrefOffset(baseOffset + objOffsets[i + j].second) << " 00000 n \n";
+            // The page is the only object that is not new.
+            const int generation = startObj + j == static_cast<size_t>(origPage.objNum) ? origPage.genNum : 0;
+            xrefTable << std::format("{} {:05} n \n", xrefOffset(baseOffset + objOffsets[i + j].second), generation);
         }
         i += count;
     }
@@ -656,21 +628,19 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
         // 1. Prepare the PDF with the SIGNATURE incremental update (sig
         //    dict, field, visual). DSS material is appended later in a
         //    SECOND incremental update so its bytes sit outside the signed
-        //    /ByteRange — VRI keying requires knowing the final CMS bytes,
-        //    so the DSS must be emitted post-sign.
+        //    /ByteRange.
         //
         // For B-LT+ we still collect the cert chain + revocation material
         // up front, for the DSS: a gap must fail before the card signs.
         PdfDssMaterial dssMat;
         RevocationData revData;
+        RevocationClient client(tsa);
         const bool wantsLT = (level >= SignatureLevel::B_LT);
         if (wantsLT) {
             dssMat.certs = key.certificateChain();
-            revData = collectRevocationData(key, tsa);
+            revData = collectRevocationData(key, client);
             if (auto failure = revocationFailClosed(revData))
                 return *failure;
-            dssMat.crls = revData.crls;
-            dssMat.ocspResponses = revData.ocspResponses;
         }
 
         size_t contentsAllocBytes = contentsAllocForLevel(level);
@@ -722,8 +692,18 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
             return makeFailure(SignFailureKind::OpensslError, "CAdES B-B signing produced empty output");
 
         // 4. Upgrade to requested level
+        std::vector<std::vector<uint8_t>> stampChain;
         if (level >= SignatureLevel::B_T) {
-            cms = cades.addTimestamp(cms, tsa);
+            cms = cades.addTimestamp(cms, tsa, &stampChain);
+            if (wantsLT) {
+                addRevocationData(revData, collectTimestampRevocationData(stampChain, revData, client));
+                dssMat.crls = std::move(revData.crls);
+                dssMat.ocspResponses = std::move(revData.ocspResponses);
+                for (const auto& cert : stampChain) {
+                    if (std::ranges::find(dssMat.certs, cert) == dssMat.certs.end())
+                        dssMat.certs.push_back(cert);
+                }
+            }
         }
 
         // PAdES B-LTA does NOT embed a CAdES archive-timestamp; instead a
@@ -764,15 +744,7 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
             const size_t nextObj = static_cast<size_t>(sigParser.trailer().get("Size").asInt());
             auto rootRefVal = sigParser.trailer().get("Root").asRef();
             const size_t rootObjNum = rootRefVal.objNum;
-            const size_t rootGenNum = rootRefVal.genNum;
             auto sigCatalog = sigParser.readObject(rootObjNum);
-
-            // ISO 32000-2 §12.8.4.3 VRI key: lowercase-hex SHA-1 of the
-            // signed /Contents bytes (raw CMS DER octets, not the hex
-            // envelope). iText / eu.europa.ec.dss / Adobe Acrobat all hash
-            // the binary CMS here.
-            auto sha1 = native_utils::sha1(cms);
-            std::string vriKey = native_utils::hexEncode(sha1, /*lowercase=*/true);
 
             // Allocate object numbers: DSS dict at nextObj, streams follow,
             // catalog override at the very end so the xref subsections stay
@@ -781,8 +753,7 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
             const size_t streamCount = dssMat.certs.size() + dssMat.crls.size() + dssMat.ocspResponses.size();
             const size_t newCatalogObj = dssObj + 1 + streamCount;
 
-            std::size_t dssObjNumOut = 0;
-            auto dssBytes = buildDssBlock(dssMat, dssObj, vriKey, dssObjNumOut);
+            auto dssBytes = buildDssBlock(dssMat, existingDssRefs(sigParser, sigCatalog), dssObj);
             // Empty DSS (no certs / no revocation) — skip the second update
             // entirely; the signature is still a valid B-T-ish artefact.
             if (!dssBytes.empty()) {
@@ -850,7 +821,7 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
                 size_t newSize2 = std::max(nextObj + 1 + streamCount + 1, maxObj2 + 1);
 
                 xref2 << "trailer\n<< /Size " << newSize2 << " /Prev " << sigStartXref << " /Root " << newCatalogObj
-                      << " " << rootGenNum << " R >>\nstartxref\n"
+                      << " 0 R >>\nstartxref\n"
                       << (baseOffset2 + xref2Start) << "\n%%EOF\n";
                 incr2 << xref2.str();
 
@@ -860,16 +831,17 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
         }
 
         // 8. PAdES B-LTA: layer a /DocTimeStamp second incremental update
-        //    over the now-complete B-LT PDF per ETSI EN 319 142-1 §5.5.
-        //    The TSA chain DSS material is empty for now — the resulting
-        //    document carries a valid /DocTimeStamp but a strict validator
-        //    may classify it as B-LT if it cannot independently build the
-        //    TSA chain. Revisit when TSAClient exposes the chain.
+        //    over the now-complete B-LT PDF per ETSI EN 319 142-1 §5.5. It
+        //    brings no DSS material of its own: evidence for the last archive
+        //    time-stamp is what the next one would add.
         if (level >= SignatureLevel::B_LTA) {
             try {
-                PdfDssMaterial tsaMat;
-                auto docTsBlock = libresign::appendDocTimeStamp(prepared.bytes, tsa, tsaMat);
+                std::vector<std::vector<uint8_t>> archiveChain;
+                auto docTsBlock = libresign::appendDocTimeStamp(prepared.bytes, tsa, &archiveChain);
+                requireArchiveTimestampRevocation(archiveChain, stampChain, client);
                 prepared.bytes.insert(prepared.bytes.end(), docTsBlock.begin(), docTsBlock.end());
+            } catch (const SignFailureException&) {
+                throw; // it has its kind
             } catch (const std::runtime_error& e) {
                 std::string what = e.what();
                 // appendDocTimeStamp prefixes TSA transport failures with

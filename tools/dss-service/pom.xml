@@ -22,7 +22,7 @@
 
     <properties>
         <java.version>21</java.version>
-        <dss.version>6.4</dss.version>
+        <dss.version>6.5.2</dss.version>
     </properties>
 
     <dependencies>
@@ -90,7 +90,7 @@
             <version>${dss.version}</version>
         </dependency>
 
-        <!-- DSS 6.4 TL validation needs trustedlist211 for version conformity check -->
+        <!-- DSS TL validation needs trustedlist211 for version conformity check -->
         <dependency>
             <groupId>eu.europa.ec.joinup.sd-dss</groupId>
             <artifactId>specs-trusted-list-v211</artifactId>
@@ -111,7 +111,7 @@
             <version>${dss.version}</version>
         </dependency>
 
-        <!-- DSS 6.4 declares dss-policy-jaxb at test scope; we need the
+        <!-- DSS declares dss-policy-jaxb at test scope; we need the
              default constraint.xml resource on the runtime classpath so
              ValidationPolicyFacade can load the validation policy. -->
         <dependency>
@@ -121,7 +121,7 @@
         </dependency>
 
 
-        <!-- DSS 6.4 XAdES needs commons-lang3 3.18+ (Strings class) -->
+        <!-- DSS XAdES needs commons-lang3 3.18+ (Strings class) -->
         <dependency>
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-lang3</artifactId>
@@ -172,6 +172,22 @@
     </dependencies>
 
     <build>
+        <resources>
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!-- The archive carries the source it was built from, and /health
+                 reports its digests: a caller can tell an archive older than
+                 the source beside it. -->
+            <resource>
+                <directory>${project.basedir}</directory>
+                <targetPath>service-source</targetPath>
+                <includes>
+                    <include>pom.xml</include>
+                    <include>src/main/**</include>
+                </includes>
+            </resource>
+        </resources>
         <plugins>
             <plugin>
                 <groupId>org.springframework.boot</groupId>

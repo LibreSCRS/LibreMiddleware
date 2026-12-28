@@ -25,6 +25,12 @@ struct TSAResult
     bool success = false;
     /// @brief DER-encoded RFC 3161 `TimeStampToken` (PKCS#7).
     std::vector<uint8_t> token;
+    /// @brief The path that made the token trusted, DER: the certificate that
+    ///        signed it, then those of its issuers that are known. An anchor is
+    ///        on it, as a rule the last element; when the signing certificate
+    ///        is itself the anchor, its issuers follow only if the token
+    ///        carries them, and it may stand alone.
+    std::vector<std::vector<uint8_t>> signerChain;
     /// @brief Human-readable error when @ref success is false.
     std::string errorMessage;
 };

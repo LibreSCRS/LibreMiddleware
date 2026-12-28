@@ -45,7 +45,8 @@ public class SigningController {
     public Map<String, Object> health() {
         return Map.of("status", "ok",
                        "version", "1.0.0",
-                       "trustConfigured", trustConfigManager.isConfigured());
+                       "trustConfigured", trustConfigManager.isConfigured(),
+                       "sources", SourceDigests.packaged());
     }
 
     @PostMapping("/config")

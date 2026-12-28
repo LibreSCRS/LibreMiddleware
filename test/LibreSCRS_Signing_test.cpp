@@ -263,6 +263,11 @@ TEST(SigningResultTest, FactoriesSetStatus)
     EXPECT_EQ(LibreSCRS::Signing::SigningResult::pinVerificationFailed(genericLt()).status, S::PinVerificationFailed);
     EXPECT_EQ(LibreSCRS::Signing::SigningResult::invalidRequest(genericLt()).status, S::InvalidRequest);
     EXPECT_EQ(LibreSCRS::Signing::SigningResult::tsaUnreachable(genericLt()).status, S::TsaUnreachable);
+    EXPECT_EQ(LibreSCRS::Signing::SigningResult::certificateChainIncomplete(genericLt()).status,
+              S::CertificateChainIncomplete);
+    EXPECT_EQ(LibreSCRS::Signing::SigningResult::revocationUnavailable(genericLt()).status, S::RevocationUnavailable);
+    EXPECT_EQ(LibreSCRS::Signing::SigningResult::tsaRevocationUnavailable(genericLt()).status,
+              S::TsaRevocationUnavailable);
 }
 
 #include <LibreSCRS/Signing/SigningService.h>

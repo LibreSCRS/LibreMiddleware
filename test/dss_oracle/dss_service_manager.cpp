@@ -4,11 +4,18 @@
 #include "dss_oracle/dss_service_manager.h"
 #include "dss_oracle/dss_http.h"
 
+#include <LibreSCRS_internal/Hex.h>
+#include <json.hpp>
+#include <openssl/evp.h>
+
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -25,6 +32,10 @@ namespace fs = std::filesystem;
 namespace libresign {
 
 namespace {
+
+// Enough to judge a signature carrying a national CRL. The JVM's own default is
+// a quarter of the memory, and it uses it.
+constexpr const char* kHeap = "-Xmx2g";
 
 bool isJavaAvailable(const std::string& javaPath)
 {
@@ -68,6 +79,23 @@ fs::path platformCacheDir()
 #endif
     std::cerr << "libresign: HOME not set, CDS cache disabled" << std::endl;
     return {};
+}
+
+/// SHA-256 of a file in lowercase hex; empty when it cannot be read.
+std::string sha256File(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!in || !ctx || EVP_DigestInit_ex(ctx.get(), EVP_sha256(), nullptr) != 1)
+        return {};
+    std::vector<char> chunk(1 << 16);
+    while (in.read(chunk.data(), static_cast<std::streamsize>(chunk.size())), in.gcount() > 0)
+        EVP_DigestUpdate(ctx.get(), chunk.data(), static_cast<size_t>(in.gcount()));
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int length = 0;
+    if (in.bad() || EVP_DigestFinal_ex(ctx.get(), digest.data(), &length) != 1)
+        return {};
+    return LibreSCRS::Internal::hexEncode({digest.data(), length}, /*lowercase=*/true);
 }
 
 /// Close inherited file descriptors and redirect stdout/stderr to a log file.
@@ -169,12 +197,12 @@ DSSServiceManager::StartResult DSSServiceManager::ensureRunning()
 
         if (!cds.archiveFile.empty()) {
             std::string archiveArg = "-XX:SharedArchiveFile=" + cds.archiveFile;
-            execlp(config.javaPath.c_str(), "java", "--enable-native-access=ALL-UNNAMED", archiveArg.c_str(), "-jar",
-                   cds.appJar.c_str(), socketArg.c_str(), nullptr);
+            execlp(config.javaPath.c_str(), "java", kHeap, "--enable-native-access=ALL-UNNAMED", archiveArg.c_str(),
+                   "-jar", cds.appJar.c_str(), socketArg.c_str(), nullptr);
         }
         // Fallback: plain JAR (also reached if execlp above fails)
-        execlp(config.javaPath.c_str(), "java", "--enable-native-access=ALL-UNNAMED", "-jar", config.jarPath.c_str(),
-               socketArg.c_str(), nullptr);
+        execlp(config.javaPath.c_str(), "java", kHeap, "--enable-native-access=ALL-UNNAMED", "-jar",
+               config.jarPath.c_str(), socketArg.c_str(), nullptr);
         _exit(1);
     }
 
@@ -186,7 +214,47 @@ DSSServiceManager::StartResult DSSServiceManager::ensureRunning()
         return {{}, "DSS service failed to start within " + std::to_string(config.startupTimeout.count()) + " seconds"};
     }
 
+    if (auto why = staleAgainstSources(); !why.empty()) {
+        stop();
+        return {{}, std::move(why), true};
+    }
+
     return {baseUrl(), {}};
+}
+
+std::string DSSServiceManager::staleAgainstSources() const
+{
+    // <project>/target/<archive>.jar
+    const auto project = fs::absolute(config.jarPath).parent_path().parent_path();
+    if (!fs::exists(project / "pom.xml"))
+        return {};
+
+    std::map<std::string, std::string> expected{{"pom.xml", sha256File(project / "pom.xml")}};
+    for (const auto& entry : fs::recursive_directory_iterator(project / "src" / "main")) {
+        if (entry.is_regular_file())
+            expected[fs::relative(entry.path(), project).generic_string()] = sha256File(entry.path());
+    }
+
+    std::map<std::string, std::string> built;
+    const auto health = nlohmann::json::parse(dss_http::get(socketPath, baseUrl() + "/health", 10).body, nullptr,
+                                              /*allow_exceptions=*/false);
+    if (health.is_object() && health.contains("sources"))
+        built = health["sources"].get<std::map<std::string, std::string>>();
+
+    std::string differing;
+    for (const auto& [path, digest] : expected) {
+        if (const auto it = built.find(path); it == built.end() || it->second != digest)
+            differing += " " + path;
+    }
+    for (const auto& [path, digest] : built) {
+        if (!expected.contains(path))
+            differing += " " + path;
+    }
+    if (differing.empty())
+        return {};
+    return "the DSS service archive " + config.jarPath +
+           " was not built from the source beside it; it differs in:" + differing +
+           ". Rebuild it with: mvn -B -DskipTests -f " + (project / "pom.xml").string() + " package";
 }
 
 bool DSSServiceManager::isHealthy() const
@@ -326,7 +394,7 @@ DSSServiceManager::CdsPaths DSSServiceManager::prepareCds()
 
     auto extractedJar = cdsDir / jarFilename; // extract preserves original name
     auto archiveFile = cdsDir / "application.jsa";
-    auto stampFile = cdsDir / ".jar-mtime";
+    auto stampFile = cdsDir / ".jar-sha256";
     // Log next to cds/ dir: in dev mode this is the JAR directory,
     // on read-only mounts this is the cache parent (e.g. ~/.cache/librescrs/).
     auto logDir = cdsDir.parent_path().string();
@@ -356,19 +424,21 @@ DSSServiceManager::CdsPaths DSSServiceManager::prepareCds()
     if (flock(lockFd, LOCK_EX) != 0)
         return {};
 
-    // Check if existing CDS is up-to-date by comparing source JAR mtime.
-    // Done after acquiring the lock — another process may have prepared
-    // CDS while we were waiting.
-    auto jarMtime = fs::last_write_time(config.jarPath, ec);
-    if (ec)
+    // Check if existing CDS is up-to-date by comparing the source JAR's
+    // digest: a reproducible build gives every JAR the same mtime, and an
+    // extracted copy of the previous one would keep running. Done after
+    // acquiring the lock — another process may have prepared CDS while we
+    // were waiting.
+    const auto jarDigest = sha256File(config.jarPath);
+    if (jarDigest.empty())
         return {};
 
     bool upToDate = false;
     if (fs::exists(stampFile) && fs::exists(archiveFile) && fs::exists(extractedJar)) {
         std::ifstream stamp(stampFile);
-        long long storedMtime = 0;
-        stamp >> storedMtime;
-        upToDate = (storedMtime == static_cast<long long>(jarMtime.time_since_epoch().count()));
+        std::string storedDigest;
+        stamp >> storedDigest;
+        upToDate = storedDigest == jarDigest;
     }
 
     if (upToDate)
@@ -407,7 +477,7 @@ DSSServiceManager::CdsPaths DSSServiceManager::prepareCds()
                     if (!ec) {
                         // Write stamp
                         std::ofstream stamp(stampFile);
-                        stamp << static_cast<long long>(jarMtime.time_since_epoch().count());
+                        stamp << jarDigest;
                         return {extractedJar.string(), archiveFile.string()};
                     }
                 }
@@ -453,9 +523,9 @@ DSSServiceManager::CdsPaths DSSServiceManager::prepareCds()
     if (!fs::exists(archiveFile))
         return {};
 
-    // Write stamp file with source JAR mtime for staleness detection
+    // Write stamp file with the source JAR's digest for staleness detection
     std::ofstream stamp(stampFile);
-    stamp << static_cast<long long>(jarMtime.time_since_epoch().count());
+    stamp << jarDigest;
 
     return {extractedJar.string(), archiveFile.string()};
 }

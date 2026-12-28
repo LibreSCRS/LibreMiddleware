@@ -32,6 +32,14 @@ enum class SignatureFormat : std::uint8_t {
 };
 
 /// @brief ETSI baseline profile determining the depth of long-term validation data.
+/// @note @c B_LT and @c B_LTA need revocation evidence for every certificate of
+///       the signer and of the time-stamping service, except the trust anchor
+///       that ends the chain. A time-stamping certificate that is an anchor
+///       itself needs evidence too when its issuer is known, and none when it is
+///       not. When some evidence cannot be obtained, or a certificate is
+///       revoked, signing fails and there is no signature. By then the signer's
+///       key has been used: only with @ref SignatureFormat::Pades is the
+///       signer's own evidence checked before.
 enum class SignatureLevel : std::uint8_t {
     B_B,   ///< Basic signature.
     B_T,   ///< Basic + trusted timestamp.

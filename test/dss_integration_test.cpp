@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include "dss_oracle/dss_service_manager.h"
 #include "dss_oracle/dss_signing_service.h"
+#include "signing_test_support/signing_test_support.h"
 
 #include <filesystem>
 
@@ -17,6 +18,7 @@ protected:
         // Locate the DSS service JAR
         jarPath = std::string(CMAKE_SOURCE_DIR) + "/tools/dss-service/target/dss-service-1.0.0-SNAPSHOT.jar";
         if (!fs::exists(jarPath)) {
+            ASSERT_FALSE(libresign::test::dssOracleIsMandatory()) << "DSS service JAR not found at " << jarPath;
             GTEST_SKIP() << "DSS service JAR not found at " << jarPath
                          << " — run 'cd tools/dss-service && mvn package -DskipTests' first";
         }

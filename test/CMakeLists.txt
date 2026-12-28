@@ -1178,7 +1178,8 @@ add_library(SigningTestSupport STATIC
     signing_test_support/signing_keys.cpp
     signing_test_support/loopback_http_server.cpp
     signing_test_support/mock_trusted_list_server.cpp
-    signing_test_support/mock_tsa_server.cpp)
+    signing_test_support/mock_tsa_server.cpp
+    signing_test_support/test_authority.cpp)
 # LibreSign's bucket-B internal headers (http_client.h, native/*)
 # live in src/. Tests reach them via this PUBLIC include root so they
 # propagate to every target that links SigningTestSupport.
@@ -1235,6 +1236,24 @@ add_executable(SigningConformanceTests signing_conformance_test.cpp)
 target_link_libraries(SigningConformanceTests PRIVATE SigningTestSupport GTest::gmock)
 gtest_discover_tests(SigningConformanceTests DISCOVERY_TIMEOUT 30)
 
+# Every format at every level, with a key a listed authority issued, judged by
+# the validator. The large-CRL cases take the longest of the suite.
+add_executable(SigningMatrixTests signing_matrix_test.cpp)
+target_link_libraries(SigningMatrixTests PRIVATE SigningTestSupport GTest::gmock)
+# One at a time under ctest -j: judging a 30 MB CRL takes the validator 2 GB.
+gtest_discover_tests(SigningMatrixTests DISCOVERY_TIMEOUT 30
+    PROPERTIES RESOURCE_LOCK signing-matrix)
+
+# Where a long-term signature keeps its evidence: no validator needed.
+add_executable(LongTermEvidenceTests long_term_evidence_test.cpp)
+target_link_libraries(LongTermEvidenceTests PRIVATE SigningTestSupport GTest::gmock GTest::gtest_main LibXml2::LibXml2)
+gtest_discover_tests(LongTermEvidenceTests DISCOVERY_TIMEOUT 30)
+
+# The validator's own archive: one built from older sources is refused.
+add_executable(DssOracleArchiveTests dss_oracle_archive_test.cpp)
+target_link_libraries(DssOracleArchiveTests PRIVATE SigningTestSupport GTest::gtest_main)
+gtest_discover_tests(DssOracleArchiveTests)
+
 # The OpenSSL provider signing through a key held in memory: no card.
 add_executable(SigningProviderKeymgmtTests signing_provider_keymgmt_test.cpp)
 target_link_libraries(SigningProviderKeymgmtTests PRIVATE SigningTestSupport OpenSSL_Crypto GTest::gtest_main)
@@ -1277,7 +1296,7 @@ if(SIGNING_BACKEND STREQUAL "both" AND TARGET LibreSignDssOracle)
 
     # DSS integration tests (require JAR + Java on PATH)
     add_executable(DSSIntegrationTests dss_integration_test.cpp)
-    target_link_libraries(DSSIntegrationTests PRIVATE LibreSignDssOracle GTest::gtest_main)
+    target_link_libraries(DSSIntegrationTests PRIVATE SigningTestSupport GTest::gtest_main)
     target_compile_definitions(DSSIntegrationTests PRIVATE
         CMAKE_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
     gtest_discover_tests(DSSIntegrationTests)
@@ -1420,17 +1439,6 @@ target_include_directories(JAdESModuleTests PRIVATE
     ${LibreMiddleware_SOURCE_DIR}/thirdparty/nlohmann)
 gtest_discover_tests(JAdESModuleTests)
 
-# JCS (RFC 8785) canonical JSON serializer — internal LibreSign TU,
-# reached via LIBRESCRS_INTERNAL_BUILD plus the libresign src tree.
-add_executable(JcsTests jcs_test.cpp)
-target_link_libraries(JcsTests PRIVATE GTest::gtest_main LibreSign)
-target_include_directories(JcsTests PRIVATE
-    ${LibreMiddleware_SOURCE_DIR}/lib/libresign/src
-    ${LibreMiddleware_SOURCE_DIR}/lib/LibreSCRS/include
-    ${LibreMiddleware_SOURCE_DIR}/thirdparty/nlohmann)
-target_compile_definitions(JcsTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
-gtest_discover_tests(JcsTests)
-
 find_package(LibXml2 REQUIRED)
 add_executable(XAdESModuleTests xades_module_test.cpp)
 target_link_libraries(XAdESModuleTests PRIVATE GTest::gtest_main LibreSign OpenSSL_Crypto LibXml2::LibXml2 SigningTestSupport)
@@ -1485,7 +1493,8 @@ gtest_discover_tests(CrossBackendTests)
 
 add_executable(PdfParserTests pdf_parser_test.cpp)
 target_link_libraries(PdfParserTests PRIVATE GTest::gtest_main LibreSign)
-target_include_directories(PdfParserTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../lib/libresign/src/native)
+target_include_directories(PdfParserTests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../lib/libresign/src/native ${CMAKE_CURRENT_SOURCE_DIR}/signing_test_support)
 target_compile_definitions(PdfParserTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
 gtest_discover_tests(PdfParserTests)
 

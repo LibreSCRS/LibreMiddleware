@@ -6,7 +6,10 @@
 #include "native/signing_provider.h"
 #include "native/tsa_client.h"
 #include "der_utils.h"
+#include "native/revocation_client.h"
 #include "native_utils.h"
+
+#include <ber.h>
 
 #include <openssl/asn1.h>
 #include <openssl/asn1t.h>
@@ -16,11 +19,14 @@
 #include <openssl/objects.h>
 #include <openssl/x509.h>
 
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <iterator>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
@@ -31,8 +37,6 @@ using LibreSCRS::Internal::Crypto::Asn1StringPtr;
 using LibreSCRS::Internal::Crypto::BioPtr;
 using LibreSCRS::Internal::Crypto::CmsPtr;
 using LibreSCRS::Internal::Crypto::EvpPkeyPtr;
-using LibreSCRS::Internal::Crypto::OcspBasicPtr;
-using LibreSCRS::Internal::Crypto::OcspRespPtr;
 using LibreSCRS::Internal::Crypto::X509AttributePtr;
 using LibreSCRS::Internal::Crypto::X509Ptr;
 
@@ -121,53 +125,110 @@ std::vector<uint8_t> buildSigningCertV2Attr(X509* cert)
     return signingCertV2;
 }
 
-// Build RevocationValues ASN.1 structure (OID 1.2.840.113549.1.9.16.2.24)
-//
-// RevocationValues ::= SEQUENCE {
-//     crlVals   [0] SEQUENCE OF CertificateList OPTIONAL,
-//     ocspVals  [1] SEQUENCE OF BasicOCSPResponse OPTIONAL
-// }
-std::vector<uint8_t> buildRevocationValues(const RevocationData& revData)
+// ---- reading and rewriting the DER of a SignedData ----
+
+struct Tlv
 {
-    std::vector<uint8_t> content;
+    std::span<const uint8_t> whole;
+    std::span<const uint8_t> content;
+};
 
-    // crlVals [0] SEQUENCE OF CertificateList
-    if (!revData.crls.empty()) {
-        std::vector<uint8_t> crlSeqContent;
-        for (const auto& crl : revData.crls)
-            crlSeqContent.insert(crlSeqContent.end(), crl.begin(), crl.end());
+// The element at the start of @p rest, which moves past it.
+Tlv takeTlv(std::span<const uint8_t>& rest)
+{
+    namespace ber = LibreSCRS::SmartCard::Internal;
+    const auto tag = ber::tryParseTag(rest.data(), rest.size(), 0);
+    const auto length = tag.ok ? ber::tryParseLength(rest.data(), rest.size(), tag.next) : ber::LengthResult{};
+    if (!length.ok || length.length > rest.size() - length.next)
+        throw std::runtime_error("malformed DER in a SignedData");
+    const Tlv tlv{rest.first(length.next + length.length), rest.subspan(length.next, length.length)};
+    rest = rest.subspan(tlv.whole.size());
+    return tlv;
+}
 
-        // SEQUENCE wrapper
-        auto crlSeq = derWrap(0x30, crlSeqContent);
+void append(std::vector<uint8_t>& out, std::span<const uint8_t> bytes)
+{
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
 
-        // [0] EXPLICIT wrapper
-        auto crlTagged = derWrap(0xA0, crlSeq);
-        content.insert(content.end(), crlTagged.begin(), crlTagged.end());
+// The fields of a SignedData, RFC 5652 sec. 5.1, as slices of its encoding.
+struct SignedDataFields
+{
+    std::span<const uint8_t> contentType; // of the ContentInfo
+    std::span<const uint8_t> version;
+    std::vector<std::span<const uint8_t>> middle; // digestAlgorithms to certificates
+    Tlv signerInfos;
+};
+
+SignedDataFields signedDataFields(std::span<const uint8_t> cms)
+{
+    SignedDataFields fields;
+    auto contentInfo = takeTlv(cms).content;
+    fields.contentType = takeTlv(contentInfo).whole;
+    auto explicitContent = takeTlv(contentInfo).content;
+    auto signedData = takeTlv(explicitContent).content;
+    fields.version = takeTlv(signedData).whole;
+    while (!signedData.empty()) {
+        const auto field = takeTlv(signedData);
+        if (signedData.empty())
+            fields.signerInfos = field;
+        else
+            fields.middle.push_back(field.whole);
+    }
+    return fields;
+}
+
+constexpr uint8_t kCrlsTag = 0xA1; // SignedData.crls [1]; also RevocationInfoChoice.other [1]
+
+// The members of SignedData.crls for @p revData, RFC 5652 sec. 10.2.1: a CRL
+// as it is, an OCSP response as `other` with id-ri-ocsp-response (RFC 5940).
+// A CAdES baseline signature carries its evidence there and nowhere else: the
+// revocation-values attribute is not allowed in one (ETSI EN 319 122-1
+// sec. 6.3).
+std::vector<std::vector<uint8_t>> revocationInfoChoices(const RevocationData& revData)
+{
+    // 1.3.6.1.5.5.7.16.2
+    static constexpr uint8_t kOcspResponseOid[] = {0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x10, 0x02};
+    auto choices = revData.crls;
+    for (const auto& ocsp : revData.ocspResponses) {
+        std::vector<uint8_t> other(std::begin(kOcspResponseOid), std::end(kOcspResponseOid));
+        append(other, ocsp);
+        choices.push_back(derWrap(kCrlsTag, other));
+    }
+    // A DER SET OF. The bytes are compared here and not by the vector's own
+    // operator<=>, on which GCC 13 raises a false -Wstringop-overread.
+    std::ranges::sort(choices, [](const auto& a, const auto& b) {
+        return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end());
+    });
+    return choices;
+}
+
+// @p cms with @p choices as its SignedData.crls. OpenSSL has no call that adds
+// an OCSP response there, so the field is written into the encoding.
+std::vector<uint8_t> withRevocationInfo(std::vector<uint8_t> cms, const std::vector<std::vector<uint8_t>>& choices)
+{
+    if (choices.empty())
+        return cms;
+    const auto fields = signedDataFields(cms);
+
+    std::vector<uint8_t> crls;
+    bool other = false;
+    for (const auto& choice : choices) {
+        other = other || choice.front() == kCrlsTag;
+        append(crls, choice);
     }
 
-    // ocspVals [1] SEQUENCE OF BasicOCSPResponse
-    if (!revData.ocspResponses.empty()) {
-        std::vector<uint8_t> ocspSeqContent;
-        for (const auto& ocsp : revData.ocspResponses) {
-            const unsigned char* in = ocsp.data();
-            OcspRespPtr response(d2i_OCSP_RESPONSE(nullptr, &in, static_cast<long>(ocsp.size())));
-            OcspBasicPtr basic(response ? OCSP_response_get1_basic(response.get()) : nullptr);
-            if (!basic)
-                throw std::runtime_error("OCSP response carries no BasicOCSPResponse");
-            const auto der = derEncode(i2d_OCSP_BASICRESP, basic.get());
-            ocspSeqContent.insert(ocspSeqContent.end(), der.begin(), der.end());
-        }
+    std::vector<uint8_t> signedData;
+    static constexpr uint8_t kVersion5[] = {0x02, 0x01, 0x05}; // RFC 5652 sec. 5.1, once `other` is present
+    append(signedData, other ? std::span<const uint8_t>(kVersion5) : fields.version);
+    for (const auto& field : fields.middle)
+        append(signedData, field);
+    append(signedData, derWrap(kCrlsTag, crls));
+    append(signedData, fields.signerInfos.whole);
 
-        // SEQUENCE wrapper
-        auto ocspSeq = derWrap(0x30, ocspSeqContent);
-
-        // [1] EXPLICIT wrapper
-        auto ocspTagged = derWrap(0xA1, ocspSeq);
-        content.insert(content.end(), ocspTagged.begin(), ocspTagged.end());
-    }
-
-    // Outer SEQUENCE
-    return derSequence(content);
+    std::vector<uint8_t> contentInfo(fields.contentType.begin(), fields.contentType.end());
+    append(contentInfo, derWrap(0xA0, derSequence(signedData)));
+    return derSequence(contentInfo);
 }
 
 // Get the CMS_SignerInfo at @p index (0-based) from a CMS structure.
@@ -324,8 +385,9 @@ namespace {
 
 // Attach the RFC 3161 signature timestamp (ETSI EN 319 122-1 §5.3.1) to
 // @p si. Operates on the live SignerInfo so the caller can target one signer
-// of several — see signerInfoAt() on why an index cannot do that.
-void addTimestampTo(CMS_SignerInfo* si, const TSAConfig& tsa)
+// of several — see signerInfoAt() on why an index cannot do that. @p stampChain,
+// when given, receives TSAResult::signerChain.
+void addTimestampTo(CMS_SignerInfo* si, const TSAConfig& tsa, std::vector<std::vector<uint8_t>>* stampChain)
 {
     // Get the signature value to timestamp
     ASN1_OCTET_STRING* sigValue = CMS_SignerInfo_get0_signature(si);
@@ -348,18 +410,8 @@ void addTimestampTo(CMS_SignerInfo* si, const TSAConfig& tsa)
 
     // Add as unsigned attribute: id-smime-aa-signatureTimeStamp (1.2.840.113549.1.9.16.2.14)
     addUnsignedAttr(si, "1.2.840.113549.1.9.16.2.14", tsaResult.token);
-}
-
-// Attach the revocation values (ETSI EN 319 122-1 §5.4.2) to @p si.
-void addRevocationDataTo(CMS_SignerInfo* si, const RevocationData& revData)
-{
-    if (revData.crls.empty() && revData.ocspResponses.empty())
-        return; // nothing to add
-
-    // Build RevocationValues ASN.1 and add as unsigned attribute
-    // OID: id-smime-aa-ets-revValues (1.2.840.113549.1.9.16.2.24)
-    auto revValues = buildRevocationValues(revData);
-    addUnsignedAttr(si, "1.2.840.113549.1.9.16.2.24", revValues);
+    if (stampChain)
+        *stampChain = std::move(tsaResult.signerChain);
 }
 
 } // namespace
@@ -370,10 +422,11 @@ void addRevocationDataTo(CMS_SignerInfo* si, const RevocationData& revData)
 // overlapping chains between signers collapse instead of duplicating.
 void addCertificateChainTo(CMS_ContentInfo* cms, const std::vector<std::vector<uint8_t>>& chainDer)
 {
-    // chainDer[0] is the signer leaf — CMS_add1_signer already placed it in the
-    // SignedData certificates set. Embed the remaining path (issuing CA up to
-    // the trust anchor) so a B-LT signature carries the certificates a verifier
-    // needs to build the path without external fetching.
+    // chainDer[0] is a leaf already carried: the signer's, which CMS_add1_signer
+    // placed in the SignedData certificates set, or a time-stamping one, in its
+    // own token. Embed the remaining path (issuing CA up to the trust anchor)
+    // so a B-LT signature carries the certificates a verifier needs to build
+    // the path without external fetching.
     for (std::size_t i = 1; i < chainDer.size(); ++i) {
         X509Ptr cert = parseCert(chainDer[i]);
         if (cert && CMS_add1_cert(cms, cert.get()) != 1)
@@ -387,11 +440,12 @@ void addCertificateChainTo(CMS_ContentInfo* cms, const std::vector<std::vector<u
 // one signature at a time. It parses, resolves signer 0 — unambiguous on a
 // single-signer CMS — delegates to the core above, and re-encodes.
 
-std::vector<uint8_t> CAdESModule::addTimestamp(const std::vector<uint8_t>& cmsBytes, const TSAConfig& tsa)
+std::vector<uint8_t> CAdESModule::addTimestamp(const std::vector<uint8_t>& cmsBytes, const TSAConfig& tsa,
+                                               std::vector<std::vector<uint8_t>>* stampChain)
 {
     requireTsaUrl(tsa, "B-T");
     CmsPtr cms = parseCms(cmsBytes);
-    addTimestampTo(signerInfoAt(cms.get(), 0), tsa);
+    addTimestampTo(signerInfoAt(cms.get(), 0), tsa, stampChain);
     return encodeCms(cms.get());
 }
 
@@ -408,12 +462,12 @@ std::vector<uint8_t> buildSequenceOfOctetStrings(const std::vector<std::vector<u
     return ::libresign::derSequence(inner);
 }
 
-// Build the ATSHashIndex ASN.1 structure per ETSI EN 319 122-1 section 5.5.2:
-// ATSHashIndex ::= SEQUENCE {
-//     hashIndAlgorithm     AlgorithmIdentifier,
-//     certificatesHashIndex  SEQUENCE OF OCTET STRING,
-//     crlsHashIndex          SEQUENCE OF OCTET STRING,
-//     unsignedAttrsHashIndex SEQUENCE OF OCTET STRING
+// Build the ATSHashIndexV3 ASN.1 structure per ETSI EN 319 122-1 section 5.5.2:
+// ATSHashIndexV3 ::= SEQUENCE {
+//     hashIndAlgorithm              AlgorithmIdentifier,
+//     certificatesHashIndex         SEQUENCE OF OCTET STRING,
+//     crlsHashIndex                 SEQUENCE OF OCTET STRING,
+//     unsignedAttrValuesHashIndex   SEQUENCE OF OCTET STRING
 // }
 std::vector<uint8_t> buildAtsHashIndex(const std::vector<std::vector<uint8_t>>& certHashes,
                                        const std::vector<std::vector<uint8_t>>& crlHashes,
@@ -439,164 +493,85 @@ std::vector<uint8_t> buildAtsHashIndex(const std::vector<std::vector<uint8_t>>& 
 
 namespace {
 
-// Attach the ats-hash-index-v3 and archive-timestamp unsigned attributes
-// (ETSI EN 319 122-1 §5.5.2 / §5.5.4) to @p si.
-//
-// Note the asymmetry with the two cores above: the archive timestamp's message
-// imprint is computed over the WHOLE SignedData — certificates and CRLs
-// included — not just over @p si. That is why an archive timestamp cannot be
-// minted for a signer appended to an existing document: adding a signer adds
-// its certificate to the set the imprint covers, so the prior signers' archive
-// timestamps would no longer describe the document they were computed over.
-//
-// The imprint is hashed over a re-parsed copy of @p cms rather than over the
-// live structure. SignedData's certificates and crls fields, and a SignerInfo's
-// unsignedAttrs, are ASN.1 SET OFs: DER writes SET OF members in sorted-encoding
-// order, so i2d_CMS_ContentInfo sorts them on the way out and leaves the
-// in-memory stacks in insertion order. Hashing the live stacks would describe an
-// order the emitted document does not carry as soon as anything was added out of
-// sorted order — which is exactly what the level ladder does when it embeds a
-// certificate chain next to the signer's leaf — and the resulting imprint is
-// then unreproducible for every verifier, which only ever sees the emitted DER.
-// Encoding and re-parsing once here makes OpenSSL's own encoder the authority on
-// that order; nothing below alters the certificates or the CRLs, so the copy's
-// order is the order the final encode writes.
-void addArchiveTimestampTo(CMS_ContentInfo* cms, CMS_SignerInfo* si, const TSAConfig& tsa)
+// The fields of the only SignerInfo of @p cms from version to signature, as
+// they stand in its encoding: everything but the unsigned attributes.
+std::vector<uint8_t> signerInfoToSignature(const std::vector<uint8_t>& cms)
 {
-    // Resolving the copy's signer by position is sound only on a single-signer
-    // SignedData — and that is the only shape an archive timestamp is ever
-    // minted for: signBB emits exactly one SignerInfo. State the invariant
-    // instead of silently stamping an imprint that describes a different
-    // signer's attributes.
+    auto signerInfos = signedDataFields(cms).signerInfos.content;
+    const auto fields = takeTlv(signerInfos).content;
+    auto rest = fields;
+    constexpr int kFields = 6; // version, sid, digestAlgorithm, signedAttrs, signatureAlgorithm, signature
+    for (int i = 0; i < kFields; ++i)
+        takeTlv(rest);
+    const auto taken = fields.first(fields.size() - rest.size());
+    return {taken.begin(), taken.end()};
+}
+
+// Attach an archive-time-stamp-v3 (ETSI EN 319 122-1 sec. 5.5.3) to @p si over
+// @p data, the signed document, and @p choices, the members of
+// SignedData.crls.
+//
+// The token covers the certificates, the revocation data and the unsigned
+// attributes through a hash index it carries itself, as its own unsigned
+// attribute; a verifier looks each hash up, so the order of the index is free.
+// The index names what is in the SignedData at this moment: adding to those
+// fields later is allowed, taking from them is not.
+//
+// Returns TSAResult::signerChain of the token.
+std::vector<std::vector<uint8_t>> addArchiveTimestampTo(CMS_ContentInfo* cms, CMS_SignerInfo* si,
+                                                        const std::vector<uint8_t>& data,
+                                                        const std::vector<std::vector<uint8_t>>& choices,
+                                                        const TSAConfig& tsa)
+{
+    // signerInfoToSignature() reads the encoding, where a SignerInfo is found
+    // by position alone.
     STACK_OF(CMS_SignerInfo)* signers = CMS_get0_SignerInfos(cms);
     if (!signers || sk_CMS_SignerInfo_num(signers) != 1 || sk_CMS_SignerInfo_value(signers, 0) != si)
         throw std::runtime_error("An archive timestamp requires a single-signer SignedData whose SignerInfo is the "
                                  "upgrade target");
 
-    CmsPtr emitted = parseCms(encodeCms(cms));
-    CMS_SignerInfo* emittedSi = signerInfoAt(emitted.get(), 0);
-
-    // ETSI EN 319 122-1 section 5.5.2: build ats-hash-index-v3 by hashing
-    // individual SignedData components (certificates, CRLs, unsigned attrs).
-
-    // 1. Hash each certificate DER individually
+    // 1. The hash index: certificates, revocation data, unsigned attributes.
     std::vector<std::vector<uint8_t>> certHashes;
-    // get1: the caller owns the stack AND a reference to every certificate in
-    // it, so this is the OWNING pointer -- the borrowed one would leak each
-    // certificate, and nothing would say so.
-    const X509StackOwningPtr certs(CMS_get1_certs(emitted.get()));
-    if (certs) {
-        for (int i = 0; i < sk_X509_num(certs.get()); ++i) {
-            X509* cert = sk_X509_value(certs.get(), i);
-            auto der = derEncode(i2d_X509, cert);
-            if (!der.empty())
-                certHashes.push_back(sha256(der));
-        }
-    }
+    const X509StackOwningPtr certs(CMS_get1_certs(cms));
+    for (int i = 0; certs && i < sk_X509_num(certs.get()); ++i)
+        certHashes.push_back(sha256(derEncode(i2d_X509, sk_X509_value(certs.get(), i))));
 
-    // 2. Hash each CRL DER individually
     std::vector<std::vector<uint8_t>> crlHashes;
-    STACK_OF(X509_CRL)* crls = CMS_get1_crls(emitted.get());
-    if (crls) {
-        for (int i = 0; i < sk_X509_CRL_num(crls); ++i) {
-            X509_CRL* crl = sk_X509_CRL_value(crls, i);
-            auto der = derEncode(i2d_X509_CRL, crl);
-            if (!der.empty())
-                crlHashes.push_back(sha256(der));
-        }
-        sk_X509_CRL_pop_free(crls, X509_CRL_free);
-    }
+    for (const auto& choice : choices)
+        crlHashes.push_back(sha256(choice));
 
-    // 3. Hash each unsigned attribute DER, excluding archive timestamps
+    // One hash for every value of every attribute, over type and value.
     std::vector<std::vector<uint8_t>> attrHashes;
-    // OID for id-aa-ets-archiveTimestampV3: 1.2.840.113549.1.9.16.2.48
-    Asn1ObjectPtr archiveTstOid(OBJ_txt2obj("1.2.840.113549.1.9.16.2.48", 1));
-    int attrCount = CMS_unsigned_get_attr_count(emittedSi);
-    for (int i = 0; i < attrCount; ++i) {
-        X509_ATTRIBUTE* attr = CMS_unsigned_get_attr(emittedSi, i);
-        ASN1_OBJECT* attrObj = X509_ATTRIBUTE_get0_object(attr);
-        // Skip existing archive timestamps
-        if (OBJ_cmp(attrObj, archiveTstOid.get()) == 0)
-            continue;
-        auto der = derEncode(i2d_X509_ATTRIBUTE, attr);
-        if (!der.empty())
-            attrHashes.push_back(sha256(der));
-    }
-
-    // 4. Build ATSHashIndex attribute
-    auto atsHashIndex = buildAtsHashIndex(certHashes, crlHashes, attrHashes);
-
-    // 5. Build the archive timestamp message imprint per ETSI EN 319 122-1 §5.5.4:
-    //    hash( signature_value || eContentType || eContent || certificates || crls || ats-hash-index-v3 )
-    std::vector<uint8_t> archiveInput;
-
-    // 5a. SignerInfo.signature value (raw octets)
-    ASN1_OCTET_STRING* sigValue = CMS_SignerInfo_get0_signature(emittedSi);
-    if (!sigValue)
-        throw std::runtime_error("Cannot get signature value from SignerInfo");
-    const unsigned char* sigData = ASN1_STRING_get0_data(sigValue);
-    int sigLen = ASN1_STRING_length(sigValue);
-    if (!sigData || sigLen <= 0)
-        throw std::runtime_error("Signature value is empty");
-    archiveInput.insert(archiveInput.end(), sigData, sigData + sigLen);
-
-    // 5b. eContentType OID DER
-    const ASN1_OBJECT* eContentType = CMS_get0_eContentType(emitted.get());
-    if (eContentType) {
-        auto eContentTypeDer = derEncode(i2d_ASN1_OBJECT, const_cast<ASN1_OBJECT*>(eContentType));
-        if (!eContentTypeDer.empty())
-            archiveInput.insert(archiveInput.end(), eContentTypeDer.begin(), eContentTypeDer.end());
-    }
-
-    // 5c. eContent (the signed data octets) — for detached signatures this
-    //     is absent from the CMS structure, so we skip it when not present.
-    ASN1_OCTET_STRING** eContentRef = CMS_get0_content(emitted.get());
-    if (eContentRef && *eContentRef) {
-        const unsigned char* eData = ASN1_STRING_get0_data(*eContentRef);
-        int eLen = ASN1_STRING_length(*eContentRef);
-        if (eData && eLen > 0)
-            archiveInput.insert(archiveInput.end(), eData, eData + eLen);
-    }
-
-    // 5d. Certificate values (DER-encoded, in the order the document carries)
-    // get1 again: owning, for the same reason as above.
-    const X509StackOwningPtr certsForHash(CMS_get1_certs(emitted.get()));
-    if (certsForHash) {
-        for (int i = 0; i < sk_X509_num(certsForHash.get()); ++i) {
-            X509* cert = sk_X509_value(certsForHash.get(), i);
-            auto der = derEncode(i2d_X509, cert);
-            if (!der.empty())
-                archiveInput.insert(archiveInput.end(), der.begin(), der.end());
+    for (int i = 0; i < CMS_unsigned_get_attr_count(si); ++i) {
+        X509_ATTRIBUTE* attr = CMS_unsigned_get_attr(si, i);
+        const auto type = derEncode(i2d_ASN1_OBJECT, X509_ATTRIBUTE_get0_object(attr));
+        for (int v = 0; v < X509_ATTRIBUTE_count(attr); ++v) {
+            auto typeAndValue = type;
+            append(typeAndValue, derEncode(i2d_ASN1_TYPE, X509_ATTRIBUTE_get0_type(attr, v)));
+            attrHashes.push_back(sha256(typeAndValue));
         }
     }
+    const auto atsHashIndex = buildAtsHashIndex(certHashes, crlHashes, attrHashes);
 
-    // 5e. CRL values (DER-encoded, in the order the document carries)
-    STACK_OF(X509_CRL)* crlsForHash = CMS_get1_crls(emitted.get());
-    if (crlsForHash) {
-        for (int i = 0; i < sk_X509_CRL_num(crlsForHash); ++i) {
-            X509_CRL* crl = sk_X509_CRL_value(crlsForHash, i);
-            auto der = derEncode(i2d_X509_CRL, crl);
-            if (!der.empty())
-                archiveInput.insert(archiveInput.end(), der.begin(), der.end());
-        }
-        sk_X509_CRL_pop_free(crlsForHash, X509_CRL_free);
-    }
+    // 2. The message imprint: eContentType, the hash of the signed data, the
+    //    SignerInfo without its unsigned attributes, the hash index.
+    auto imprintInput = derEncode(i2d_ASN1_OBJECT, const_cast<ASN1_OBJECT*>(CMS_get0_eContentType(cms)));
+    append(imprintInput, sha256(data));
+    append(imprintInput, signerInfoToSignature(encodeCms(cms)));
+    append(imprintInput, atsHashIndex);
 
-    // 5f. ats-hash-index-v3 DER
-    archiveInput.insert(archiveInput.end(), atsHashIndex.begin(), atsHashIndex.end());
-
-    auto archiveHash = sha256(archiveInput);
     TSAClient tsaClient;
-    auto tsaResult = tsaClient.timestamp(archiveHash, toTsaRequest(tsa));
+    auto tsaResult = tsaClient.timestamp(sha256(imprintInput), toTsaRequest(tsa));
     if (!tsaResult.success)
         throw SignFailureException(SignFailureKind::TsaUnreachable,
                                    "Archive TSA timestamp failed: " + tsaResult.errorMessage);
 
-    // 6. Add both attributes: ats-hash-index-v3 and archive timestamp
-    // id-aa-ATSHashIndex: 0.4.0.1733.2.5
-    addUnsignedAttr(si, "0.4.0.1733.2.5", atsHashIndex);
-    // id-aa-ets-archiveTimestampV3: 1.2.840.113549.1.9.16.2.48
-    addUnsignedAttr(si, "1.2.840.113549.1.9.16.2.48", tsaResult.token);
+    // 3. ats-hash-index-v3 (0.4.0.19122.1.5) goes into the token, and the
+    //    token into the signature: archive-time-stamp-v3, 0.4.0.1733.2.4.
+    CmsPtr token = parseCms(tsaResult.token);
+    addUnsignedAttr(signerInfoAt(token.get(), 0), "0.4.0.19122.1.5", atsHashIndex);
+    addUnsignedAttr(si, "0.4.0.1733.2.4", encodeCms(token.get()));
+    return std::move(tsaResult.signerChain);
 }
 
 // ---- the level-upgrade ladder ----
@@ -611,10 +586,15 @@ void addArchiveTimestampTo(CMS_ContentInfo* cms, CMS_SignerInfo* si, const TSACo
 // (adding a timestamp is exactly such a change). Encoding once, at the end,
 // keeps @p si valid for the whole ladder.
 //
+// @p choices receives what the encoded document is to carry in
+// SignedData.crls, see withRevocationInfo().
+//
 // Returns a failure result for the fail-closed policy stops, std::nullopt when
-// the document reached @p level. Throws SignFailureException on TSA faults.
-std::optional<SigningResult> applyLevelUpgrades(CMS_ContentInfo* cms, CMS_SignerInfo* si, SigningKey& key,
-                                                SignatureLevel level, const TSAConfig& tsa)
+// the document reached @p level. Throws SignFailureException on TSA faults, and
+// when revocation evidence is missing for a time-stamp.
+std::optional<SigningResult> applyLevelUpgrades(CMS_ContentInfo* cms, CMS_SignerInfo* si,
+                                                const std::vector<uint8_t>& data, SigningKey& key, SignatureLevel level,
+                                                const TSAConfig& tsa, std::vector<std::vector<uint8_t>>& choices)
 {
     // The B-T signature timestamp and B-LTA archive timestamp drive an RFC 3161
     // round-trip through TSAClient. A missing TSA URL or a failed round-trip
@@ -623,22 +603,26 @@ std::optional<SigningResult> applyLevelUpgrades(CMS_ContentInfo* cms, CMS_Signer
     // way as on the XAdES / JAdES / PAdES paths. Every other throw from these
     // helpers (malformed SignerInfo, CMS encode, OpenSSL faults) is a plain
     // std::exception and falls through to EngineError.
+    std::vector<std::vector<uint8_t>> stampChain;
+    RevocationClient client(tsa);
     if (level >= SignatureLevel::B_T) {
         requireTsaUrl(tsa, "B-T");
-        addTimestampTo(si, tsa);
+        addTimestampTo(si, tsa, &stampChain);
     }
 
     if (level >= SignatureLevel::B_LT) {
-        auto revData = collectRevocationData(key, tsa);
+        auto revData = collectRevocationData(key, client);
         if (auto failure = revocationFailClosed(revData))
             return failure;
+        addRevocationData(revData, collectTimestampRevocationData(stampChain, revData, client));
         addCertificateChainTo(cms, key.certificateChain());
-        addRevocationDataTo(si, revData);
+        addCertificateChainTo(cms, stampChain);
+        choices = revocationInfoChoices(revData);
     }
 
     if (level >= SignatureLevel::B_LTA) {
         requireTsaUrl(tsa, "B-LTA");
-        addArchiveTimestampTo(cms, si, tsa);
+        requireArchiveTimestampRevocation(addArchiveTimestampTo(cms, si, data, choices, tsa), stampChain, client);
     }
 
     return std::nullopt;
@@ -646,12 +630,14 @@ std::optional<SigningResult> applyLevelUpgrades(CMS_ContentInfo* cms, CMS_Signer
 
 } // namespace
 
-std::vector<uint8_t> addArchiveTimestampForTest(const std::vector<uint8_t>& cmsBytes, const TSAConfig& tsa)
+std::vector<uint8_t> addArchiveTimestampForTest(const std::vector<uint8_t>& cmsBytes, const std::vector<uint8_t>& data,
+                                                const RevocationData& revData, const TSAConfig& tsa)
 {
     requireTsaUrl(tsa, "B-LTA");
     CmsPtr cms = parseCms(cmsBytes);
-    addArchiveTimestampTo(cms.get(), signerInfoAt(cms.get(), 0), tsa);
-    return encodeCms(cms.get());
+    const auto choices = revocationInfoChoices(revData);
+    addArchiveTimestampTo(cms.get(), signerInfoAt(cms.get(), 0), data, choices, tsa);
+    return withRevocationInfo(encodeCms(cms.get()), choices);
 }
 
 // ---- sign (convenience) ----
@@ -670,10 +656,11 @@ SigningResult CAdESModule::sign(const std::vector<uint8_t>& data, SigningKey& ke
         // signBB emits exactly one SignerInfo, so index 0 names it
         // unambiguously. From here the ladder works on the live pointer.
         CmsPtr cms = parseCms(cmsBytes);
-        if (auto failure = applyLevelUpgrades(cms.get(), signerInfoAt(cms.get(), 0), key, level, tsa))
+        std::vector<std::vector<uint8_t>> choices;
+        if (auto failure = applyLevelUpgrades(cms.get(), signerInfoAt(cms.get(), 0), data, key, level, tsa, choices))
             return *failure;
 
-        return makeSuccess(encodeCms(cms.get()));
+        return makeSuccess(withRevocationInfo(encodeCms(cms.get()), choices));
     } catch (const SignFailureException& e) {
         // Typed failure (TSA unreachable / missing URL) — preserve its precise
         // kind. MUST precede the std::exception arm: SignFailureException

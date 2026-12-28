@@ -2,11 +2,13 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 
 #include "pdf_parser.h"
+#include "pdf_revisions.h"
 
 #include <gtest/gtest.h>
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -174,7 +176,7 @@ TEST(PdfParserTest, PageObjectByIndex)
     PdfParser parser(data);
     ASSERT_TRUE(parser.parse());
 
-    auto page = parser.readObject(parser.pageObjectNumber(0));
+    auto page = parser.readObject(parser.pageReference(0).objNum);
     ASSERT_EQ(page.type(), PdfValueType::Dict);
 
     auto type = page.get("Type");
@@ -187,7 +189,7 @@ TEST(PdfParserTest, PageObjectByIndex)
     EXPECT_EQ(rotate.asInt(), 90);
 }
 
-// pageObjectNumber — returns the indirect object number of the N-th page.
+// pageReference — returns the reference to the N-th page.
 // The minimal PDF built above has a single page whose /Kids entry refers
 // to object 4 (the Page dict). Out-of-range must throw.
 TEST(PdfParserTest, PageObjectNumberFirst)
@@ -196,7 +198,7 @@ TEST(PdfParserTest, PageObjectNumberFirst)
     PdfParser parser(data);
     ASSERT_TRUE(parser.parse());
 
-    int objNum = parser.pageObjectNumber(0);
+    int objNum = parser.pageReference(0).objNum;
     EXPECT_GT(objNum, 0);
 
     auto page = parser.readObject(objNum);
@@ -210,8 +212,8 @@ TEST(PdfParserTest, PageObjectNumberOutOfRange)
     PdfParser parser(data);
     ASSERT_TRUE(parser.parse());
 
-    EXPECT_THROW(parser.pageObjectNumber(1), std::runtime_error);
-    EXPECT_THROW(parser.pageObjectNumber(99), std::runtime_error);
+    EXPECT_THROW(parser.pageReference(1), std::runtime_error);
+    EXPECT_THROW(parser.pageReference(99), std::runtime_error);
 }
 
 TEST(PdfParserTest, SerializeRoundTrip)
@@ -330,6 +332,27 @@ TEST(PdfParserTest, NestedArray)
     ASSERT_EQ(inner0.asArray().size(), 2u);
     EXPECT_EQ(inner0.asArray()[0].asInt(), 1);
     EXPECT_EQ(inner0.asArray()[1].asInt(), 2);
+}
+
+// What is copied into a new revision has to say what it said.
+TEST(PdfParserTest, SerializeKeepsNamesAndStrings)
+{
+    const auto data = test::PdfRevisions()
+                          .withTable({{1, "<< /Arial#20Bold /A#23#28B /Text <FEFF0416> /Bytes (\\377\\012) >>"}})
+                          .bytes();
+    PdfParser parser(data);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_EQ(parser.readObject(1).serialize(), "<< /Arial#20Bold /A#23#28B /Bytes <FF0A> /Text <FEFF0416> >>");
+}
+
+// ISO 32000-1 7.3.4.2: an end of line in a string is a line feed, however it
+// is written.
+TEST(PdfParserTest, AnEndOfLineInAStringIsALineFeed)
+{
+    const auto data = test::PdfRevisions().withTable({{1, "(a\r\nb\rc\nd\\\r\ne\\r)"}}).bytes();
+    PdfParser parser(data);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_EQ(parser.readObject(1).asString(), "a\nb\nc\nde\r");
 }
 
 TEST(PdfParserTest, NonExistentObject)
@@ -543,11 +566,11 @@ TEST(PdfParserTest, XrefStreamPageTraversal)
     PdfParser parser(data);
     ASSERT_TRUE(parser.parse());
 
-    auto page = parser.readObject(parser.pageObjectNumber(0));
+    auto page = parser.readObject(parser.pageReference(0).objNum);
     ASSERT_EQ(page.type(), PdfValueType::Dict);
     EXPECT_EQ(page.get("Type").asName(), "Page");
 
-    EXPECT_THROW(parser.pageObjectNumber(1), std::runtime_error);
+    EXPECT_THROW(parser.pageReference(1), std::runtime_error);
 }
 
 TEST(PdfParserTest, XrefStreamCompressedEntries)
@@ -841,7 +864,7 @@ TEST(PdfParserTest, ObjStreamPageTreeTraversal)
     ASSERT_TRUE(parser.parse());
 
     // Page 0 is object 5, stored in an object stream — page tree traversal must resolve it
-    auto page = parser.readObject(parser.pageObjectNumber(0));
+    auto page = parser.readObject(parser.pageReference(0).objNum);
     ASSERT_EQ(page.type(), PdfValueType::Dict);
     EXPECT_EQ(page.get("Type").asName(), "Page");
 
@@ -909,6 +932,137 @@ static std::vector<uint8_t> bumpStartXrefOffset(const std::vector<uint8_t>& pdf,
     std::string replacement = std::to_string(original + static_cast<int64_t>(delta));
     s.replace(numStart, numEnd - numStart, replacement);
     return {s.begin(), s.end()};
+}
+
+// ===========================================================================
+// Revisions (ISO 32000-1 7.5.6, 7.5.8.4): the newest section that has an entry
+// for an object decides, whatever the kind of the entry.
+// ===========================================================================
+
+namespace {
+
+constexpr const char* kNewPage = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] >>";
+
+/// Width of the page, object 3; -1 when the object is null.
+int64_t pageWidth(const std::vector<uint8_t>& pdf)
+{
+    PdfParser parser(pdf);
+    EXPECT_TRUE(parser.parse());
+    const auto page = parser.readObject(3);
+    return page.type() == PdfValueType::Dict ? page.get("MediaBox").asArray()[2].asInt() : -1;
+}
+
+} // namespace
+
+TEST(PdfParserRevisions, AnObjectStreamReplacesAPlainObject)
+{
+    EXPECT_EQ(pageWidth(test::PdfRevisions().withTable(test::onePageObjects()).withStream({{3, kNewPage}}).bytes()),
+              200);
+}
+
+TEST(PdfParserRevisions, APlainObjectReplacesOneInAnObjectStream)
+{
+    EXPECT_EQ(pageWidth(test::PdfRevisions().withStream(test::onePageObjects()).withTable({{3, kNewPage}}).bytes()),
+              200);
+    EXPECT_EQ(pageWidth(test::PdfRevisions()
+                            .withTable(test::onePageObjects())
+                            .withStream({{3, "<< /Type /Page /MediaBox [0 0 1 1] >>"}})
+                            .withTable({{3, kNewPage}})
+                            .bytes()),
+              200);
+}
+
+TEST(PdfParserRevisions, AFreedObjectIsNull)
+{
+    EXPECT_EQ(pageWidth(test::PdfRevisions().withTable(test::onePageObjects()).withTable({}, {3}).bytes()), -1);
+    EXPECT_EQ(pageWidth(test::PdfRevisions().withStream(test::onePageObjects()).withTable({}, {3}).bytes()), -1);
+    EXPECT_EQ(pageWidth(test::PdfRevisions().withTable(test::onePageObjects()).withStream({}, {}, {3}).bytes()), -1);
+}
+
+TEST(PdfParserRevisions, AFreedNumberIsUsedAgain)
+{
+    test::PdfRevisions pdf;
+    pdf.withTable(test::onePageObjects()).withTable({}, {3}).withStream({{3, kNewPage}});
+    EXPECT_EQ(pageWidth(pdf.bytes()), 200);
+}
+
+// The stream of a hybrid section comes after its table and before /Prev.
+TEST(PdfParserRevisions, TheStreamOfAHybridSectionIsRead)
+{
+    EXPECT_EQ(
+        pageWidth(test::PdfRevisions().withTable(test::onePageObjects()).withTable({}, {}, {{3, kNewPage}}).bytes()),
+        200);
+    EXPECT_EQ(pageWidth(test::PdfRevisions()
+                            .withTable(test::onePageObjects())
+                            .withTable({{3, kNewPage}}, {}, {{3, "<< /Type /Page /MediaBox [0 0 1 1] >>"}})
+                            .bytes()),
+              200);
+}
+
+// For readers that do not know of the stream, its objects are free in the
+// table of the same section.
+TEST(PdfParserRevisions, AnObjectHiddenInAHybridSectionIsNotFree)
+{
+    test::PdfRevisions pdf;
+    pdf.withTable(test::onePageObjects()).withTable({}, {3}, {{3, kNewPage}});
+    EXPECT_EQ(pageWidth(pdf.bytes()), 200);
+    EXPECT_EQ(pageWidth(pdf.withTable({}, {3}).bytes()), -1);
+}
+
+// A stream may be named by a hundred thousand objects and be a small one that
+// expands a thousandfold.
+TEST(PdfParserRevisions, ADamagedObjectStreamIsReadOnce)
+{
+    test::PdfRevisions::Objects many;
+    for (int obj = 10; obj < 60; ++obj)
+        many[obj] = "7";
+    const auto bytes = test::PdfRevisions().withTable(test::onePageObjects()).withStream(many).bytes();
+    std::string pdf(bytes.begin(), bytes.end());
+    for (const bool damaged : {false, true}) {
+        SCOPED_TRACE(damaged);
+        if (damaged)
+            pdf.replace(pdf.find("10 0 11 "), 1, "x");
+        const std::vector<uint8_t> data(pdf.begin(), pdf.end());
+        PdfParser parser(data);
+        ASSERT_TRUE(parser.parse());
+        for (int obj = 10; obj < 60; ++obj)
+            EXPECT_EQ(parser.resolve(PdfValue::ref(obj)).type(), damaged ? PdfValueType::Null : PdfValueType::Int);
+        EXPECT_EQ(parser.objectStreamReadsForTest(), 1U);
+    }
+}
+
+// The stream of a hybrid section may be named by its /Prev as well; what comes
+// before that stream is read all the same.
+TEST(PdfParserRevisions, AHybridStreamThatIsAlsoThePreviousSectionIsFollowed)
+{
+    test::PdfRevisions revisions;
+    revisions.withTable(test::onePageObjects()).withStream({{3, kNewPage}});
+    const auto bytes = revisions.bytes();
+    std::string pdf(bytes.begin(), bytes.end());
+    const auto stream = std::stoul(pdf.substr(pdf.rfind("startxref\n") + 10));
+    const auto table = pdf.size();
+    pdf += std::format("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 9 /Root 1 0 R /Prev {0} /XRefStm {0} >>\n"
+                       "startxref\n{1}\n%%EOF\n",
+                       stream, table);
+    const std::vector<uint8_t> data(pdf.begin(), pdf.end());
+    EXPECT_EQ(pageWidth(data), 200);
+    PdfParser parser(data);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_EQ(parser.readObject(1).get("Type").serialize(), "/Catalog");
+}
+
+// An object stream may be replaced too; the older entry then points at
+// whatever object has taken the place.
+TEST(PdfParserRevisions, AnotherObjectInTheStreamIsNotTakenForIt)
+{
+    test::PdfRevisions pdf;
+    pdf.withStream(test::onePageObjects()); // objects 1 to 3 are in stream 4
+    pdf.withTable({{4, "<< /Type /ObjStm /N 3 /First 16 /Length 30 >>\nstream\n"
+                       "7 0 8 3 9 6     11 22 33     \nendstream"}});
+    const auto bytes = pdf.bytes();
+    PdfParser parser(bytes);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_THROW(parser.readObject(3), std::runtime_error);
 }
 
 TEST(PdfParserTest, ParsesWhenStartxrefOffsetIsStale)

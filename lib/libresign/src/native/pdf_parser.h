@@ -11,10 +11,12 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace libresign {
@@ -36,12 +38,23 @@ public:
     // Returns Null if not found.
     PdfValue readObject(int objNum) const;
 
+    // @p value, or the object it refers to. Null when that object is missing,
+    // cannot be read, or leads back to a reference over and over.
+    PdfValue resolve(const PdfValue& value) const;
+
     // Accessor for the trailer dictionary.
     const PdfValue& trailer() const;
 
-    // Return the indirect object number of the N-th page (0-based).
+    // Return the reference to the N-th page (0-based), as the page tree has it.
     // Throws on out-of-range or structural error.
-    int pageObjectNumber(int pageIndex) const;
+    PdfRef pageReference(int pageIndex) const;
+
+    // Test seam: how many times reading an object stream was attempted, whether
+    // or not it succeeded. Not called by the library.
+    size_t objectStreamReadsForTest() const
+    {
+        return objStreamReads;
+    }
 
     // Find the byte offset stored after the last "startxref" keyword.
     // Static overload operates on arbitrary data; instance method delegates to it.
@@ -79,18 +92,30 @@ public:
 private:
     std::span<const uint8_t> raw;
     PdfValue trailerDict;
-    std::map<int, size_t> objectOffsets;            // objNum -> byte offset in raw
-    std::map<int, CompressedRef> compressedObjects; // objNum -> object stream ref
-    size_t resolvedXref = 0;                        // byte offset of xref table actually parsed
+    size_t resolvedXref = 0; // byte offset of xref table actually parsed
+
+    // Where an object is: nowhere (freed), at a byte offset in raw, or in an
+    // object stream. The sections are read from the newest back, and the first
+    // entry met for a number stands, whatever its kind; a freed object has no
+    // value in an older revision either.
+    using ObjectLocation = std::variant<std::monostate, size_t, CompressedRef>;
+    std::map<int, ObjectLocation> objectLocations;
+
+    // The byte offset of @p objNum; empty when it is freed, unknown or in an
+    // object stream.
+    std::optional<size_t> plainOffset(int objNum) const;
 
     // Recursion / cycle guards against attacker-crafted PDFs.
     // parseDepth bounds parseValue → parseArray/parseDict recursion; a PDF
     // with deeply nested [[[[... triggers stack overflow otherwise, which
     // catch(...) cannot intercept. visitedXref prevents /Prev chains that
-    // loop back on themselves.
+    // loop back on themselves. A stream read for a hybrid section is not in it
+    // yet: a /Prev may name the same stream, and what comes before that stream
+    // is read then.
     static constexpr int kMaxParseDepth = 256;
     mutable int parseDepth = 0;
     std::set<size_t> visitedXref;
+    std::map<size_t, PdfValue> xrefStreamDicts; // by offset, of the streams read
 
     // Tokenizer / parser helpers (defined in pdf_tokens.cpp).
     void skipWhitespaceAndComments(size_t& pos) const;
@@ -106,6 +131,9 @@ private:
     size_t findStartXref() const;
     void parseXrefTable(size_t xrefOffset);
     void parseXrefStream(size_t offset);
+    // Read the entries of the xref stream at @p offset, unless they have been
+    // read, and return its dictionary.
+    const PdfValue& parseXrefStreamSection(size_t offset);
     void parseXrefAt(size_t offset);
 
     // Adobe-compatible fallback: scan last ~10 KB for a standalone "xref"
@@ -118,11 +146,12 @@ private:
                                  const std::vector<std::pair<int, int>>& indexPairs);
 
     // Page tree traversal
-    int resolvePageObjNumFromNode(PdfRef nodeRef, int& remaining) const;
+    std::optional<PdfRef> resolvePageFromNode(PdfRef nodeRef, int& remaining) const;
 
     // Object stream support (type-2 xref entries)
     std::vector<uint8_t> extractStreamData(int objNum) const;
-    PdfValue readFromObjectStream(int streamObjNum, int indexInStream) const;
+    // Throws when the stream does not hold @p objNum at that index.
+    PdfValue readFromObjectStream(int objNum, CompressedRef location) const;
 
     // Cache for decompressed object streams (avoid re-decompressing and re-parsing header)
     struct ObjStreamEntry
@@ -131,7 +160,11 @@ private:
         size_t first = 0;                                  // /First byte offset
         std::vector<std::pair<int, size_t>> headerEntries; // (objNum, offset relative to /First)
     };
-    mutable std::map<int, ObjStreamEntry> objStreamCache;
+    ObjStreamEntry loadObjectStream(int streamObjNum) const;
+    // Empty for a stream that cannot be read: it is not tried again for every
+    // object it is said to hold.
+    mutable std::map<int, std::optional<ObjStreamEntry>> objStreamCache;
+    mutable size_t objStreamReads = 0;
 
     // Utility (defined in pdf_tokens.cpp).
     bool matchAt(size_t pos, std::string_view s) const;

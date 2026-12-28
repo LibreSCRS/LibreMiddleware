@@ -11,6 +11,8 @@
 #include "native/revocation_client.h"
 #include "types.h"
 
+#include <LibreSCRS/Logging.h>
+
 #include <miniz.h>
 
 #include <openssl/bio.h>
@@ -29,10 +31,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <LibreSCRS_internal/Crypto/DigestInfo.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 
@@ -61,29 +65,7 @@ std::string opensslError()
     return result.empty() ? "unknown OpenSSL error" : result;
 }
 
-// ---- SHA-1 ----
-
-std::vector<uint8_t> sha1(const uint8_t* data, size_t len)
-{
-    std::vector<uint8_t> hash(EVP_MD_size(EVP_sha1()));
-    unsigned int hashLen = 0;
-    if (!EVP_Digest(data, len, hash.data(), &hashLen, EVP_sha1(), nullptr))
-        throw std::runtime_error("EVP_Digest SHA-1 failed: " + opensslError());
-    hash.resize(hashLen);
-    return hash;
-}
-
-std::vector<uint8_t> sha1(const std::vector<uint8_t>& data)
-{
-    return sha1(data.data(), data.size());
-}
-
-std::vector<uint8_t> sha1(const std::string& data)
-{
-    return sha1(reinterpret_cast<const uint8_t*>(data.data()), data.size());
-}
-
-// ---- SHA-256 ----
+// ---- SHA-2 ----
 
 std::vector<uint8_t> sha256(const uint8_t* data, size_t len)
 {
@@ -477,24 +459,102 @@ std::string tokenAlgorithm(int keyType, const std::string& mdName)
 
 // ---- Collect revocation data for a key's certificate chain ----
 
-libresign::RevocationData collectRevocationData(libresign::SigningKey& key, const libresign::TSAConfig& tsa)
+namespace {
+
+libresign::RevocationData collectForDerChain(const std::vector<std::vector<uint8_t>>& chainDer,
+                                             libresign::ChainTermination termination,
+                                             libresign::RevocationClient& client)
 {
-    auto chainDer = key.certificateChain();
     std::vector<X509*> chain;
     std::vector<X509Ptr> chainOwned;
     for (const auto& der : chainDer) {
         chainOwned.push_back(parseCert(der));
         chain.push_back(chainOwned.back().get());
     }
+    return client.collectForChain(chain, termination);
+}
 
-    libresign::RevocationClient revClient;
-    revClient.crlEnabled = tsa.crlEnabled;
-    revClient.ocspEnabled = tsa.ocspEnabled;
+// The subject of @p der in the RFC 2253 form, control characters escaped.
+std::string subjectOf(const std::vector<uint8_t>& der)
+{
+    const auto cert = parseCert(der);
+    const BioPtr out(BIO_new(BIO_s_mem()));
+    if (!out || X509_NAME_print_ex(out.get(), X509_get_subject_name(cert.get()), 0, XN_FLAG_RFC2253) < 0)
+        return {};
+    char* text = nullptr;
+    const long length = BIO_get_mem_data(out.get(), &text);
+    return length > 0 ? std::string(text, static_cast<std::size_t>(length)) : std::string{};
+}
+
+} // namespace
+
+libresign::RevocationData collectRevocationData(libresign::SigningKey& key, libresign::RevocationClient& client)
+{
     // The termination provenance travels from the ONE place that can prove
     // it (completeLongTermChain's Trusted-List resolution) through the key;
     // the key's own chain is always Unterminated and the gate proves (or
     // fails) the tail itself.
-    return revClient.collectForChain(chain, key.chainTermination());
+    return collectForDerChain(key.certificateChain(), key.chainTermination(), client);
+}
+
+libresign::RevocationData collectTimestampRevocationData(const std::vector<std::vector<uint8_t>>& stampChain,
+                                                         const libresign::RevocationData& carried,
+                                                         libresign::RevocationClient& client)
+{
+    // The token was verified against an anchor on this path.
+    auto data = collectForDerChain(stampChain, libresign::ChainTermination::AnchorTerminated, client);
+
+    std::string gaps;
+    for (const std::size_t index : data.certsWithoutRevocation) {
+        gaps +=
+            std::format("{}'{}' ({})", gaps.empty() ? "" : ", ", subjectOf(stampChain[index]),
+                        std::ranges::contains(data.revokedCerts, index) ? "it is revoked" : "none could be obtained");
+    }
+    if (!gaps.empty())
+        throw libresign::SignFailureException(
+            libresign::SignFailureKind::TsaRevocationFetchFailed,
+            "long-term (B-LT/B-LTA) signing requires verified revocation evidence for the time-stamp too; it is "
+            "missing for a certificate of the time-stamping service, not for the signer: " +
+                gaps);
+
+    if (stampChain.size() == 1 && !isSelfSignedSelfVerifying(parseCert(stampChain.front()).get()))
+        LibreSCRS::log::warnf("No revocation evidence for certificate '{}' of the time-stamping authority: its issuer "
+                              "is not known",
+                              subjectOf(stampChain.front()));
+
+    const auto dropCarried = [](std::vector<std::vector<uint8_t>>& ders,
+                                const std::vector<std::vector<uint8_t>>& have) {
+        std::erase_if(ders, [&have](const auto& der) { return std::ranges::contains(have, der); });
+    };
+    dropCarried(data.crls, carried.crls);
+    dropCarried(data.ocspResponses, carried.ocspResponses);
+    return data;
+}
+
+void requireArchiveTimestampRevocation(const std::vector<std::vector<uint8_t>>& archiveChain,
+                                       const std::vector<std::vector<uint8_t>>& stampChain,
+                                       libresign::RevocationClient& client)
+{
+    if (archiveChain != stampChain)
+        collectTimestampRevocationData(archiveChain, {}, client);
+}
+
+std::vector<std::vector<uint8_t>> timestampCertificatesToAdd(const std::vector<std::vector<uint8_t>>& stampChain,
+                                                             const std::vector<uint8_t>& token,
+                                                             const std::vector<std::vector<uint8_t>>& carried)
+{
+    std::vector<std::vector<uint8_t>> missing;
+    for (const auto& der : stampChain) {
+        if (std::ranges::search(token, der).empty() && !std::ranges::contains(carried, der))
+            missing.push_back(der);
+    }
+    return missing;
+}
+
+void addRevocationData(libresign::RevocationData& data, libresign::RevocationData more)
+{
+    std::ranges::move(more.crls, std::back_inserter(data.crls));
+    std::ranges::move(more.ocspResponses, std::back_inserter(data.ocspResponses));
 }
 
 std::vector<std::vector<uint8_t>> orderOnTokenChain(std::vector<std::vector<uint8_t>> certs)

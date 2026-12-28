@@ -7,7 +7,6 @@
 
 #pragma once
 
-#include "native/pdf_dss.h"
 #include "tsa_client.h"
 
 #include <cstdint>
@@ -27,9 +26,6 @@ namespace libresign {
 ///     (Rect [0 0 0 0] — DocTimeStamps carry no visual)
 ///   - a new catalog override whose /AcroForm.Fields extends the prior
 ///     Fields array with the new signature field
-///   - an optional /DSS streams + dict block carrying the TSA cert
-///     chain when @p tsaChainMaterial is non-empty (VRI keyed by the
-///     SHA-1 of the TST bytes per ISO 32000-2 §12.8.4.3)
 ///   - the xref table of this incremental update, its trailer with
 ///     /Prev pointing at the prior startxref, the new startxref, and
 ///     the closing %%EOF
@@ -43,17 +39,15 @@ namespace libresign {
 ///
 /// @param bltPdf       the complete B-LT PDF (sig dict + DSS already present)
 /// @param tsa          TSA endpoint configuration
-/// @param tsaChainMat  cert / CRL / OCSP material for the TSA's own chain;
-///                     pass an empty @ref PdfDssMaterial to skip the
-///                     embedded DSS update (the TST will still be valid
-///                     but downstream validators may downgrade LTA).
+/// @param signerChain  when given, receives TSAResult::signerChain
 /// @return the new incremental block; the caller appends it to @p bltPdf
 ///         to produce the B-LTA PDF.
 /// @throws std::runtime_error on parse failure of @p bltPdf, TSA
 ///         transport / protocol failure, or /Contents allocation
 ///         insufficiency (when the returned TST exceeds the 16 KiB
 ///         placeholder).
-[[nodiscard]] std::vector<std::uint8_t> appendDocTimeStamp(const std::vector<std::uint8_t>& bltPdf,
-                                                           const TSAConfig& tsa, const PdfDssMaterial& tsaChainMat);
+[[nodiscard]] std::vector<std::uint8_t>
+appendDocTimeStamp(const std::vector<std::uint8_t>& bltPdf, const TSAConfig& tsa,
+                   std::vector<std::vector<std::uint8_t>>* signerChain = nullptr);
 
 } // namespace libresign

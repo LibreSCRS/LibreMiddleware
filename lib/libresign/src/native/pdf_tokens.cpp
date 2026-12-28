@@ -262,6 +262,12 @@ PdfValue PdfParser::parseString(size_t& pos) const
             if (depth > 0)
                 result.push_back(')');
             ++pos;
+        } else if (c == '\r') {
+            // An end of line is a line feed, whichever way it is written.
+            result.push_back('\n');
+            ++pos;
+            if (pos < raw.size() && raw[pos] == '\n')
+                ++pos;
         } else {
             result.push_back(static_cast<char>(c));
             ++pos;

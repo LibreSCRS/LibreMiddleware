@@ -126,6 +126,9 @@ TEST(ErrorKeysBuilders, AllBuildersReturnNonEmptyKeyAndFallback)
         Auth::ErrorKeys::readOk(),
         Auth::ErrorKeys::signOk(),
         Auth::ErrorKeys::signingEngineError(),
+        Auth::ErrorKeys::certificateChainIncomplete(),
+        Auth::ErrorKeys::revocationFetchFailed(),
+        Auth::ErrorKeys::tsaRevocationFetchFailed(),
         Auth::ErrorKeys::trustStoreUnavailable(),
         Auth::ErrorKeys::userCancelled(),
     };

@@ -12,7 +12,7 @@
 // over the link.
 //
 // Entry points, in the order a caller uses them: parse(), then the trailer and
-// the page lookup. pageObjectNumber() and readObject() throw by contract on a
+// the page lookup. pageReference() and readObject() throw by contract on a
 // structural error, so catching that is a documented outcome rather than a
 // swallowed fault -- the sanitizers report before the throw, and libFuzzer's
 // own handlers catch a crash or an abort earlier still.
@@ -64,8 +64,8 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     // A parsed file still gets to choose every object number it names.
     for (int page = 0; page < 3; ++page) {
         try {
-            const int objNum = parser.pageObjectNumber(page);
-            (void)parser.readObject(objNum);
+            const auto reference = parser.pageReference(page);
+            (void)parser.readObject(reference.objNum);
         } catch (const std::exception&) {
             break;
         } catch (...) {

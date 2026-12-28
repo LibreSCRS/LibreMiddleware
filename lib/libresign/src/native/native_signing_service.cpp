@@ -271,7 +271,7 @@ std::optional<SigningResult> NativeSigningService::completeLongTermChain(Signing
 
     auto ordered = native_utils::buildOrderedChain(key.certificateChain(), tlAnchorCerts);
     if (ordered.empty())
-        return makeFailure(SignFailureKind::EngineError,
+        return makeFailure(SignFailureKind::CertificateChainIncomplete,
                            "long-term signing requires a complete certificate chain, but the signer's "
                            "issuing CA was not found in the configured Trusted List(s)");
     // The ONE place that can assert the anchor termination: buildOrderedChain's

@@ -30,6 +30,7 @@ namespace libresign {
 class SigningKey;
 struct TSAConfig;
 struct RevocationData;
+class RevocationClient;
 } // namespace libresign
 
 // Error handling convention for native signing modules:
@@ -76,11 +77,6 @@ inline constexpr std::string_view kHexChars = LibreSCRS::Internal::kHexUpper;
 
 // OpenSSL error string
 std::string opensslError();
-
-// SHA-1 hash
-std::vector<uint8_t> sha1(const uint8_t* data, size_t len);
-std::vector<uint8_t> sha1(const std::vector<uint8_t>& data);
-std::vector<uint8_t> sha1(const std::string& data);
 
 // SHA-256 hash
 std::vector<uint8_t> sha256(const uint8_t* data, size_t len);
@@ -134,11 +130,7 @@ std::string base64urlEncode(std::string_view str);
 // delegating to base64Decode.
 std::vector<uint8_t> base64urlDecode(const std::string& input);
 
-// Hex-encode a byte span as an ASCII string. With @p lowercase false
-// (default) emits uppercase `[0-9A-F]+` — PAdES /Contents blobs and any
-// callsite that needs the uppercase form. With @p lowercase true emits
-// `[0-9a-f]+` — the ISO 32000-2 §12.8.4.3 DSS/VRI key (lowercase-hex
-// SHA-1 of the signed /Contents), matching iText / eu.europa.ec.dss.
+// Hex-encode a byte span as an ASCII string, uppercase unless @p lowercase.
 std::string hexEncode(std::span<const uint8_t> data, bool lowercase = false);
 
 // Percent-encode a byte span per RFC 3986 §2.1. Bytes outside the
@@ -165,8 +157,45 @@ std::string iso8601Now();
 // MIME type from file extension
 std::string mimeTypeFromFileName(const std::string& fileName);
 
-// Collect revocation data (CRLs + OCSP) for the key's certificate chain.
-libresign::RevocationData collectRevocationData(libresign::SigningKey& key, const libresign::TSAConfig& tsa);
+// Collect revocation data (CRLs + OCSP) for the key's certificate chain. One
+// @p client serves a whole signature.
+libresign::RevocationData collectRevocationData(libresign::SigningKey& key, libresign::RevocationClient& client);
+
+// Collect revocation data for the path of a time-stamp token
+// (TSAResult::signerChain), less what the signature has already, @p carried.
+//
+// Throws SignFailureException (TsaRevocationFetchFailed) when a certificate with
+// a known issuer is revoked or nothing could be obtained for it: a validator
+// would grade the signature below its long-term level, or reject its
+// time-stamp. The message names the certificate and the reason, and says that
+// it is the time-stamping service's.
+//
+// Nothing is asked of a certificate without a known issuer, because no answer
+// about it could be verified. That is the anchor at the end of the path. When
+// the anchor is the signing certificate itself, it stands alone (then that is
+// logged), or before an issuer the token carries without its root: the signing
+// certificate's own status is required there, the issuer's is not, since trust
+// does not rest on it.
+libresign::RevocationData collectTimestampRevocationData(const std::vector<std::vector<uint8_t>>& stampChain,
+                                                         const libresign::RevocationData& carried,
+                                                         libresign::RevocationClient& client);
+
+// The same requirement for an archive time-stamp, whose path is
+// @p archiveChain; nothing is asked again when it is the path of the signature
+// time-stamp, @p stampChain. The evidence is not returned: the signature does
+// not carry it for its last time-stamp, the next one would add it.
+void requireArchiveTimestampRevocation(const std::vector<std::vector<uint8_t>>& archiveChain,
+                                       const std::vector<std::vector<uint8_t>>& stampChain,
+                                       libresign::RevocationClient& client);
+
+// The certificates of @p stampChain found neither in its @p token nor among
+// @p carried, those the signature has already.
+std::vector<std::vector<uint8_t>> timestampCertificatesToAdd(const std::vector<std::vector<uint8_t>>& stampChain,
+                                                             const std::vector<uint8_t>& token,
+                                                             const std::vector<std::vector<uint8_t>>& carried);
+
+// Append the CRLs and OCSP responses of @p more to @p data.
+void addRevocationData(libresign::RevocationData& data, libresign::RevocationData more);
 
 // Fail-closed gate for long-term (B-LT/B-LTA) signatures: returns a
 // RevocationFetchFailed failure result when @p rev reports any non-root chain

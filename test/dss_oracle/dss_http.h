@@ -24,6 +24,7 @@ HttpResponse postJson(const std::string& socketPath, const std::string& url, con
 /// @p originalDocument as `originalDocument` when it is not empty.
 HttpResponse postMultipart(const std::string& socketPath, const std::string& url, std::span<const uint8_t> document,
                            const std::string& fileName, const std::string& jsonMeta,
-                           std::span<const uint8_t> originalDocument, int timeoutSeconds);
+                           std::span<const uint8_t> originalDocument, int timeoutSeconds,
+                           const std::string& originalName = "original");
 
 } // namespace libresign::dss_http

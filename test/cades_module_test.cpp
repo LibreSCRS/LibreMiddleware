@@ -21,7 +21,6 @@
 
 #include <algorithm>
 #include <ctime>
-#include <initializer_list>
 #include <memory>
 #include <string>
 #include <utility>
@@ -39,21 +38,15 @@ using LibreSCRS::Internal::Crypto::X509CrlPtr;
 using LibreSCRS::Internal::Crypto::X509Ptr;
 
 using namespace libresign;
+using libresign::native_utils::derEncode;
+using libresign::native_utils::sha256;
 
 namespace {
 
-// id-smime-aa-signatureTimeStamp (RFC 3161 token carrier, ETSI EN 319 122-1
-// §5.3.1) — the unsigned attribute a B-T upgrade attaches to ONE SignerInfo.
-constexpr const char* kSignatureTimeStampOid = "1.2.840.113549.1.9.16.2.14";
-
-// id-smime-aa-ets-revValues (ETSI EN 319 122-1 §5.4.2) — the unsigned
-// attribute a B-LT upgrade attaches next to the B-T timestamp.
-constexpr const char* kRevocationValuesOid = "1.2.840.113549.1.9.16.2.24";
-
-// id-aa-ATSHashIndex (ETSI EN 319 122-1 §5.5.2) and
-// id-aa-ets-archiveTimestampV3 (§5.5.4) — the pair a B-LTA upgrade attaches.
-constexpr const char* kAtsHashIndexOid = "0.4.0.1733.2.5";
-constexpr const char* kArchiveTimeStampOid = "1.2.840.113549.1.9.16.2.48";
+// ats-hash-index-v3 and archive-time-stamp-v3 (ETSI EN 319 122-1 §5.5.2 and
+// §5.5.3): the first an unsigned attribute of the token the second carries.
+constexpr const char* kAtsHashIndexOid = "0.4.0.19122.1.5";
+constexpr const char* kArchiveTimeStampOid = "0.4.0.1733.2.4";
 
 /// Parse a DER CMS or fail the calling test.
 LibreSCRS::Internal::Crypto::CmsPtr parseCmsOrDie(const std::vector<uint8_t>& der)
@@ -191,9 +184,8 @@ std::vector<std::vector<uint8_t>> cmsCertDers(CMS_ContentInfo* cms)
     return out;
 }
 
-/// Raw value octets of the first unsigned attribute carrying @p oid — for the
-/// two archive-level attributes that is the complete DER of the ATSHashIndex
-/// structure resp. of the RFC 3161 TimeStampToken. Empty when absent.
+/// Raw value octets of the first unsigned attribute carrying @p oid; empty when
+/// absent.
 std::vector<uint8_t> unsignedAttrValue(CMS_SignerInfo* si, const char* oid)
 {
     LibreSCRS::Internal::Crypto::Asn1ObjectPtr want(OBJ_txt2obj(oid, 1));
@@ -239,72 +231,33 @@ std::vector<uint8_t> tokenMessageImprint(const std::vector<uint8_t>& tokenDer)
     return std::vector<uint8_t>(data, data + ASN1_STRING_length(msg));
 }
 
-/// Recompute the ETSI EN 319 122-1 §5.5.4 archive-timestamp message imprint
-/// the way a verifier must: over the document it is holding, in the order that
-/// document's own DER carries. Independent of the module's construction order
-/// by design — reproducing the imprint from the emitted bytes is the whole
-/// obligation an archive timestamp places on the signer.
-std::vector<uint8_t> recomputeArchiveImprint(CMS_ContentInfo* cms, CMS_SignerInfo* si)
+/// The fields of the one SignerInfo of @p cms, which has no unsigned
+/// attributes: the document ends with them.
+std::vector<uint8_t> signerInfoFields(const std::vector<uint8_t>& cms)
 {
-    std::vector<uint8_t> input;
-
-    ASN1_OCTET_STRING* sig = CMS_SignerInfo_get0_signature(si);
-    if (!sig || ASN1_STRING_length(sig) <= 0)
-        return {};
-    const unsigned char* sigData = ASN1_STRING_get0_data(sig);
-    input.insert(input.end(), sigData, sigData + ASN1_STRING_length(sig));
-
-    const ASN1_OBJECT* eContentType = CMS_get0_eContentType(cms);
-    if (eContentType) {
-        auto der = libresign::native_utils::derEncode(i2d_ASN1_OBJECT, const_cast<ASN1_OBJECT*>(eContentType));
-        input.insert(input.end(), der.begin(), der.end());
+    const unsigned char* at = cms.data();
+    const unsigned char* const end = at + cms.size();
+    long length = 0;
+    int tag = 0;
+    int cls = 0;
+    const auto enter = [&] { ASN1_get_object(&at, &length, &tag, &cls, end - at); };
+    const auto skip = [&] {
+        enter();
+        at += length;
+    };
+    enter(); // ContentInfo
+    skip();  // contentType
+    enter(); // [0]
+    enter(); // SignedData
+    const unsigned char* last = at;
+    while (at != end) {
+        last = at;
+        skip();
     }
-
-    // eContent — absent on a detached signature, hence contributing nothing.
-    ASN1_OCTET_STRING** eContent = CMS_get0_content(cms);
-    if (eContent && *eContent && ASN1_STRING_length(*eContent) > 0) {
-        const unsigned char* data = ASN1_STRING_get0_data(*eContent);
-        input.insert(input.end(), data, data + ASN1_STRING_length(*eContent));
-    }
-
-    for (const auto& der : cmsCertDers(cms))
-        input.insert(input.end(), der.begin(), der.end());
-
-    STACK_OF(X509_CRL)* crls = CMS_get1_crls(cms);
-    if (crls) {
-        for (int i = 0; i < sk_X509_CRL_num(crls); ++i) {
-            auto der = libresign::native_utils::derEncode(i2d_X509_CRL, sk_X509_CRL_value(crls, i));
-            input.insert(input.end(), der.begin(), der.end());
-        }
-        sk_X509_CRL_pop_free(crls, X509_CRL_free);
-    }
-
-    const auto atsHashIndex = unsignedAttrValue(si, kAtsHashIndexOid);
-    if (atsHashIndex.empty())
-        return {};
-    input.insert(input.end(), atsHashIndex.begin(), atsHashIndex.end());
-
-    return libresign::native_utils::sha256(input);
-}
-
-/// Swap the adjacent byte blocks @p first and @p second inside @p buf. Returns
-/// false unless @p first is present and immediately followed by @p second — the
-/// caller asserts on that, because the fixture depends on the two certificates
-/// sitting back to back inside the certificates SET OF. The swap preserves the
-/// total length, so every enclosing DER length stays valid.
-bool swapAdjacentBlocks(std::vector<uint8_t>& buf, const std::vector<uint8_t>& first,
-                        const std::vector<uint8_t>& second)
-{
-    auto begin = std::search(buf.begin(), buf.end(), first.begin(), first.end());
-    if (begin == buf.end())
-        return false;
-    auto mid = begin + static_cast<std::ptrdiff_t>(first.size());
-    if (static_cast<std::size_t>(buf.end() - mid) < second.size())
-        return false;
-    if (!std::equal(second.begin(), second.end(), mid))
-        return false;
-    std::rotate(begin, mid, mid + static_cast<std::ptrdiff_t>(second.size()));
-    return true;
+    at = last;
+    enter(); // signerInfos
+    enter(); // SignerInfo
+    return {at, end};
 }
 
 /// A signed, empty v2 CRL issued by @p issuer and carrying @p crlNumber. Two
@@ -338,98 +291,6 @@ LibreSCRS::Internal::Crypto::X509CrlPtr makeCrl(const SoftwareIdentity& issuer, 
     if (!X509_CRL_sign(crl.get(), issuer.key.get(), EVP_sha256()))
         return nullptr;
     return crl;
-}
-
-/// Every CRL of the SignedData, DER, in the stack's own order — the analogue of
-/// @ref cmsCertDers for the crls field.
-std::vector<std::vector<uint8_t>> cmsCrlDers(CMS_ContentInfo* cms)
-{
-    std::vector<std::vector<uint8_t>> out;
-    STACK_OF(X509_CRL)* crls = CMS_get1_crls(cms);
-    if (!crls)
-        return out;
-    for (int i = 0; i < sk_X509_CRL_num(crls); ++i)
-        out.push_back(libresign::native_utils::derEncode(i2d_X509_CRL, sk_X509_CRL_value(crls, i)));
-    sk_X509_CRL_pop_free(crls, X509_CRL_free);
-    return out;
-}
-
-/// Every unsigned attribute of @p si, DER, in the stack's own order, minus the
-/// ones carrying an OID listed in @p exclude.
-std::vector<std::vector<uint8_t>> unsignedAttrDers(CMS_SignerInfo* si, std::initializer_list<const char*> exclude)
-{
-    std::vector<LibreSCRS::Internal::Crypto::Asn1ObjectPtr> skip;
-    for (const char* oid : exclude)
-        skip.emplace_back(OBJ_txt2obj(oid, 1));
-
-    std::vector<std::vector<uint8_t>> out;
-    const int count = CMS_unsigned_get_attr_count(si);
-    for (int i = 0; i < count; ++i) {
-        X509_ATTRIBUTE* attr = CMS_unsigned_get_attr(si, i);
-        if (!attr)
-            continue;
-        bool excluded = false;
-        for (const auto& obj : skip)
-            excluded = excluded || (obj && OBJ_cmp(X509_ATTRIBUTE_get0_object(attr), obj.get()) == 0);
-        if (excluded)
-            continue;
-        out.push_back(libresign::native_utils::derEncode(i2d_X509_ATTRIBUTE, attr));
-    }
-    return out;
-}
-
-/// Attach @p valueDer under @p oid as an unsigned attribute of @p si — the same
-/// X509_ATTRIBUTE shape the B-T and B-LT rungs attach.
-bool addUnsignedSequenceAttr(CMS_SignerInfo* si, const char* oid, const std::vector<uint8_t>& valueDer)
-{
-    LibreSCRS::Internal::Crypto::Asn1ObjectPtr obj(OBJ_txt2obj(oid, 1));
-    if (!obj)
-        return false;
-    LibreSCRS::Internal::Crypto::X509AttributePtr attr(X509_ATTRIBUTE_create_by_OBJ(
-        nullptr, obj.get(), V_ASN1_SEQUENCE, valueDer.data(), static_cast<int>(valueDer.size())));
-    if (!attr)
-        return false;
-    return CMS_unsigned_add1_attr(si, attr.get()) == 1;
-}
-
-/// Rebuild the ats-hash-index attribute from the EMITTED document: hash every
-/// certificate, every CRL and every unsigned attribute it carries, each on its
-/// own, in that document's own order.
-///
-/// This RECOMPUTES the structure instead of reading back the attribute the
-/// signer wrote, which is the only way the caller's comparison can observe the
-/// ORDER the signer hashed in. It deliberately mirrors the composition
-/// addArchiveTimestampTo uses, so it pins that order and nothing beyond it — a
-/// composition that disagrees with the standard would satisfy it too.
-///
-/// The two attributes THIS archive timestamp contributed are left out, because
-/// neither existed when the index was built. That subtraction is only correct
-/// for a first archive timestamp: on a re-stamped document the previous round's
-/// attributes were present at request time and would have to stay in.
-std::vector<uint8_t> recomputeAtsHashIndex(CMS_ContentInfo* cms, CMS_SignerInfo* si)
-{
-    // hashIndAlgorithm: SEQUENCE { OID 2.16.840.1.101.3.4.2.1 (sha256), NULL }
-    static const std::vector<uint8_t> kSha256AlgId = {0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
-                                                      0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00};
-
-    auto hashesOf = [](const std::vector<std::vector<uint8_t>>& ders) {
-        std::vector<uint8_t> inner;
-        for (const auto& der : ders) {
-            const auto octets = libresign::derOctetString(libresign::native_utils::sha256(der));
-            inner.insert(inner.end(), octets.begin(), octets.end());
-        }
-        return libresign::derSequence(inner);
-    };
-
-    const auto certsHashIndex = hashesOf(cmsCertDers(cms));
-    const auto crlsHashIndex = hashesOf(cmsCrlDers(cms));
-    const auto attrsHashIndex = hashesOf(unsignedAttrDers(si, {kAtsHashIndexOid, kArchiveTimeStampOid}));
-
-    std::vector<uint8_t> content = kSha256AlgId;
-    content.insert(content.end(), certsHashIndex.begin(), certsHashIndex.end());
-    content.insert(content.end(), crlsHashIndex.begin(), crlsHashIndex.end());
-    content.insert(content.end(), attrsHashIndex.begin(), attrsHashIndex.end());
-    return libresign::derSequence(content);
 }
 
 } // namespace
@@ -625,222 +486,73 @@ TEST_F(CAdESModuleTest, AddCertificateChainUnionsIntoTheExistingCertificateSet)
     EXPECT_EQ(cmsCertCount(cms.get()), 2) << "union of {the signer leaf} and {one CA}, with no duplicates";
 }
 
-// ---- Archive timestamp (ETSI EN 319 122-1 §5.5.4) ----
+// ---- Archive timestamp (ETSI EN 319 122-1 §5.5) ----
 
-// The archive-timestamp message imprint runs over the SignedData's certificate
-// and CRL values in order. SignedData.certificates is an ASN.1 SET OF, and DER
-// writes SET OF members in sorted-encoding order: OpenSSL sorts inside
-// i2d_CMS_ContentInfo and leaves the in-memory stack in insertion order. An
-// imprint is only reproducible by a verifier when it was computed over the
-// order the EMITTED document carries — the order i2d chose, never the order the
-// certificates happened to be added in.
-//
-// Reaching that state needs a document whose certificate stack is not in sorted
-// order. Every module entry point hands back DER (hence sorted), so the fixture
-// swaps the two certificate blobs inside the encoded SignedData: they sit back
-// to back inside the certificates SET OF and the swap preserves every length,
-// so the document still parses — into a stack whose order differs from the one
-// the next encode writes. The level ladder reaches the same divergence without
-// any splicing, by embedding a chain into a certificate set that already holds
-// the signer's leaf.
-TEST_F(CAdESModuleTest, ArchiveTimestampImprintDescribesTheEmittedCertificateOrder)
+// The hash index and the message imprint, rebuilt from the emitted document the
+// way a verifier must.
+TEST_F(CAdESModuleTest, ArchiveTimestampCoversTheEmittedDocument)
 {
     libresign::test::MockTsaServer tsaServer;
     const std::vector<uint8_t> data = {'A', 'r', 'c', 'h', 'i', 'v', 'e'};
 
     std::vector<uint8_t> signerCert;
-    auto bb = signFirst(data, signerCert);
+    const auto bb = signFirst(data, signerCert);
     ASSERT_FALSE(bb.empty());
+    const auto ca = makeSoftwareIdentity("LibreSCRS CAdES Archive Chain CA", 102);
+    ASSERT_TRUE(ca);
+    const auto withChain = withCertificateChain(bb, {signerCert, derEncode(i2d_X509, ca.cert.get())});
+    ASSERT_FALSE(withChain.empty());
 
-    const auto extraCa = makeSelfSignedCaDer("LibreSCRS CAdES Archive Order Test CA");
-    ASSERT_FALSE(extraCa.empty());
-    const auto sorted = withCertificateChain(bb, {signerCert, extraCa});
-    auto sortedCms = parseCmsOrDie(sorted);
-    ASSERT_NE(sortedCms.get(), nullptr);
-    ASSERT_EQ(cmsCertCount(sortedCms.get()), 2) << "certificate order only has meaning with two or more of them";
-
-    auto unsorted = sorted;
-    ASSERT_TRUE(swapAdjacentBlocks(unsorted, signerCert, extraCa) || swapAdjacentBlocks(unsorted, extraCa, signerCert))
-        << "fixture: the two certificates are not adjacent inside the encoded SignedData";
-    ASSERT_EQ(unsorted.size(), sorted.size()) << "fixture: the swap must preserve every enclosing DER length";
-
-    auto unsortedCms = parseCmsOrDie(unsorted);
-    ASSERT_NE(unsortedCms.get(), nullptr) << "a SET OF in non-sorted order must still parse";
-    ASSERT_NE(cmsCertDers(unsortedCms.get()), cmsCertDers(sortedCms.get()))
-        << "precondition: the parsed order must differ from the order an encode writes, or the test "
-           "cannot tell a document-order imprint from an insertion-order one";
+    RevocationData evidence;
+    const auto crl = makeCrl(ca, 7);
+    ASSERT_TRUE(crl);
+    evidence.crls = {derEncode(i2d_X509_CRL, crl.get())};
+    evidence.ocspResponses = {{0x30, 0x03, 0x0A, 0x01, 0x06}}; // OCSPResponse { unauthorized }
 
     TSAConfig tsa;
     tsa.url = tsaServer.url();
     tsa.trust.anchors = {libresign::test::MockTsaServer::trustAnchor()};
-    const auto stamped = addArchiveTimestampForTest(unsorted, tsa);
-    ASSERT_FALSE(stamped.empty());
-    EXPECT_EQ(tsaServer.servedCount(), 1) << "exactly one RFC 3161 round-trip, for the archive timestamp";
+    const auto stamped = addArchiveTimestampForTest(withChain, data, evidence, tsa);
+    EXPECT_EQ(tsaServer.servedCount(), 1);
 
-    auto emitted = parseCmsOrDie(stamped);
-    ASSERT_NE(emitted.get(), nullptr);
+    const auto emitted = parseCmsOrDie(stamped);
+    ASSERT_NE(emitted, nullptr);
     CMS_SignerInfo* si = signerInfoForCert(emitted.get(), signerCert);
     ASSERT_NE(si, nullptr);
-    ASSERT_NE(cmsCertDers(emitted.get()), cmsCertDers(unsortedCms.get()))
-        << "the encode did not re-sort the certificate set — the fixture no longer reproduces the divergence";
-
+    EXPECT_TRUE(unsignedAttrValue(si, kAtsHashIndexOid).empty()) << "the index belongs to the token";
     const auto token = unsignedAttrValue(si, kArchiveTimeStampOid);
-    ASSERT_FALSE(token.empty()) << "the archive timestamp attribute is missing";
-    const auto stampedImprint = tokenMessageImprint(token);
-    ASSERT_EQ(stampedImprint.size(), 32u) << "SHA-256 message imprint expected";
+    ASSERT_FALSE(token.empty());
+    const auto tokenCms = parseCmsOrDie(token);
+    ASSERT_NE(tokenCms, nullptr);
+    const auto index =
+        unsignedAttrValue(sk_CMS_SignerInfo_value(CMS_get0_SignerInfos(tokenCms.get()), 0), kAtsHashIndexOid);
 
-    EXPECT_EQ(recomputeArchiveImprint(emitted.get(), si), stampedImprint)
-        << "the archive timestamp was minted over an order the emitted document does not carry, so no "
-           "verifier can reproduce the ETSI EN 319 122-1 §5.5.4 imprint from the document it holds";
-}
+    // SEQUENCE { sha256, certificates, crls, no unsigned attributes yet }
+    const auto hashesOf = [](std::vector<std::vector<uint8_t>> ders) {
+        std::vector<uint8_t> inner;
+        for (const auto& der : ders) {
+            const auto octets = libresign::derOctetString(sha256(der));
+            inner.insert(inner.end(), octets.begin(), octets.end());
+        }
+        return libresign::derSequence(inner);
+    };
+    // [1] { id-ri-ocsp-response, response }
+    std::vector<uint8_t> ocspChoice = {0xA1, 0x0F, 0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x10, 0x02};
+    ocspChoice.insert(ocspChoice.end(), evidence.ocspResponses[0].begin(), evidence.ocspResponses[0].end());
+    std::vector<uint8_t> content = {0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+                                    0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00};
+    for (const auto& part :
+         {hashesOf(cmsCertDers(emitted.get())), hashesOf({evidence.crls[0], ocspChoice}), libresign::derSequence({})})
+        content.insert(content.end(), part.begin(), part.end());
+    EXPECT_EQ(index, libresign::derSequence(content));
+    EXPECT_NE(std::ranges::search(stamped, ocspChoice).size(), 0U) << "SignedData.crls lacks the OCSP response";
+    EXPECT_NE(std::ranges::search(stamped, evidence.crls[0]).size(), 0U) << "SignedData.crls lacks the CRL";
 
-// Tests whose key never signs
-
-// ---- Archive timestamp over the document the level ladder builds ----
-//
-// Every production B-LTA reaches the archive-timestamp step from the level
-// ladder, on a document the earlier rungs have grown: B-T left a
-// signature-timestamp unsigned attribute on the SignerInfo, and B-LT embedded
-// the certificate chain beside the signer's leaf and left a revocation-values
-// unsigned attribute beside the timestamp. Those two fields — certificates and
-// unsignedAttrs — are ASN.1 SET OFs, filled in insertion order and re-ordered
-// by i2d on the way out, so the hash index and the imprint only stay
-// reproducible from the emitted bytes when both were computed over the order
-// the emitted document carries.
-//
-// The fixture also carries two CRLs in SignedData.crls, which no LibreSCRS
-// signing path currently fills — revocation data goes into the
-// revocation-values attribute instead, never into that field. That part of the
-// coverage is defensive: it guards the crls reads against a future path that
-// does populate the field, and it does not describe a document the product
-// emits today.
-//
-// The helper is driven directly rather than through sign()'s ladder: an archive
-// timestamp covers certificates, CRLs, unsigned attributes and the signature
-// octets, never the signing key, so a software signer reproduces the same input
-// and the document can be built here with the splices below.
-//
-// Both SET OFs are then spliced back out of sorted order — each swap is
-// length-preserving, so every enclosing DER length stays valid and the document
-// still parses. Without that divergence the assertions below cannot tell an
-// emitted-order index from an insertion-order one.
-//
-// What the two assertions establish is internal consistency of ORDER: the
-// oracle rebuilds the hash index and the imprint from the emitted document by
-// the same recipe addArchiveTimestampTo uses, so it pins that the helper read
-// its inputs in the order the document ends up carrying. It is not a
-// conformance check — it mirrors the implementation's own composition, so a
-// composition that disagrees with the standard would satisfy it.
-TEST(CAdESArchiveTimestamp, HashIndexAndImprintDescribeTheEmittedDocument)
-{
-    libresign::test::MockTsaServer tsaServer;
-    const std::vector<uint8_t> data = {'A', 'r', 'c', 'h', 'i', 'v', 'e'};
-
-    const auto signer = makeSoftwareIdentity("LibreSCRS CAdES Archive Signer", 101);
-    const auto chainCa = makeSoftwareIdentity("LibreSCRS CAdES Archive Chain CA", 102);
-    const auto otherCa = makeSoftwareIdentity("LibreSCRS CAdES Archive Other CA", 103);
-    ASSERT_TRUE(signer && chainCa && otherCa);
-    const auto signerCertDer = libresign::native_utils::derEncode(i2d_X509, signer.cert.get());
-    ASSERT_FALSE(signerCertDer.empty());
-
-    // B-B, in signBB's shape: partial, binary, detached, no S/MIME capabilities.
-    constexpr unsigned int kFlags = CMS_PARTIAL | CMS_BINARY | CMS_DETACHED | CMS_NOSMIMECAP;
-    LibreSCRS::Internal::Crypto::BioPtr signBio(BIO_new_mem_buf(data.data(), static_cast<int>(data.size())));
-    ASSERT_NE(signBio.get(), nullptr);
-    LibreSCRS::Internal::Crypto::CmsPtr cms(CMS_sign(nullptr, nullptr, nullptr, signBio.get(), kFlags));
-    ASSERT_NE(cms.get(), nullptr);
-    ASSERT_NE(CMS_add1_signer(cms.get(), signer.cert.get(), signer.key.get(), EVP_sha256(), kFlags), nullptr);
-    LibreSCRS::Internal::Crypto::BioPtr finalBio(BIO_new_mem_buf(data.data(), static_cast<int>(data.size())));
-    ASSERT_NE(finalBio.get(), nullptr);
-    ASSERT_EQ(CMS_final(cms.get(), finalBio.get(), nullptr, CMS_BINARY | CMS_DETACHED), 1);
-
-    // B-LT: chain material beside the leaf. The CRLs go into SignedData.crls,
-    // which no signing path fills today — see the header on why they are here.
-    ASSERT_EQ(CMS_add1_cert(cms.get(), chainCa.cert.get()), 1);
-    const auto chainCrl = makeCrl(chainCa, 7);
-    const auto otherCrl = makeCrl(otherCa, 8);
-    ASSERT_TRUE(chainCrl && otherCrl);
-    ASSERT_EQ(CMS_add1_crl(cms.get(), chainCrl.get()), 1);
-    ASSERT_EQ(CMS_add1_crl(cms.get(), otherCrl.get()), 1);
-
-    // B-T and B-LT unsigned attributes. Equal-length values on purpose: the
-    // SET OF order then turns on the OID alone, which keeps the fixture's
-    // before/after ordering the same on every OpenSSL build.
-    STACK_OF(CMS_SignerInfo)* built = CMS_get0_SignerInfos(cms.get());
-    ASSERT_EQ(sk_CMS_SignerInfo_num(built), 1);
-    CMS_SignerInfo* builtSi = sk_CMS_SignerInfo_value(built, 0);
-    const std::vector<uint8_t> timeStampValue =
-        libresign::derSequence(libresign::derOctetString(std::vector<uint8_t>(24, 0xA1)));
-    const std::vector<uint8_t> revValuesValue =
-        libresign::derSequence(libresign::derOctetString(std::vector<uint8_t>(24, 0xB2)));
-    ASSERT_TRUE(addUnsignedSequenceAttr(builtSi, kSignatureTimeStampOid, timeStampValue));
-    ASSERT_TRUE(addUnsignedSequenceAttr(builtSi, kRevocationValuesOid, revValuesValue));
-
-    // Encode once: i2d writes every SET OF in sorted-encoding order, so this is
-    // the order the document carries, and the order any reader of it sees.
-    const auto sorted = libresign::native_utils::derEncode(i2d_CMS_ContentInfo, cms.get());
-    ASSERT_FALSE(sorted.empty());
-    auto sortedCms = parseCmsOrDie(sorted);
-    ASSERT_NE(sortedCms.get(), nullptr);
-    CMS_SignerInfo* sortedSi = signerInfoForCert(sortedCms.get(), signerCertDer);
-    ASSERT_NE(sortedSi, nullptr);
-    const auto sortedCerts = cmsCertDers(sortedCms.get());
-    const auto sortedCrls = cmsCrlDers(sortedCms.get());
-    const auto sortedAttrs = unsignedAttrDers(sortedSi, {});
-    ASSERT_EQ(sortedCerts.size(), 2u) << "an order needs two members before it means anything";
-    ASSERT_EQ(sortedCrls.size(), 2u);
-    ASSERT_EQ(sortedAttrs.size(), 2u) << "the ladder leaves the B-T timestamp and the B-LT revocation values";
-
-    // Splice each SET OF back out of sorted order, the way the ladder leaves the
-    // in-memory stacks before the final encode re-sorts them.
-    auto unsorted = sorted;
-    ASSERT_TRUE(swapAdjacentBlocks(unsorted, sortedCerts[0], sortedCerts[1]))
-        << "fixture: the certificates are not back to back inside the certificates SET OF";
-    ASSERT_TRUE(swapAdjacentBlocks(unsorted, sortedCrls[0], sortedCrls[1]))
-        << "fixture: the CRLs are not back to back inside the crls SET OF";
-    ASSERT_TRUE(swapAdjacentBlocks(unsorted, sortedAttrs[0], sortedAttrs[1]))
-        << "fixture: the unsigned attributes are not back to back inside the unsignedAttrs SET OF";
-    ASSERT_EQ(unsorted.size(), sorted.size()) << "fixture: a swap must preserve every enclosing DER length";
-
-    auto unsortedCms = parseCmsOrDie(unsorted);
-    ASSERT_NE(unsortedCms.get(), nullptr) << "a SET OF in non-sorted order must still parse";
-    CMS_SignerInfo* unsortedSi = signerInfoForCert(unsortedCms.get(), signerCertDer);
-    ASSERT_NE(unsortedSi, nullptr);
-    ASSERT_NE(cmsCertDers(unsortedCms.get()), sortedCerts) << "precondition: certificate order must diverge";
-    ASSERT_NE(cmsCrlDers(unsortedCms.get()), sortedCrls) << "precondition: CRL order must diverge";
-    ASSERT_NE(unsignedAttrDers(unsortedSi, {}), sortedAttrs) << "precondition: attribute order must diverge";
-
-    TSAConfig tsa;
-    tsa.url = tsaServer.url();
-    tsa.trust.anchors = {libresign::test::MockTsaServer::trustAnchor()};
-    const auto stamped = addArchiveTimestampForTest(unsorted, tsa);
-    ASSERT_FALSE(stamped.empty());
-    EXPECT_EQ(tsaServer.servedCount(), 1) << "exactly one RFC 3161 round-trip, for the archive timestamp";
-
-    auto emitted = parseCmsOrDie(stamped);
-    ASSERT_NE(emitted.get(), nullptr);
-    CMS_SignerInfo* si = signerInfoForCert(emitted.get(), signerCertDer);
-    ASSERT_NE(si, nullptr);
-
-    // The emitted document is back in sorted order, so all three orders the
-    // helper could have read off the live structure are orders it does not
-    // carry — which is what makes the two assertions below discriminating.
-    ASSERT_EQ(cmsCertDers(emitted.get()), sortedCerts) << "the encode did not re-sort the certificate set";
-    ASSERT_EQ(cmsCrlDers(emitted.get()), sortedCrls) << "the encode did not re-sort the CRL set";
-    ASSERT_EQ(unsignedAttrDers(si, {kAtsHashIndexOid, kArchiveTimeStampOid}), sortedAttrs)
-        << "the encode did not re-sort the unsigned attributes";
-
-    EXPECT_EQ(unsignedAttrValue(si, kAtsHashIndexOid), recomputeAtsHashIndex(emitted.get(), si))
-        << "the ats-hash-index attribute indexes an order the emitted document does not carry, so it cannot "
-           "be rebuilt from the document that ends up on disk";
-
-    const auto token = unsignedAttrValue(si, kArchiveTimeStampOid);
-    ASSERT_FALSE(token.empty()) << "the archive timestamp attribute is missing";
-    const auto stampedImprint = tokenMessageImprint(token);
-    ASSERT_EQ(stampedImprint.size(), 32u) << "SHA-256 message imprint expected";
-    EXPECT_EQ(recomputeArchiveImprint(emitted.get(), si), stampedImprint)
-        << "the archive timestamp was minted over an order the emitted document does not carry, so the "
-           "imprint cannot be reproduced from the document that ends up on disk";
+    // eContentType id-data, hash of the document, SignerInfo, index
+    std::vector<uint8_t> imprint = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01};
+    for (const auto& part : {sha256(data), signerInfoFields(bb), index})
+        imprint.insert(imprint.end(), part.begin(), part.end());
+    EXPECT_EQ(tokenMessageImprint(token), sha256(imprint));
 }
 
 TEST(CAdESModuleStandalone, RejectsEmptyInput)

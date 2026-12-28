@@ -3,7 +3,7 @@
 
 // Unit tests for native-backend internal utilities that the wider public
 // API does not exercise directly: the derEncodeLength implementation
-// (throws on ≥16 MiB), sha256Base64, and spot-checks on base64
+// (four octets at most), sha256Base64, and spot-checks on base64
 // primitives. These test the internal headers
 // (lib/libresign/src/native/) via relative include because they are not
 // part of the public LibreSign include surface.
@@ -363,7 +363,7 @@ TEST(RevocationFailClosed, ChainIncompleteWinsOverGapCount)
 }
 
 // ---------------------------------------------------------------------------
-// derEncodeLength — throws std::length_error on ≥ 16 MiB
+// derEncodeLength — throws std::length_error past four octets
 // ---------------------------------------------------------------------------
 
 TEST(DerEncodeLength, ShortFormZero)
@@ -415,10 +415,9 @@ TEST(DerEncodeLength, MaxBoundary3Bytes)
     EXPECT_EQ(out[0], 0x83);
 }
 
-TEST(DerEncodeLength, ThrowsAt16MiB)
+TEST(DerEncodeLength, LongForm4Bytes)
 {
-    // 0x1000000 = 16 MiB — needs 0x84 (4-byte) encoding, which we refuse.
-    EXPECT_THROW(derEncodeLength(0x1000000), std::length_error);
+    EXPECT_EQ(derEncodeLength(0x1000000), (std::vector<uint8_t>{0x84, 0x01, 0x00, 0x00, 0x00}));
 }
 
 TEST(DerEncodeLength, ThrowsOnLargeValues)

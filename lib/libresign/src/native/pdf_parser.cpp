@@ -8,6 +8,7 @@
 #include "depth_guard.h"
 
 #include <charconv>
+#include <exception>
 #include <format>
 #include <limits>
 #include <stdexcept>
@@ -82,10 +83,10 @@ bool PdfParser::parse()
         //
         // Reset any partial state accumulated by the failed attempt so we
         // don't mix entries from two different xref tables.
-        objectOffsets.clear();
-        compressedObjects.clear();
+        objectLocations.clear();
         trailerDict = PdfValue::null();
         visitedXref.clear();
+        xrefStreamDicts.clear();
 
         size_t fallbackOffset = findXrefKeywordNear();
         if (fallbackOffset == std::string_view::npos)
@@ -186,18 +187,25 @@ void PdfParser::parseXrefAt(size_t offset)
         throw std::runtime_error("PdfParser: unexpected byte at xref offset");
 }
 
+std::optional<size_t> PdfParser::plainOffset(int objNum) const
+{
+    const auto it = objectLocations.find(objNum);
+    if (it == objectLocations.end() || !std::holds_alternative<size_t>(it->second))
+        return std::nullopt;
+    return std::get<size_t>(it->second);
+}
+
 PdfValue PdfParser::readObject(int objNum) const
 {
-    auto it = objectOffsets.find(objNum);
-    if (it == objectOffsets.end()) {
-        // Check compressed objects (type-2 xref entries)
-        auto cit = compressedObjects.find(objNum);
-        if (cit != compressedObjects.end())
-            return readFromObjectStream(cit->second.streamObjNum, cit->second.indexInStream);
+    const auto it = objectLocations.find(objNum);
+    if (it == objectLocations.end())
         return PdfValue::null();
-    }
+    if (const auto* compressed = std::get_if<CompressedRef>(&it->second))
+        return readFromObjectStream(objNum, *compressed);
+    if (!std::holds_alternative<size_t>(it->second))
+        return PdfValue::null(); // freed
 
-    size_t pos = it->second;
+    size_t pos = std::get<size_t>(it->second);
 
     // Expect: objNum genNum obj
     skipWhitespaceAndComments(pos);
@@ -246,16 +254,30 @@ PdfValue PdfParser::readObject(int objNum) const
     return value;
 }
 
+PdfValue PdfParser::resolve(const PdfValue& value) const
+{
+    // An object is hardly ever a mere reference to another one.
+    constexpr int kMaxReferences = 16;
+    try {
+        PdfValue result = value;
+        for (int i = 0; i < kMaxReferences && result.type() == PdfValueType::Ref; ++i)
+            result = readObject(result.asRef().objNum);
+        return result.type() == PdfValueType::Ref ? PdfValue::null() : result;
+    } catch (const std::exception&) {
+        return PdfValue::null();
+    }
+}
+
 const PdfValue& PdfParser::trailer() const
 {
     return trailerDict;
 }
 
 // ---------------------------------------------------------------------------
-// pageObjectNumber — return the indirect object number of the N-th page
+// pageReference — return the reference to the N-th page
 // ---------------------------------------------------------------------------
 
-int PdfParser::pageObjectNumber(int pageIndex) const
+PdfRef PdfParser::pageReference(int pageIndex) const
 {
     PdfValue rootRef = trailerDict.get("Root");
     if (rootRef.type() != PdfValueType::Ref)
@@ -270,13 +292,16 @@ int PdfParser::pageObjectNumber(int pageIndex) const
         throw std::runtime_error("PdfParser: catalog has no /Pages ref");
 
     int remaining = pageIndex;
-    int objNum = resolvePageObjNumFromNode(pagesRef.asRef(), remaining);
-    if (objNum < 0)
+    const auto page = resolvePageFromNode(pagesRef.asRef(), remaining);
+    if (!page)
         throw std::runtime_error(std::format("PdfParser: page index {} out of range", pageIndex));
-    return objNum;
+    // Five digits in a cross-reference entry, ISO 32000-1 §7.5.4.
+    if (page->genNum < 0 || page->genNum > 65535)
+        throw std::runtime_error("PdfParser: page generation number out of range");
+    return *page;
 }
 
-int PdfParser::resolvePageObjNumFromNode(PdfRef nodeRef, int& remaining) const
+std::optional<PdfRef> PdfParser::resolvePageFromNode(PdfRef nodeRef, int& remaining) const
 {
     // Reuse parseDepth to guard /Kids recursion — a malformed /Pages tree
     // with deep nesting (or cycles via /Parent refs) would otherwise
@@ -288,20 +313,20 @@ int PdfParser::resolvePageObjNumFromNode(PdfRef nodeRef, int& remaining) const
 
     PdfValue node = readObject(nodeRef.objNum);
     if (node.type() != PdfValueType::Dict)
-        return -1;
+        return std::nullopt;
 
     PdfValue typeVal = node.get("Type");
     if (typeVal.type() == PdfValueType::Name && typeVal.asName() == "Page") {
         if (remaining == 0)
-            return nodeRef.objNum;
+            return nodeRef;
         --remaining;
-        return -1;
+        return std::nullopt;
     }
 
     // Pages node — iterate /Kids
     PdfValue kids = node.get("Kids");
     if (kids.type() != PdfValueType::Array)
-        return -1;
+        return std::nullopt;
 
     for (auto& kid : kids.asArray()) {
         if (kid.type() != PdfValueType::Ref)
@@ -321,11 +346,10 @@ int PdfParser::resolvePageObjNumFromNode(PdfRef nodeRef, int& remaining) const
             }
         }
 
-        int result = resolvePageObjNumFromNode(childRef, remaining);
-        if (result >= 0)
-            return result;
+        if (const auto page = resolvePageFromNode(childRef, remaining))
+            return page;
     }
-    return -1;
+    return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +412,10 @@ void PdfParser::parseXrefTable(size_t xrefOffset)
         throw std::runtime_error("PdfParser: expected 'xref' at offset");
     pos += 4;
     skipWhitespaceAndComments(pos);
+
+    // Applied after the stream of a hybrid section: what is in that stream is
+    // free in the table, for readers that do not know of it.
+    std::vector<int> freed;
 
     // Parse subsections: startObj count
     while (pos < raw.size()) {
@@ -457,20 +485,18 @@ void PdfParser::parseXrefTable(size_t xrefOffset)
             while (pos < raw.size() && (raw[pos] == '\r' || raw[pos] == '\n' || raw[pos] == ' '))
                 ++pos;
 
-            if (status == 'n') {
-                // Compute objNum in int64_t before narrowing — startObj and
-                // count are parsed from attacker-supplied PDF bytes and their
-                // sum could overflow a signed int (undefined behavior). Cap
-                // at INT32_MAX since PDF §7.5.3 limits object numbers.
-                int64_t objNum64 = static_cast<int64_t>(startObj) + i;
-                if (objNum64 < 0 || objNum64 > 2147483647)
-                    continue;
-                int objNum = static_cast<int>(objNum64);
-                // Only store first occurrence (later xref sections have priority
-                // in incremental updates, but we parse from the latest)
-                if (objectOffsets.find(objNum) == objectOffsets.end())
-                    objectOffsets[objNum] = static_cast<size_t>(offset);
-            }
+            // Compute objNum in int64_t before narrowing — startObj and
+            // count are parsed from attacker-supplied PDF bytes and their
+            // sum could overflow a signed int (undefined behavior). Cap
+            // at INT32_MAX since PDF §7.5.3 limits object numbers.
+            int64_t objNum64 = static_cast<int64_t>(startObj) + i;
+            if (objNum64 < 0 || objNum64 > 2147483647)
+                continue;
+            const int objNum = static_cast<int>(objNum64);
+            if (status == 'n')
+                objectLocations.try_emplace(objNum, static_cast<size_t>(offset));
+            else if (status == 'f')
+                freed.push_back(objNum);
         }
     }
 
@@ -493,6 +519,14 @@ void PdfParser::parseXrefTable(size_t xrefOffset)
     if (trailerDict.type() != PdfValueType::Dict)
         trailerDict = thisTrailer;
 
+    // A hybrid section (ISO 32000-1 §7.5.8.4) has a stream beside its table; it
+    // is looked in after the table and before the previous sections.
+    PdfValue hybrid = thisTrailer.get("XRefStm");
+    if (hybrid.type() == PdfValueType::Int)
+        parseXrefStreamSection(safeStreamSize(hybrid.asInt(), "/XRefStm offset"));
+    for (const int objNum : freed)
+        objectLocations.try_emplace(objNum, std::monostate{});
+
     // Handle /Prev — chain to previous xref (may be table or stream)
     PdfValue prev = thisTrailer.get("Prev");
     if (prev.type() == PdfValueType::Int) {
@@ -505,11 +539,10 @@ void PdfParser::parseXrefTable(size_t xrefOffset)
 // Xref stream parsing (ISO 32000-2 §7.5.8)
 // ---------------------------------------------------------------------------
 
-void PdfParser::parseXrefStream(size_t offset)
+const PdfValue& PdfParser::parseXrefStreamSection(size_t offset)
 {
-    // Cycle guard
-    if (!visitedXref.insert(offset).second)
-        return;
+    if (const auto it = xrefStreamDicts.find(offset); it != xrefStreamDicts.end())
+        return it->second;
 
     size_t pos = offset;
 
@@ -649,6 +682,15 @@ void PdfParser::parseXrefStream(size_t offset)
 
     // Decode the xref entries
     decodeXrefStreamEntries(streamData, w, indexPairs);
+    return xrefStreamDicts.emplace(offset, std::move(streamDict)).first->second;
+}
+
+void PdfParser::parseXrefStream(size_t offset)
+{
+    // Cycle guard
+    if (!visitedXref.insert(offset).second)
+        return;
+    const PdfValue& streamDict = parseXrefStreamSection(offset);
 
     // The xref stream dict doubles as the trailer dict
     // Only store the first (most recent) trailer
@@ -697,17 +739,16 @@ void PdfParser::decodeXrefStreamEntries(std::span<const uint8_t> data, const std
 
             switch (type) {
             case 0:
-                // Free object — skip
+                // Free object
+                objectLocations.try_emplace(objNum, std::monostate{});
                 break;
             case 1:
                 // Uncompressed object: field2 = byte offset
-                if (objectOffsets.find(objNum) == objectOffsets.end())
-                    objectOffsets[objNum] = static_cast<size_t>(field2);
+                objectLocations.try_emplace(objNum, static_cast<size_t>(field2));
                 break;
             case 2:
                 // Compressed in object stream: field2 = stream obj num, field3 = index
-                if (compressedObjects.find(objNum) == compressedObjects.end())
-                    compressedObjects[objNum] = CompressedRef{static_cast<int>(field2), static_cast<int>(field3)};
+                objectLocations.try_emplace(objNum, CompressedRef{static_cast<int>(field2), static_cast<int>(field3)});
                 break;
             default:
                 // Unknown type — skip (future PDF versions may define new types)
@@ -723,11 +764,11 @@ void PdfParser::decodeXrefStreamEntries(std::span<const uint8_t> data, const std
 
 std::vector<uint8_t> PdfParser::extractStreamData(int objNum) const
 {
-    auto it = objectOffsets.find(objNum);
-    if (it == objectOffsets.end())
-        throw std::runtime_error(std::format("PdfParser: object stream {} not found in objectOffsets", objNum));
+    const auto offset = plainOffset(objNum);
+    if (!offset)
+        throw std::runtime_error(std::format("PdfParser: object stream {} not found", objNum));
 
-    size_t pos = it->second;
+    size_t pos = *offset;
 
     // Parse "objNum genNum obj"
     skipWhitespaceAndComments(pos);
@@ -795,95 +836,105 @@ std::vector<uint8_t> PdfParser::extractStreamData(int objNum) const
     return {rawStream.begin(), rawStream.end()};
 }
 
-PdfValue PdfParser::readFromObjectStream(int streamObjNum, int indexInStream) const
+PdfParser::ObjStreamEntry PdfParser::loadObjectStream(int streamObjNum) const
 {
-    // Check cache — stores decompressed data + parsed header
-    auto cacheIt = objStreamCache.find(streamObjNum);
-    if (cacheIt == objStreamCache.end()) {
-        ObjStreamEntry entry;
-        entry.data = extractStreamData(streamObjNum);
+    ++objStreamReads;
+    ObjStreamEntry entry;
+    entry.data = extractStreamData(streamObjNum);
 
-        // Parse the object stream dictionary to get /N and /First
-        auto it = objectOffsets.find(streamObjNum);
-        if (it == objectOffsets.end())
-            throw std::runtime_error(std::format("PdfParser: object stream {} not found", streamObjNum));
+    // Parse the object stream dictionary to get /N and /First
+    const auto offset = plainOffset(streamObjNum);
+    if (!offset)
+        throw std::runtime_error(std::format("PdfParser: object stream {} not found", streamObjNum));
 
-        size_t pos = it->second;
-        skipWhitespaceAndComments(pos);
-        while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9')
-            ++pos;
-        skipWhitespaceAndComments(pos);
-        while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9')
-            ++pos;
-        skipWhitespaceAndComments(pos);
-        if (!matchAt(pos, "obj"))
-            throw std::runtime_error("PdfParser: expected 'obj' in object stream");
-        pos += 3;
-        skipWhitespaceAndComments(pos);
+    size_t pos = *offset;
+    skipWhitespaceAndComments(pos);
+    while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9')
+        ++pos;
+    skipWhitespaceAndComments(pos);
+    while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9')
+        ++pos;
+    skipWhitespaceAndComments(pos);
+    if (!matchAt(pos, "obj"))
+        throw std::runtime_error("PdfParser: expected 'obj' in object stream");
+    pos += 3;
+    skipWhitespaceAndComments(pos);
 
-        PdfValue streamDict = parseValue(pos);
-        if (streamDict.type() != PdfValueType::Dict)
-            throw std::runtime_error("PdfParser: object stream dict is not a dictionary");
+    PdfValue streamDict = parseValue(pos);
+    if (streamDict.type() != PdfValueType::Dict)
+        throw std::runtime_error("PdfParser: object stream dict is not a dictionary");
 
-        PdfValue nVal = streamDict.get("N");
-        if (nVal.type() != PdfValueType::Int)
-            throw std::runtime_error("PdfParser: object stream missing /N");
-        int n = static_cast<int>(nVal.asInt());
+    PdfValue nVal = streamDict.get("N");
+    if (nVal.type() != PdfValueType::Int)
+        throw std::runtime_error("PdfParser: object stream missing /N");
+    int n = static_cast<int>(nVal.asInt());
 
-        PdfValue firstVal = streamDict.get("First");
-        if (firstVal.type() != PdfValueType::Int)
-            throw std::runtime_error("PdfParser: object stream missing /First");
-        entry.first = safeStreamSize(firstVal.asInt(), "object stream /First");
-        if (entry.first > entry.data.size())
-            throw std::runtime_error("PdfParser: object stream /First exceeds decompressed length");
+    PdfValue firstVal = streamDict.get("First");
+    if (firstVal.type() != PdfValueType::Int)
+        throw std::runtime_error("PdfParser: object stream missing /First");
+    entry.first = safeStreamSize(firstVal.asInt(), "object stream /First");
+    if (entry.first > entry.data.size())
+        throw std::runtime_error("PdfParser: object stream /First exceeds decompressed length");
 
-        // Parse the header: N pairs of (objNum, offset)
-        PdfParser tempParser(std::span<const uint8_t>(entry.data.data(), entry.data.size()));
-        size_t hdrPos = 0;
-        for (int i = 0; i < n; ++i) {
-            tempParser.skipWhitespaceAndComments(hdrPos);
-            size_t numStart = hdrPos;
-            while (hdrPos < entry.data.size() && entry.data[hdrPos] >= '0' && entry.data[hdrPos] <= '9')
-                ++hdrPos;
-            if (hdrPos == numStart)
-                throw std::runtime_error("PdfParser: object stream header truncated");
-            int entryObjNum = 0;
-            // Both from_chars calls in this header parse previously
-            // dropped the returned errc, so a malformed numeric token
-            // (e.g. one that overflows int) silently produced the
-            // last-good value and corrupted the parsed index. Surface
-            // any errc as a hard parse failure instead.
-            auto [pObj, ecObj] =
-                std::from_chars(reinterpret_cast<const char*>(entry.data.data() + numStart),
-                                reinterpret_cast<const char*>(entry.data.data() + hdrPos), entryObjNum);
-            if (ecObj != std::errc{})
-                throw std::runtime_error("PdfParser: object stream header objNum parse failed");
+    // Parse the header: N pairs of (objNum, offset)
+    PdfParser tempParser(std::span<const uint8_t>(entry.data.data(), entry.data.size()));
+    size_t hdrPos = 0;
+    for (int i = 0; i < n; ++i) {
+        tempParser.skipWhitespaceAndComments(hdrPos);
+        size_t numStart = hdrPos;
+        while (hdrPos < entry.data.size() && entry.data[hdrPos] >= '0' && entry.data[hdrPos] <= '9')
+            ++hdrPos;
+        if (hdrPos == numStart)
+            throw std::runtime_error("PdfParser: object stream header truncated");
+        int entryObjNum = 0;
+        // Both from_chars calls in this header parse previously
+        // dropped the returned errc, so a malformed numeric token
+        // (e.g. one that overflows int) silently produced the
+        // last-good value and corrupted the parsed index. Surface
+        // any errc as a hard parse failure instead.
+        auto [pObj, ecObj] = std::from_chars(reinterpret_cast<const char*>(entry.data.data() + numStart),
+                                             reinterpret_cast<const char*>(entry.data.data() + hdrPos), entryObjNum);
+        if (ecObj != std::errc{})
+            throw std::runtime_error("PdfParser: object stream header objNum parse failed");
 
-            tempParser.skipWhitespaceAndComments(hdrPos);
-            numStart = hdrPos;
-            while (hdrPos < entry.data.size() && entry.data[hdrPos] >= '0' && entry.data[hdrPos] <= '9')
-                ++hdrPos;
-            if (hdrPos == numStart)
-                throw std::runtime_error("PdfParser: object stream header truncated");
-            size_t entryOffset = 0;
-            auto [pOff, ecOff] =
-                std::from_chars(reinterpret_cast<const char*>(entry.data.data() + numStart),
-                                reinterpret_cast<const char*>(entry.data.data() + hdrPos), entryOffset);
-            if (ecOff != std::errc{})
-                throw std::runtime_error("PdfParser: object stream header offset parse failed");
+        tempParser.skipWhitespaceAndComments(hdrPos);
+        numStart = hdrPos;
+        while (hdrPos < entry.data.size() && entry.data[hdrPos] >= '0' && entry.data[hdrPos] <= '9')
+            ++hdrPos;
+        if (hdrPos == numStart)
+            throw std::runtime_error("PdfParser: object stream header truncated");
+        size_t entryOffset = 0;
+        auto [pOff, ecOff] = std::from_chars(reinterpret_cast<const char*>(entry.data.data() + numStart),
+                                             reinterpret_cast<const char*>(entry.data.data() + hdrPos), entryOffset);
+        if (ecOff != std::errc{})
+            throw std::runtime_error("PdfParser: object stream header offset parse failed");
 
-            entry.headerEntries.emplace_back(entryObjNum, entryOffset);
-        }
-
-        cacheIt = objStreamCache.emplace(streamObjNum, std::move(entry)).first;
+        entry.headerEntries.emplace_back(entryObjNum, entryOffset);
     }
+    return entry;
+}
 
-    const auto& cached = cacheIt->second;
+PdfValue PdfParser::readFromObjectStream(int objNum, CompressedRef location) const
+{
+    const auto [streamObjNum, indexInStream] = location;
+
+    const auto [cacheIt, first] = objStreamCache.try_emplace(streamObjNum);
+    if (first)
+        cacheIt->second = loadObjectStream(streamObjNum);
+    if (!cacheIt->second)
+        throw std::runtime_error(std::format("PdfParser: object stream {} cannot be read", streamObjNum));
+
+    const auto& cached = *cacheIt->second;
     int n = static_cast<int>(cached.headerEntries.size());
 
     if (indexInStream < 0 || indexInStream >= n)
         throw std::runtime_error(
             std::format("PdfParser: index {} out of range for object stream (N={})", indexInStream, n));
+
+    // A later revision may have replaced the stream itself.
+    if (cached.headerEntries[indexInStream].first != objNum)
+        throw std::runtime_error(std::format("PdfParser: object stream {} does not hold object {} at index {}",
+                                             streamObjNum, objNum, indexInStream));
 
     size_t objPos = cached.first + cached.headerEntries[indexInStream].second;
     if (objPos >= cached.data.size())

@@ -58,6 +58,9 @@ public:
     static bool available();
     static libresign::DSSServiceManager* manager();
     static bool trustConfigured();
+    /// Have the validator trust exactly @p anchors (DER certificates) and look
+    /// nothing up online: what a signature does not carry, it does not have.
+    static bool trustOnly(const std::vector<std::vector<std::uint8_t>>& anchors);
 
 private:
     struct Impl;

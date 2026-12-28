@@ -7,13 +7,14 @@
 
 #pragma once
 
-#include "../types.h" // ChainTermination
+#include "../types.h" // ChainTermination, TSAConfig
 
 #include <openssl/ocsp.h>
 #include <openssl/x509.h>
 
 #include <cstdint>
 #include <ctime>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -29,13 +30,17 @@ struct RevocationData
     std::vector<std::vector<uint8_t>> ocspResponses; // DER-encoded OCSP responses
 
     // Indices (into the chain passed to collectForChain) of the certs with a
-    // known issuer for which NO revocation information could be obtained —
+    // known issuer for which NO revocation information could be obtained:
     // neither a signature-verified CRL nor a "good" OCSP response. Empty means
-    // every such cert is covered. A long-term signature (B-LT/B-LTA) MUST
-    // treat a non-empty value as fail-closed: embedding a chain with
-    // unrevocable links produces a signature that cannot reach the LT
-    // validation level.
+    // every such cert is covered. A long-term signature (B-LT/B-LTA) MUST treat
+    // a non-empty value as fail-closed, for the signer's chain and for the
+    // time-stamping authority's: embedding a chain with unrevocable links
+    // produces a signature that cannot reach the LT validation level.
     std::vector<std::size_t> certsWithoutRevocation;
+
+    // Those of certsWithoutRevocation that a verified answer calls revoked, as
+    // opposed to those nothing was learnt of.
+    std::vector<std::size_t> revokedCerts;
 
     // The chain has NO proven terminal (deliberately a bare flag, not a cert
     // reference — the empty-chain case has nothing to point at): the caller
@@ -47,9 +52,15 @@ struct RevocationData
     bool unverifiableTail = false;
 };
 
+/// One instance serves one signature: a CRL it has downloaded is not
+/// downloaded again for another certificate that names the same address.
 class RevocationClient
 {
 public:
+    RevocationClient() = default;
+    /// Take the revocation toggles from @p tsa.
+    explicit RevocationClient(const TSAConfig& tsa) : crlEnabled(tsa.crlEnabled), ocspEnabled(tsa.ocspEnabled) {}
+
     bool crlEnabled = true;
     bool ocspEnabled = true;
 
@@ -88,8 +99,12 @@ public:
     // serial check keeps this path symmetric with the OCSP path's
     // V_OCSP_CERTSTATUS_GOOD gate — a CRL that revokes the cert must NOT be
     // embedded as positive evidence. A national CRL can run to tens of
-    // megabytes, hence the longer time limit than for OCSP.
-    std::vector<uint8_t> fetchCrl(const std::string& url, X509* cert, X509* issuer, int timeoutSeconds = 30);
+    // megabytes, hence the longer time limit than for OCSP. All the checks are
+    // made for @p cert also when the CRL was downloaded for another one.
+    //
+    // @p revoked, when given, is set if a verified CRL lists the cert.
+    std::vector<uint8_t> fetchCrl(const std::string& url, X509* cert, X509* issuer, int timeoutSeconds = 30,
+                                  bool* revoked = nullptr);
 
     // Fetch an OCSP response for cert/issuer and verify both that the signature
     // chain validates against `chain` and that the response is for the cert ID
@@ -125,6 +140,12 @@ public:
     // recorded as RevocationData::unverifiableTail and the long-term caller
     // fails closed with the chain-incomplete failure.
     RevocationData collectForChain(const std::vector<X509*>& chain, ChainTermination termination);
+
+private:
+    // The body the CRL address @p url answers with; empty when it does not.
+    std::string downloadCrl(const std::string& url, int timeoutSeconds) const;
+
+    std::map<std::string, std::string> downloadedCrls; // body by address
 };
 
 } // namespace libresign

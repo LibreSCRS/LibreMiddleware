@@ -11,7 +11,6 @@
 
 #include <cstdint>
 #include <span>
-#include <stdexcept>
 #include <vector>
 
 namespace libresign {
@@ -19,14 +18,9 @@ namespace libresign {
 // ASN.1 DER encoding utilities.
 
 // Encode a DER definite-length field (short or long form), through the
-// middleware's one BER length encoder. The ceiling is this module's own:
-// nothing a signature carries comes near 16 MiB, so a length that large is
-// refused here even though the encoder could write it.
+// middleware's one BER length encoder. A national CRL is tens of megabytes.
 inline std::vector<uint8_t> derEncodeLength(size_t len)
 {
-    if (len >= 0x1000000) {
-        throw std::length_error("derEncodeLength: content ≥ 16 MiB is not supported");
-    }
     std::vector<uint8_t> out;
     LibreSCRS::SmartCard::Internal::appendLength(out, len);
     return out;
@@ -36,6 +30,7 @@ inline std::vector<uint8_t> derEncodeLength(size_t len)
 inline std::vector<uint8_t> derWrap(uint8_t tag, std::span<const uint8_t> content)
 {
     std::vector<uint8_t> out;
+    out.reserve(content.size() + 6);
     out.push_back(tag);
     auto lenBytes = derEncodeLength(content.size());
     out.insert(out.end(), lenBytes.begin(), lenBytes.end());

@@ -9,7 +9,7 @@ ActivationProfileTests 3
 AnnexTests 31
 AtrMatchingTests 8
 AuthStateSearchTests 8
-CAdESModuleTests 10
+CAdESModuleTests 9
 CancellationNviTests 4
 CanonicalPublicKeyTests 17
 CardFileObjectTests 5
@@ -29,6 +29,7 @@ DSSServiceManagerTests 4
 DSSSigningServiceTests 3
 DecipherTypesTest 4
 DocpParserTests 29
+DssOracleArchiveTests 1
 ECSigningTests 9
 EMRTDCryptoTests 266
 EMRTDPluginTests 86
@@ -38,7 +39,6 @@ EmptySecretTests 154
 EmrtdCardReadTests 9
 HttpClientTests 3
 JAdESModuleTests 13
-JcsTests 12
 KeyIdentityTests 2
 KeyPairingTests 18
 LibreMiddlewareTests 76
@@ -64,6 +64,7 @@ LibreSCRS_SigningTests 50
 LibreSCRS_SmChannelTests 35
 LibreSignTests 4
 LocalizedTextFactoriesTests 12
+LongTermEvidenceTests 31
 ManifestCodegenTests 5
 MonitorTests 44
 NativeSigningServiceTests 14
@@ -89,7 +90,7 @@ PKCS15PluginTests 7
 ParsedCertificateExpectedTests 3
 ParsedCertificateTests 29
 PdfFontTests 15
-PdfParserTests 34
+PdfParserTests 45
 PinCardFactsTests 50
 PinFamilyQuirksTests 10
 PinGuardTests 6
@@ -134,8 +135,9 @@ SignatureCheckTests 14
 SignatureDictionaryIntegrationTests 2
 SigningConformanceTests 14
 SigningE2ETests 168
-SigningFailureKindTests 4
+SigningFailureKindTests 5
 SigningIntegrationTests 3
+SigningMatrixTests 89
 SigningProviderKeymgmtTests 5
 SigningRequestTsaOverrideTest 2
 TSAClientTests 9
@@ -145,7 +147,7 @@ TrustStoreServiceCreateExpectedTests 4
 TrustStoreServiceLoadTests 8
 TrustStoreServiceTests 6
 TrustedListParserTests 15
-TsaFailureModesTests 9
+TsaFailureModesTests 8
 TtfParserTests 14
 TtfSubsetTests 12
 VisualSignatureLayoutTests 23

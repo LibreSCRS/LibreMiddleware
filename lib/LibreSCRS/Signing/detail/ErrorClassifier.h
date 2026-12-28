@@ -60,12 +60,15 @@ inline LibreSCRS::Signing::SigningResult::Status classifyLibresignError(const li
     case SignFailureKind::PdfPreparationError:
     case SignFailureKind::InvalidDocument:
         return S::InvalidDocument;
-    case SignFailureKind::CardError:
-    case SignFailureKind::RevocationFetchFailed:
-    // Chain-incomplete keeps the engine-error status (LC's -Wswitch-enum
-    // consumers gain no public enum value); the dedicated user-message
-    // key below carries the actionable distinction.
+    // The three refusals of a long-term signature: each has a way out of its
+    // own, and a client tells them apart by the status, never by the message.
     case SignFailureKind::CertificateChainIncomplete:
+        return S::CertificateChainIncomplete;
+    case SignFailureKind::RevocationFetchFailed:
+        return S::RevocationUnavailable;
+    case SignFailureKind::TsaRevocationFetchFailed:
+        return S::TsaRevocationUnavailable;
+    case SignFailureKind::CardError:
     case SignFailureKind::XmlSerializationError:
     case SignFailureKind::JsonSerializationError:
     case SignFailureKind::ZipBuildError:
@@ -101,6 +104,8 @@ inline LibreSCRS::LocalizedText kindToUserMessage(libresign::SignFailureKind k)
         return EK::tsaUnreachable();
     case SignFailureKind::RevocationFetchFailed:
         return EK::revocationFetchFailed();
+    case SignFailureKind::TsaRevocationFetchFailed:
+        return EK::tsaRevocationFetchFailed();
     case SignFailureKind::CertificateChainIncomplete:
         return EK::certificateChainIncomplete();
     case SignFailureKind::CardError:
@@ -128,6 +133,41 @@ inline LibreSCRS::LocalizedText kindToUserMessage(libresign::SignFailureKind k)
         return EK::signingEngineError();
     }
     std::unreachable();
+}
+
+/// The caller's result for a failed engine call: the status the classifier
+/// names, built by its factory, with the user message of the failure's kind.
+inline LibreSCRS::Signing::SigningResult engineFailure(const libresign::SigningResult& libResult)
+{
+    using LibreSCRS::Signing::SigningResult;
+    LocalizedText userMsg = libResult.failureKind.has_value() ? kindToUserMessage(*libResult.failureKind)
+                                                              : LibreSCRS::Auth::ErrorKeys::signingEngineError();
+    switch (classifyLibresignError(libResult)) {
+    case SigningResult::Status::PinVerificationFailed:
+        return SigningResult::pinVerificationFailed(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::CardBlocked:
+        return SigningResult::cardBlocked(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::UserCancelled:
+        return SigningResult::userCancelled();
+    case SigningResult::Status::TsaUnreachable:
+        return SigningResult::tsaUnreachable(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::InvalidDocument:
+        return SigningResult::invalidDocument(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::CertificateChainIncomplete:
+        return SigningResult::certificateChainIncomplete(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::RevocationUnavailable:
+        return SigningResult::revocationUnavailable(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::TsaRevocationUnavailable:
+        return SigningResult::tsaRevocationUnavailable(std::move(userMsg), libResult.errorMessage);
+    // Listed, not defaulted: a new status must not become an engine error
+    // unnoticed.
+    case SigningResult::Status::Ok:
+    case SigningResult::Status::InvalidRequest:
+    case SigningResult::Status::TrustStoreUnavailable:
+    case SigningResult::Status::SigningEngineError:
+        break;
+    }
+    return SigningResult::signingEngineError(std::move(userMsg), libResult.errorMessage);
 }
 
 } // namespace LibreSCRS::Signing::detail

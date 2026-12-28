@@ -90,27 +90,47 @@ namespace LibreSCRS::Auth::ErrorKeys {
     return LocalizedText{"librescrs.error.sign.tsa_unreachable", "The timestamp authority server is unreachable."};
 }
 
-/// @brief Signing failed because the engine could not fetch certificate
-///        revocation data (CRL / OCSP) required by the signature level.
+/// @brief Signing failed because the engine has no revocation data (CRL / OCSP)
+///        that clears every certificate of the signer's chain: it could not be
+///        fetched, or it says a certificate is revoked. How many are not
+///        covered is in @ref LibreSCRS::Signing::SigningResult::diagnosticDetail.
+///        For the time-stamping service see @ref tsaRevocationFetchFailed.
 /// @since 4.1
 [[nodiscard]] inline LocalizedText revocationFetchFailed()
 {
     return LocalizedText{"librescrs.error.sign.revocation_fetch_failed",
-                         "Certificate revocation data could not be fetched."};
+                         "The document was not signed: the signing certificate could not be confirmed as valid. It may "
+                         "be revoked, or its status is not available right now. Check the internet connection and try "
+                         "again; if it keeps happening, contact the certificate's issuer."};
+}
+
+/// @brief Signing failed because the engine has no revocation data (CRL / OCSP)
+///        that clears every certificate of the time-stamping service: it could
+///        not be fetched, or it says a certificate is revoked. Another service
+///        or a B-T signature is the way out. Which certificate, and why, is in
+///        @ref LibreSCRS::Signing::SigningResult::diagnosticDetail.
+/// @since 5.0
+[[nodiscard]] inline LocalizedText tsaRevocationFetchFailed()
+{
+    return LocalizedText{"librescrs.error.sign.tsa_revocation_fetch_failed",
+                         "The document was not signed: the certificate of the timestamp server (TSA) could not be "
+                         "confirmed as valid. Choose level B-T or another TSA server."};
 }
 
 /// @brief A long-term signature was requested but the signing certificate's
-///        chain is incomplete: no Trusted List completed it and the card did
-///        not provide a verified full chain, so the revocation evidence the
-///        level requires cannot be verified at all. Distinct from
-///        @ref revocationFetchFailed — fetching is not the problem and a
-///        retry will not help; configuring a Trusted List (or a card with
-///        its full chain) is. @since 5.0
+///        chain is incomplete: no Trusted List that could be loaded completed
+///        it and the card did not provide a verified full chain, so the
+///        revocation evidence the level requires cannot be verified at all.
+///        Either no configured list names the issuer, or the one that does
+///        could not be fetched; a retry helps only in the second case.
+///        Distinct from @ref revocationFetchFailed, where the issuer is known.
+///        @since 5.0
 [[nodiscard]] inline LocalizedText certificateChainIncomplete()
 {
     return LocalizedText{"librescrs.error.sign.certificate_chain_incomplete",
-                         "The signing certificate's chain is incomplete; configure a Trusted List or use a card "
-                         "that provides its full certificate chain."};
+                         "The document was not signed: the issuer of the signing certificate was not found in the "
+                         "Trusted Lists that could be loaded. Check the internet connection and the Trusted Lists in "
+                         "the settings, then try again, or choose level B-T."};
 }
 
 /// @brief Signing failed due to a low-level communication or APDU error

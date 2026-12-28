@@ -274,16 +274,12 @@ TEST_F(LazyTrustedListTest, LazyTrustedListIsFetchedWhenALevelNeedsIt)
     // The in-memory signer is self-signed and this list does not name its
     // issuer, so the refusal is the chain gate working on anchors that really
     // were fetched — not the old walk-past over an empty set. Before this
-    // change the same request died later, on an unrelated missing TSA.
-    //
-    // The message is the discriminating assertion, not the kind: this refusal
-    // is reported as the generic EngineError even though
-    // SignFailureKind::CertificateChainIncomplete exists and describes it. That
-    // is pre-existing and is left alone here — remapping it is a wire-visible
-    // change with four mirrors to move, and this change is about the fetch.
+    // change the same request died later, on an unrelated missing TSA. The
+    // revocation gate reports an incomplete chain by the same kind, so the
+    // message tells that the issuer was looked for in the lists.
     EXPECT_FALSE(result.success);
     ASSERT_TRUE(result.failureKind.has_value()) << result.errorMessage;
-    EXPECT_EQ(*result.failureKind, SignFailureKind::EngineError) << result.errorMessage;
+    EXPECT_EQ(*result.failureKind, SignFailureKind::CertificateChainIncomplete) << result.errorMessage;
     EXPECT_NE(result.errorMessage.find("issuing CA was not found"), std::string::npos) << result.errorMessage;
 }
 

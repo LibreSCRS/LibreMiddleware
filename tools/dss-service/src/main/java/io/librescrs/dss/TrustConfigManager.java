@@ -7,8 +7,10 @@ import eu.europa.esig.dss.service.crl.OnlineCRLSource;
 import eu.europa.esig.dss.service.http.commons.CommonsDataLoader;
 import eu.europa.esig.dss.service.http.commons.FileCacheDataLoader;
 import eu.europa.esig.dss.service.ocsp.OnlineOCSPSource;
+import eu.europa.esig.dss.spi.DSSUtils;
 import eu.europa.esig.dss.spi.tsl.TrustedListsCertificateSource;
 import eu.europa.esig.dss.spi.validation.CommonCertificateVerifier;
+import eu.europa.esig.dss.spi.x509.CommonTrustedCertificateSource;
 import eu.europa.esig.dss.spi.x509.aia.DefaultAIASource;
 import eu.europa.esig.dss.tsl.job.TLValidationJob;
 import eu.europa.esig.dss.tsl.source.LOTLSource;
@@ -111,6 +113,7 @@ public class TrustConfigManager {
     });
 
     private volatile TrustedListsCertificateSource trustedListsCertificateSource;
+    private volatile CommonTrustedCertificateSource givenCertificateSource;
     private volatile boolean crlEnabled;
     private volatile boolean ocspEnabled;
     private volatile boolean configured;
@@ -138,6 +141,14 @@ public class TrustConfigManager {
         var lazyJobs = new ArrayList<TLValidationJob>();
 
         trustedListsCertificateSource = new TrustedListsCertificateSource();
+
+        // Anchors given as certificates (base64 DER), for a caller whose own
+        // list this service has no business fetching from a local address.
+        var given = new CommonTrustedCertificateSource();
+        for (var certificate : (List<String>) config.getOrDefault("trustedCertificates", List.of())) {
+            given.addCertificate(DSSUtils.loadCertificateFromBase64EncodedString(certificate));
+        }
+        givenCertificateSource = given;
 
         for (var entry : trustedLists) {
             String url = (String) entry.get("url");
@@ -201,15 +212,17 @@ public class TrustConfigManager {
         }
 
         configured = true;
-        log.info("Trust configuration applied: {} TL sources, {} LOTL sources, CRL={}, OCSP={}",
-                tlSources.size(), lotlSources.size(), crlEnabled, ocspEnabled);
+        log.info("Trust configuration applied: {} TL sources, {} LOTL sources, {} certificates, CRL={}, OCSP={}",
+                tlSources.size(), lotlSources.size(), given.getNumberOfCertificates(), crlEnabled, ocspEnabled);
     }
 
     public CommonCertificateVerifier getCertificateVerifier(boolean allowExpiredCert) {
-        var verifier = new CommonCertificateVerifier();
+        // Without an AIA source: what a signature lacks is looked up online only
+        // when the configuration asks for the network.
+        var verifier = new CommonCertificateVerifier(true);
 
         if (configured) {
-            verifier.setTrustedCertSources(trustedListsCertificateSource);
+            verifier.setTrustedCertSources(trustedListsCertificateSource, givenCertificateSource);
 
             if (crlEnabled) {
                 verifier.setCrlSource(new OnlineCRLSource());
@@ -218,7 +231,9 @@ public class TrustConfigManager {
                 verifier.setOcspSource(new OnlineOCSPSource());
             }
 
-            verifier.setAIASource(new DefaultAIASource());
+            if (crlEnabled || ocspEnabled) {
+                verifier.setAIASource(new DefaultAIASource());
+            }
 
             // Alerting: log missing revocation data, throw on revoked, log on expired
             verifier.setAlertOnMissingRevocationData(new LogOnStatusAlert());

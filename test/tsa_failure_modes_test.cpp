@@ -224,19 +224,6 @@ TEST(TSAClient, Timeout_ExceedsConfigured)
     EXPECT_LT(seconds, 10) << "Should have timed out well before 10 seconds";
 }
 
-// ---- OCSP fail-clean placeholder ----
-//
-// SigningRevocation::OcspUnreachable_BLT_FailsClean requires a signer
-// certificate whose AIA extension names a mock OCSP responder, under an issuer
-// the LT path accepts as a proven terminal; the in-memory test key's
-// self-signed leaf has neither. Kept as a SKIPPED placeholder so the coverage
-// gap stays visible.
-TEST(SigningRevocation, OcspUnreachable_BLT_FailsClean)
-{
-    GTEST_SKIP() << "Requires a signer certificate whose AIA names a mock OCSP responder, "
-                    "under an issuer the LT path accepts as a proven terminal";
-}
-
 // ---- Module-level B-T missing-TSA contract ----
 //
 // @c CAdESModule::addTimestamp throws when @c TSAConfig::url is empty;
@@ -328,7 +315,7 @@ TEST(CAdESTimestampPartition, MissingUrlThrowsTypedInvalidInput)
 
     threw = false;
     try {
-        addArchiveTimestampForTest(fakeCms, tsa);
+        addArchiveTimestampForTest(fakeCms, {'a'}, {}, tsa);
     } catch (const libresign::SignFailureException& e) {
         threw = true;
         EXPECT_EQ(e.kind, SignFailureKind::InvalidInput)
@@ -364,7 +351,7 @@ TEST(CAdESTimestampPartition, InternalFaultIsNotTypedFailure)
     threwTyped = false;
     threwPlain = false;
     try {
-        addArchiveTimestampForTest(garbageCms, tsa);
+        addArchiveTimestampForTest(garbageCms, {'a'}, {}, tsa);
     } catch (const libresign::SignFailureException&) {
         threwTyped = true;
     } catch (const std::exception&) {

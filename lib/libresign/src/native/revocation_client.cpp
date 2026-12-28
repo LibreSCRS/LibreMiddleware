@@ -12,8 +12,10 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include <algorithm>
 #include <climits>
 #include <memory>
+#include <utility>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 #include <LibreSCRS_internal/Crypto/OpenSslPtrCms.h>
 
@@ -135,18 +137,15 @@ std::vector<std::string> RevocationClient::extractOcspUrls(X509* cert)
     return urls;
 }
 
-std::vector<uint8_t> RevocationClient::fetchCrl(const std::string& url, X509* cert, X509* issuer, int timeoutSeconds)
+std::string RevocationClient::downloadCrl(const std::string& url, int timeoutSeconds) const
 {
-    if (!cert || !issuer)
-        return {};
-
     // SSRF guard: the CRL Distribution Point URL comes from the cert (attacker-
     // influenceable). Reject loopback/link-local/RFC1918/ULA/multicast IP
     // literals before issuing the request — shared with the TSL fetch path.
     // allowPlainHttp=true: RFC 5280 CRL CDPs are legitimately plain http (the
-    // CRL is signature-verified below, so transport confidentiality is moot).
-    // HttpClient does not follow redirects, so an authority that moved its CRL
-    // is followed here, with the same check on every address.
+    // CRL is signature-verified by the caller, so transport confidentiality is
+    // moot). HttpClient does not follow redirects, so an authority that moved
+    // its CRL is followed here, with the same check on every address.
     constexpr int kMaxRedirects = 3;
     HttpClient http;
     HttpResponse response;
@@ -159,15 +158,29 @@ std::vector<uint8_t> RevocationClient::fetchCrl(const std::string& url, X509* ce
             break;
         target = response.headers["location"];
     }
+    if (response.statusCode != 200)
+        return {};
+    return std::move(response.body);
+}
 
-    if (response.statusCode != 200 || response.body.empty())
+std::vector<uint8_t> RevocationClient::fetchCrl(const std::string& url, X509* cert, X509* issuer, int timeoutSeconds,
+                                                bool* revoked)
+{
+    if (!cert || !issuer)
         return {};
-    if (response.body.size() > static_cast<size_t>(LONG_MAX))
-        return {};
+
+    auto known = downloadedCrls.find(url);
+    if (known == downloadedCrls.end()) {
+        auto body = downloadCrl(url, timeoutSeconds);
+        if (body.empty() || body.size() > static_cast<size_t>(LONG_MAX))
+            return {};
+        known = downloadedCrls.emplace(url, std::move(body)).first;
+    }
+    const std::string& body = known->second;
 
     // Parse to validate it's a proper CRL
-    const unsigned char* p = reinterpret_cast<const unsigned char*>(response.body.data());
-    X509CrlPtr crl(d2i_X509_CRL(nullptr, &p, static_cast<long>(response.body.size())));
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(body.data());
+    X509CrlPtr crl(d2i_X509_CRL(nullptr, &p, static_cast<long>(body.size())));
     if (!crl)
         return {};
 
@@ -192,8 +205,11 @@ std::vector<uint8_t> RevocationClient::fetchCrl(const std::string& url, X509* ce
     // path's `certStatus != V_OCSP_CERTSTATUS_GOOD` gate (see fetchOcsp): a CRL
     // that revokes the signer must NOT be embedded as positive "not revoked"
     // evidence. Keep these two paths in lockstep so they cannot drift.
-    if (crlRevokesCert(crl.get(), cert))
+    if (crlRevokesCert(crl.get(), cert)) {
+        if (revoked != nullptr)
+            *revoked = true;
         return {};
+    }
 
     // Re-encode to canonical DER
     return derEncode(i2d_X509_CRL, crl.get());
@@ -388,21 +404,28 @@ RevocationData RevocationClient::collectForChain(const std::vector<X509*>& chain
         if (!gotRevocation && !revoked && crlEnabled) {
             auto crlUrls = extractCrlUrls(cert);
             for (const auto& url : crlUrls) {
-                auto crl = fetchCrl(url, cert, issuer);
+                auto crl = fetchCrl(url, cert, issuer, 30, &revoked);
                 if (!crl.empty()) {
-                    data.crls.push_back(std::move(crl));
+                    // Certificates of one issuer share its CRL.
+                    if (!std::ranges::contains(data.crls, crl))
+                        data.crls.push_back(std::move(crl));
                     gotRevocation = true;
                     break; // one CRL per cert is sufficient
                 }
+                if (revoked)
+                    break;
             }
         }
 
         // Record a fail-closed gap: this non-root cert produced no
         // signature-verified revocation evidence (no endpoint, all endpoints
         // unreachable, or every response failed verification/freshness). The
-        // B-LT/B-LTA caller turns a non-empty list into RevocationFetchFailed.
+        // B-LT/B-LTA caller turns a non-empty list into RevocationFetchFailed,
+        // or into TsaRevocationFetchFailed for a time-stamp's chain.
         if (!gotRevocation)
             data.certsWithoutRevocation.push_back(i);
+        if (revoked)
+            data.revokedCerts.push_back(i);
     }
 
     return data;

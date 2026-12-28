@@ -7,7 +7,8 @@
 #include <json.hpp>
 
 ValidationResult DSSValidationClient::validate(std::span<const uint8_t> signedDocument, const std::string& format,
-                                               const std::string& packaging, std::span<const uint8_t> originalDocument)
+                                               const std::string& packaging, std::span<const uint8_t> originalDocument,
+                                               int timeoutSeconds, const std::string& originalName)
 {
     ValidationResult result;
 
@@ -19,7 +20,7 @@ ValidationResult DSSValidationClient::validate(std::span<const uint8_t> signedDo
     libresign::HttpResponse response;
     try {
         response = libresign::dss_http::postMultipart(socketPath, baseUrl + "/validate", signedDocument, "document",
-                                                      meta.dump(), originalDocument, 60);
+                                                      meta.dump(), originalDocument, timeoutSeconds, originalName);
     } catch (const std::exception& e) {
         result.error = std::string("HTTP request failed: ") + e.what();
         return result;
@@ -51,6 +52,15 @@ ValidationResult DSSValidationClient::validate(std::span<const uint8_t> signedDo
                 return 0;
             return j[k].get<int>();
         };
+        auto getStrs = [](const nlohmann::json& j, const char* k) {
+            std::vector<std::string> out;
+            if (j.contains(k) && j[k].is_array()) {
+                for (const auto& e : j[k])
+                    if (e.is_string())
+                        out.push_back(e.get<std::string>());
+            }
+            return out;
+        };
         result.valid = getBool(json, "valid");
         result.signatureCount = getInt(json, "signatureCount");
 
@@ -62,15 +72,12 @@ ValidationResult DSSValidationClient::validate(std::span<const uint8_t> signedDo
                 info.indication = getStr(sig, "indication");
                 info.subIndication = getStr(sig, "subIndication");
 
-                if (sig.contains("errors") && sig["errors"].is_array()) {
-                    for (const auto& e : sig["errors"])
-                        if (e.is_string())
-                            info.errors.push_back(e.get<std::string>());
-                }
-                if (sig.contains("warnings") && sig["warnings"].is_array()) {
-                    for (const auto& w : sig["warnings"])
-                        if (w.is_string())
-                            info.warnings.push_back(w.get<std::string>());
+                info.errors = getStrs(sig, "errors");
+                info.warnings = getStrs(sig, "warnings");
+                if (sig.contains("timestamps") && sig["timestamps"].is_array()) {
+                    for (const auto& ts : sig["timestamps"])
+                        info.timestamps.push_back({getStr(ts, "indication"), getStr(ts, "subIndication"),
+                                                   getStrs(ts, "errors"), getStrs(ts, "warnings")});
                 }
 
                 result.signatures.push_back(std::move(info));

@@ -3,7 +3,6 @@
 
 #include "native/jades_module.h"
 #include "native/depth_guard.h"
-#include "native/jcs.h"
 #include "native/signing_key.h"
 #include "native/revocation_client.h"
 #include "native/tsa_client.h"
@@ -20,7 +19,9 @@
 #include <ctime>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
+#include <utility>
 #include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
 
 using LibreSCRS::Internal::Crypto::X509Ptr;
@@ -43,34 +44,48 @@ using libresign::native_utils::base64urlEncode;
 // "signature" string fields (RFC 7515 §7.2.1). nullopt otherwise. This is
 // the gate used to switch to parallel-sequential multi-sign mode.
 //
-// DoS hardening: input size capped at kMaxJwsInputBytes to bound peak
-// memory before nlohmann::json::parse runs; structural depth capped via
-// parser_callback_t at kMaxJsonDepth so a `[[[[…]]]]` payload cannot
-// overflow the parse stack. The depth cap is intentionally permissive
-// (1024) — legitimate JAdES B-LTA documents nest etsiU arrays a few
-// levels deep at most; 1024 is several orders of magnitude beyond.
-inline constexpr size_t kMaxJwsInputBytes = 64ULL * 1024 * 1024; // 64 MiB
-inline constexpr int kMaxJsonDepth = 1024;
+// DoS hardening, against a document that is not to be trusted. Parsing stops at
+// the first limit passed:
+//
+// - the size, before anything is parsed. A national CRL is 30 MB, and base64
+//   inside base64url makes 56 MB of it in every B-LT signature. The limit
+//   admits a document with two of those, so a third signer can be added;
+// - the number of JSON values, because one takes tens of bytes in memory for the
+//   two or three it takes in the text. A signature of this engine has under
+//   twenty. One of another program may hold its evidence as plain JSON, a few
+//   values for each certificate, CRL and OCSP response, so hundreds; the limit
+//   leaves room for tens of such signers;
+// - the nesting depth. The deepest values JAdES defines are about ten levels
+//   down.
+inline constexpr size_t kMaxJwsInputBytes = 128ULL * 1024 * 1024; // 128 MiB
+inline constexpr size_t kMaxJsonValues = 10'000;
+inline constexpr int kMaxJsonDepth = 64;
+
+struct JsonLimitPassed
+{};
 
 std::optional<nlohmann::json> tryParseJwsGeneral(const std::vector<uint8_t>& data)
 {
     if (data.empty() || data.front() != '{' || data.size() > kMaxJwsInputBytes)
         return std::nullopt;
     nlohmann::json j;
-    int maxObservedDepth = 0;
-    auto cb = [&maxObservedDepth](int depth, nlohmann::json::parse_event_t /*event*/,
-                                  nlohmann::json& /*parsed*/) -> bool {
-        if (depth > maxObservedDepth)
-            maxObservedDepth = depth;
-        return depth <= kMaxJsonDepth;
+    size_t values = 0;
+    // Returning false would only drop the value and read on to the end.
+    const auto check = [&values](int depth, nlohmann::json::parse_event_t event, nlohmann::json& /*parsed*/) {
+        using Event = nlohmann::json::parse_event_t;
+        if (event == Event::object_start || event == Event::array_start || event == Event::value)
+            ++values;
+        if (values > kMaxJsonValues || depth > kMaxJsonDepth)
+            throw JsonLimitPassed{};
+        return true;
     };
     try {
-        j = nlohmann::json::parse(data.begin(), data.end(), cb);
+        j = nlohmann::json::parse(data.begin(), data.end(), check);
     } catch (const nlohmann::json::exception&) {
         return std::nullopt;
-    }
-    if (maxObservedDepth > kMaxJsonDepth)
+    } catch (const JsonLimitPassed&) {
         return std::nullopt;
+    }
     if (!j.is_object() || !j.contains("signatures") || !j["signatures"].is_array() || j["signatures"].empty())
         return std::nullopt;
     for (const auto& s : j["signatures"]) {
@@ -265,6 +280,23 @@ JwsComponents buildJwsBB(const std::vector<uint8_t>& payload, bool isDetached, S
     return jws;
 }
 
+// The rVals object (ETSI TS 119 182-1) for @p revData; empty without any.
+nlohmann::json revocationValues(const RevocationData& revData)
+{
+    const auto encapsulated = [](const std::vector<std::vector<uint8_t>>& ders) {
+        nlohmann::json values = nlohmann::json::array();
+        for (const auto& der : ders)
+            values.push_back({{"val", base64Encode(der)}});
+        return values;
+    };
+    nlohmann::json rVals = nlohmann::json::object();
+    if (!revData.crls.empty())
+        rVals["crlVals"] = encapsulated(revData.crls);
+    if (!revData.ocspResponses.empty())
+        rVals["ocspVals"] = encapsulated(revData.ocspResponses);
+    return rVals;
+}
+
 // ---- etsiU level upgrades (ETSI TS 119 182-1 §5.3) ----
 //
 // The ONE definition of what each SignatureLevel adds on top of B-B, shared by
@@ -278,9 +310,25 @@ JwsComponents buildJwsBB(const std::vector<uint8_t>& payload, bool isDetached, S
 //
 // Returns a failure result for the fail-closed policy stops, std::nullopt when
 // @p entry reached @p level.
-std::optional<SigningResult> applyEtsiU(JwsComponents& entry, SigningKey& key, SignatureLevel level,
-                                        const TSAConfig& tsa)
+//
+// A component is written as the base64url string of its JSON, and always the
+// same way: the array may not mix the two forms, and the archive time-stamp
+// covers a component as written, with no JSON canonicalization for a validator
+// to disagree on. @p payload is the detached content; without it the entry's
+// own payload is what was signed.
+std::optional<SigningResult> applyEtsiU(JwsComponents& entry, std::span<const uint8_t> payload, SigningKey& key,
+                                        SignatureLevel level, const TSAConfig& tsa)
 {
+    const auto addComponent = [&entry](const char* name, nlohmann::json value) {
+        entry.unprotectedHeader["etsiU"].push_back(base64urlEncode(nlohmann::json{{name, std::move(value)}}.dump()));
+    };
+    const auto stampContainer = [](const std::vector<uint8_t>& token) {
+        return nlohmann::json{{"tstTokens", nlohmann::json::array({{{"val", base64Encode(token)}}})}};
+    };
+    std::vector<std::vector<uint8_t>> stampChain;
+    std::vector<uint8_t> stampToken;
+    RevocationClient client(tsa);
+
     // B-T: add signature timestamp
     if (level >= SignatureLevel::B_T) {
         if (tsa.url.empty())
@@ -298,74 +346,50 @@ std::optional<SigningResult> applyEtsiU(JwsComponents& entry, SigningKey& key, S
         if (!tsaResult.success)
             return makeFailure(SignFailureKind::TsaUnreachable, "TSA timestamp failed: " + tsaResult.errorMessage);
 
-        // Build etsiU with sigTst
-        nlohmann::json sigTst;
-        sigTst["sigTst"]["tstTokens"] = nlohmann::json::array({{{"val", base64Encode(tsaResult.token)}}});
-
-        nlohmann::json etsiU = nlohmann::json::array({sigTst});
-        entry.unprotectedHeader["etsiU"] = etsiU;
+        addComponent("sigTst", stampContainer(tsaResult.token));
+        stampChain = std::move(tsaResult.signerChain);
+        stampToken = std::move(tsaResult.token);
     }
 
     // B-LT: add revocation data
     if (level >= SignatureLevel::B_LT) {
-        auto revData = collectRevocationData(key, tsa);
+        const auto revData = collectRevocationData(key, client);
         if (auto failure = revocationFailClosed(revData))
             return failure;
 
-        nlohmann::json rVals;
-        if (!revData.crls.empty()) {
-            nlohmann::json crlVals = nlohmann::json::array();
-            for (const auto& crl : revData.crls)
-                crlVals.push_back(base64Encode(crl));
-            rVals["crlVals"] = crlVals;
-        }
-        if (!revData.ocspResponses.empty()) {
-            nlohmann::json ocspVals = nlohmann::json::array();
-            for (const auto& ocsp : revData.ocspResponses)
-                ocspVals.push_back(base64Encode(ocsp));
-            rVals["ocspVals"] = ocspVals;
-        }
-
-        if (!rVals.empty()) {
-            nlohmann::json rValsEntry;
-            rValsEntry["rVals"] = rVals;
-
-            if (!entry.unprotectedHeader.contains("etsiU"))
-                entry.unprotectedHeader["etsiU"] = nlohmann::json::array();
-            entry.unprotectedHeader["etsiU"].push_back(rValsEntry);
-        }
+        // What the time-stamp needs beyond the signature's own evidence has its
+        // own component, immediately after the time-stamp (ETSI TS 119 182-1
+        // clause 5.3.6.1).
+        nlohmann::json stampData;
+        for (const auto& cert : timestampCertificatesToAdd(stampChain, stampToken, key.certificateChain()))
+            stampData["xVals"].push_back({{"x509Cert", {{"val", base64Encode(cert)}}}});
+        if (auto rVals = revocationValues(collectTimestampRevocationData(stampChain, revData, client)); !rVals.empty())
+            stampData["rVals"] = std::move(rVals);
+        if (!stampData.empty())
+            addComponent("tstVD", std::move(stampData));
+        if (auto rVals = revocationValues(revData); !rVals.empty())
+            addComponent("rVals", std::move(rVals));
     }
 
-    // B-LTA: add archive timestamp per ETSI TS 119 182-1 §5.3.5
+    // B-LTA: add archive timestamp per ETSI TS 119 182-1 §5.3.6. The imprint
+    // covers payload "." protected "." signature "." and then every etsiU
+    // component as it is written; the payload is raw with b64=false, base64url
+    // otherwise.
     if (level >= SignatureLevel::B_LTA) {
-        // The arcTst message imprint is computed over:
-        //   base64urlEncode(protected) + "." + base64urlEncode(payload) + "." + base64urlEncode(signature)
-        //   + canonicalized (JSON-sorted) etsiU components
-        std::string archiveInput = entry.protectedHeader + "." + entry.payload + "." + entry.signature;
-
-        // Append each existing etsiU component as RFC 8785 (JCS)
-        // canonical JSON so strict validators that recompute the
-        // arcTst imprint over JCS-canonical etsiU members agree.
-        if (entry.unprotectedHeader.contains("etsiU")) {
-            for (const auto& component : entry.unprotectedHeader["etsiU"]) {
-                archiveInput += jcsDump(component);
-            }
-        }
-
-        auto archiveHash = sha256(archiveInput);
+        std::string archiveInput = entry.payload;
+        if (archiveInput.empty())
+            archiveInput.append(reinterpret_cast<const char*>(payload.data()), payload.size());
+        archiveInput += "." + entry.protectedHeader + "." + entry.signature + ".";
+        for (const auto& component : entry.unprotectedHeader["etsiU"])
+            archiveInput += component.get_ref<const std::string&>();
 
         TSAClient tsaClient;
-        auto tsaResult = tsaClient.timestamp(archiveHash, toTsaRequest(tsa));
+        auto tsaResult = tsaClient.timestamp(sha256(archiveInput), toTsaRequest(tsa));
         if (!tsaResult.success)
             return makeFailure(SignFailureKind::TsaUnreachable,
                                "Archive TSA timestamp failed: " + tsaResult.errorMessage);
-
-        nlohmann::json arcTst;
-        arcTst["arcTst"]["tstTokens"] = nlohmann::json::array({{{"val", base64Encode(tsaResult.token)}}});
-
-        if (!entry.unprotectedHeader.contains("etsiU"))
-            entry.unprotectedHeader["etsiU"] = nlohmann::json::array();
-        entry.unprotectedHeader["etsiU"].push_back(arcTst);
+        requireArchiveTimestampRevocation(tsaResult.signerChain, stampChain, client);
+        addComponent("arcTst", stampContainer(tsaResult.token));
     }
 
     return std::nullopt;
@@ -463,7 +487,7 @@ SigningResult JAdESModule::sign(const std::vector<uint8_t>& data, const std::str
         JwsComponents jws = buildJwsBB(data, isDetached, key);
 
         // 2. Level upgrades, into this signature's own unprotected header.
-        if (auto failure = applyEtsiU(jws, key, level, tsa))
+        if (auto failure = applyEtsiU(jws, data, key, level, tsa))
             return *failure;
 
         // 3. Final serialization
@@ -561,7 +585,7 @@ SigningResult JAdESModule::appendSigner(std::span<const uint8_t> prior, std::spa
         // sign() uses. Components land in newJws.unprotectedHeader, which
         // becomes this entry's `header` member below — the prior entries are
         // never read or rewritten.
-        if (auto failure = applyEtsiU(newJws, key, level, tsa))
+        if (auto failure = applyEtsiU(newJws, payload, key, level, tsa))
             return *failure;
 
         // Append the new signature entry to signatures[]. Each entry is the

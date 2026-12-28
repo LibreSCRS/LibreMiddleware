@@ -52,7 +52,9 @@ public:
     // members in sorted-encoding order.
 
     // Upgrade B-B -> B-T: add signature timestamp.
-    std::vector<uint8_t> addTimestamp(const std::vector<uint8_t>& cms, const TSAConfig& tsa);
+    // @p stampChain, when given, receives TSAResult::signerChain.
+    std::vector<uint8_t> addTimestamp(const std::vector<uint8_t>& cms, const TSAConfig& tsa,
+                                      std::vector<std::vector<uint8_t>>* stampChain = nullptr);
 
     // Convenience: sign at requested level in one call.
     SigningResult sign(const std::vector<uint8_t>& data, SigningKey& key, SignatureLevel level, const TSAConfig& tsa);
@@ -62,6 +64,7 @@ public:
 /// single-signer @p cms, exactly as sign() does for B-LTA. It lets a test hand
 /// in a document sign() cannot produce, such as one whose SET OF members are
 /// not in DER order. Not called by the library.
-std::vector<uint8_t> addArchiveTimestampForTest(const std::vector<uint8_t>& cms, const TSAConfig& tsa);
+std::vector<uint8_t> addArchiveTimestampForTest(const std::vector<uint8_t>& cms, const std::vector<uint8_t>& data,
+                                                const RevocationData& revData, const TSAConfig& tsa);
 
 } // namespace libresign

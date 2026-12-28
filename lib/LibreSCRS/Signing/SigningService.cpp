@@ -105,29 +105,6 @@ pluginSigningKey(const SigningRequest& request, const std::shared_ptr<const Libr
     }
 }
 
-// The caller's result for a failed engine call: the status the classifier
-// names, built by its factory, with the user message of the failure's kind.
-SigningResult engineFailure(const libresign::SigningResult& libResult)
-{
-    LocalizedText userMsg = libResult.failureKind.has_value() ? detail::kindToUserMessage(*libResult.failureKind)
-                                                              : LibreSCRS::Auth::ErrorKeys::signingEngineError();
-    switch (detail::classifyLibresignError(libResult)) {
-    case SigningResult::Status::PinVerificationFailed:
-        return SigningResult::pinVerificationFailed(std::move(userMsg), libResult.errorMessage);
-    case SigningResult::Status::CardBlocked:
-        return SigningResult::cardBlocked(std::move(userMsg), libResult.errorMessage);
-    case SigningResult::Status::UserCancelled:
-        return SigningResult::userCancelled();
-    case SigningResult::Status::TsaUnreachable:
-        return SigningResult::tsaUnreachable(std::move(userMsg), libResult.errorMessage);
-    case SigningResult::Status::InvalidDocument:
-        return SigningResult::invalidDocument(std::move(userMsg), libResult.errorMessage);
-    case SigningResult::Status::SigningEngineError:
-    default:
-        return SigningResult::signingEngineError(std::move(userMsg), libResult.errorMessage);
-    }
-}
-
 // Format / level / packaging translation helpers plus the full
 // SigningRequest → libresign::SigningRequest bridge live in
 // detail/RequestBridge.h so the unit test suite can exercise the exact
@@ -345,7 +322,7 @@ SigningService::Impl::runSignPipeline(const SigningRequest& request, const Auth:
     auto libResult = service->sign(libReq, **key);
 
     if (!libResult.success)
-        return {engineFailure(libResult), {}};
+        return {detail::engineFailure(libResult), {}};
 
     return {std::nullopt, std::move(libResult.signedDocument)};
 }

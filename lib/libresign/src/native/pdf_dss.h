@@ -7,9 +7,11 @@
 
 #pragma once
 
+#include "native/pdf_parser.h"
+#include "native/pdf_value.h"
+
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <vector>
 
 namespace libresign {
@@ -28,6 +30,23 @@ struct PdfDssMaterial
     std::vector<std::vector<std::uint8_t>> ocspResponses;
 };
 
+/// @brief References to the validation material a document has already.
+struct PdfDssRefs
+{
+    std::vector<PdfRef> certs;
+    std::vector<PdfRef> crls;
+    std::vector<PdfRef> ocspResponses;
+};
+
+/// @brief What the /DSS of @p catalog refers to, for the store that is to
+///        take its place: the earlier signatures stand on it.
+///
+/// The document is not to be trusted. Only references to stream or dictionary
+/// objects are taken, each once. A store, an array or an entry that cannot be
+/// read is logged and left out, and the rest is taken. Entries other than
+/// Certs, CRLs and OCSPs are not carried.
+PdfDssRefs existingDssRefs(const PdfParser& parser, const PdfValue& catalog);
+
 /// @brief Build the bytes of a Document Security Store dictionary object plus
 ///        its referenced indirect-object streams (one per cert/CRL/OCSP),
 ///        ready to be appended to a PDF incremental update.
@@ -40,21 +59,17 @@ struct PdfDssMaterial
 /// The caller is responsible for stitching the xref table, trailer and
 /// @c startxref marker; this function emits only the indirect objects.
 ///
-/// The VRI sub-dictionary is keyed by the lowercase-hex SHA-1 of the signed
-/// /Contents bytes per ISO 32000-2 §12.8.4.3. Its /Cert /CRL /OCSP arrays
-/// re-use the same top-level indirect references (no duplicate streams).
+/// There is no VRI dictionary: ETSI EN 319 142-1 clause 6.3 says a baseline
+/// signature should not use it.
 ///
 /// @param material        validation data to embed
-/// @param firstObjNum     first available PDF object number
-/// @param sigContentsHex  lowercase-hex SHA-1 of the signed /Contents bytes,
-///                        emitted verbatim as the VRI sub-dictionary name per
-///                        ISO 32000-2 §12.8.4.3; the caller is responsible for
-///                        the SHA-1 hash and the lowercase-hex encoding
-/// @param[out] dssObjNum  object number of the top-level DSS dictionary
+/// @param existing        references the new dictionary lists first
+/// @param firstObjNum     first available PDF object number, of the DSS
+///                        dictionary
 /// @return concatenated indirect-object bytes (DSS + each stream); empty when
 ///         @p material has no certs, no CRLs and no OCSP responses, in which
-///         case the caller should omit the /DSS catalog entry entirely.
-std::vector<std::uint8_t> buildDssBlock(const PdfDssMaterial& material, std::size_t firstObjNum,
-                                        const std::string& sigContentsHex, std::size_t& dssObjNum);
+///         case the caller should leave the catalog's /DSS entry as it is.
+std::vector<std::uint8_t> buildDssBlock(const PdfDssMaterial& material, const PdfDssRefs& existing,
+                                        std::size_t firstObjNum);
 
 } // namespace libresign

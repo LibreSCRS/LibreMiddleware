@@ -51,20 +51,27 @@ enum class SignFailureKind : std::uint8_t {
     ///        problems such as a missing TSA URL). Append-only. @since 5.0
     InvalidDocument,
     /// @brief A long-term (B-LT/B-LTA) signature was requested but the
-    ///        signer's certificate chain has no PROVEN terminal — no Trusted
-    ///        List anchor completed it and the card-provided chain does not
-    ///        end in a verified self-signed root — so revocation evidence for
-    ///        the tail cannot be signature-verified at all. Distinct from
+    ///        signer's certificate chain has no PROVEN terminal — the Trusted
+    ///        Lists that could be loaded do not name its issuer, or there are
+    ///        none and the card-provided chain does not end in a verified
+    ///        self-signed root — so revocation evidence for the tail cannot be
+    ///        signature-verified at all. Distinct from
     ///        @ref RevocationFetchFailed (evidence endpoints failed for a
-    ///        cert WITH a known issuer): the user-actionable fix is to
-    ///        configure a Trusted List or use a card that provides its full
-    ///        chain, not to retry the fetch. @since 5.0
+    ///        cert WITH a known issuer): the user-actionable fix is the Trusted
+    ///        List that names the issuer, configured and reachable, or a card
+    ///        that provides its full chain. @since 5.0
     CertificateChainIncomplete,
     /// @brief The card refused the PIN and reports it blocked: no try is
     ///        left. Distinct from @ref PinFailed (a wrong PIN with tries left)
     ///        because the user cannot fix it by typing again. Append-only.
     ///        @since 5.0
-    PinBlocked
+    PinBlocked,
+    /// @brief The same as @ref RevocationFetchFailed for a certificate of the
+    ///        time-stamping service: it is revoked, or nothing could be
+    ///        obtained for it. A kind of its own because the way out is
+    ///        another service or a B-T signature, not another certificate.
+    ///        Append-only. @since 5.0
+    TsaRevocationFetchFailed
 };
 
 /// @brief Provenance of a certificate chain handed to the revocation gate:

@@ -31,7 +31,8 @@ namespace LibreSCRS::Signing {
 /// Construct via one of the named factories (@ref okWithBytes, @ref invalidRequest,
 /// @ref trustStoreUnavailableDiagnosticOnly, @ref userCancelled,
 /// @ref pinVerificationFailed, @ref cardBlocked, @ref tsaUnreachable,
-/// @ref signingEngineError, @ref invalidDocument) to guarantee
+/// @ref signingEngineError, @ref invalidDocument, @ref certificateChainIncomplete,
+/// @ref revocationUnavailable, @ref tsaRevocationUnavailable) to guarantee
 /// @ref status is set at construction. The type is intentionally not
 /// default-constructible: a security-sensitive "undefined outcome" default is
 /// not permitted.
@@ -73,6 +74,21 @@ struct SigningResult
         ///        @ref SigningEngineError (unclassified engine fault). The user
         ///        fixes the input file. Append-only. @since 5.0
         InvalidDocument,
+        /// @brief A B-LT or B-LTA signature was asked for and the signer's
+        ///        certificate chain could not be completed: its issuer is in no
+        ///        Trusted List that could be loaded, and the card does not
+        ///        carry the chain. Append-only. @since 5.0
+        CertificateChainIncomplete,
+        /// @brief A B-LT or B-LTA signature was asked for and a certificate of
+        ///        the signer's chain is revoked, or its status could not be
+        ///        obtained; @ref diagnosticDetail tells how many are not
+        ///        covered. Append-only. @since 5.0
+        RevocationUnavailable,
+        /// @brief The same for a certificate of the time-stamping service.
+        ///        Another service or level B-T is the way out. The signer's key
+        ///        has been used by then; @ref diagnosticDetail names the
+        ///        certificate and the reason. Append-only. @since 5.0
+        TsaRevocationUnavailable,
     };
 
     /// @brief Outcome classification. Always set by a factory.
@@ -210,6 +226,41 @@ struct SigningResult
     invalidDocument(LocalizedText userMessage, std::optional<std::string> diagnosticDetail = std::nullopt) noexcept
     {
         return SigningResult{Status::InvalidDocument, std::move(userMessage), std::move(diagnosticDetail)};
+    }
+
+    /// @brief The signer's certificate chain could not be completed.
+    /// @param userMessage Translator-friendly user-facing message.
+    /// @param diagnosticDetail Optional dev-facing diagnostic string for logs.
+    /// @since 5.0
+    [[nodiscard]] static SigningResult
+    certificateChainIncomplete(LocalizedText userMessage,
+                               std::optional<std::string> diagnosticDetail = std::nullopt) noexcept
+    {
+        return SigningResult{Status::CertificateChainIncomplete, std::move(userMessage), std::move(diagnosticDetail)};
+    }
+
+    /// @brief A certificate of the signer's chain is revoked, or its status
+    ///        could not be obtained.
+    /// @param userMessage Translator-friendly user-facing message.
+    /// @param diagnosticDetail Optional dev-facing diagnostic string for logs.
+    /// @since 5.0
+    [[nodiscard]] static SigningResult
+    revocationUnavailable(LocalizedText userMessage,
+                          std::optional<std::string> diagnosticDetail = std::nullopt) noexcept
+    {
+        return SigningResult{Status::RevocationUnavailable, std::move(userMessage), std::move(diagnosticDetail)};
+    }
+
+    /// @brief A certificate of the time-stamping service is revoked, or its
+    ///        status could not be obtained.
+    /// @param userMessage Translator-friendly user-facing message.
+    /// @param diagnosticDetail Optional dev-facing diagnostic string for logs.
+    /// @since 5.0
+    [[nodiscard]] static SigningResult
+    tsaRevocationUnavailable(LocalizedText userMessage,
+                             std::optional<std::string> diagnosticDetail = std::nullopt) noexcept
+    {
+        return SigningResult{Status::TsaRevocationUnavailable, std::move(userMessage), std::move(diagnosticDetail)};
     }
 
     /// @brief Default construction is deleted — use a named factory. Security-

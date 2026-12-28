@@ -62,8 +62,10 @@ protected:
     void SetUp() override
     {
         jarPath = getJarPath();
-        if (!fs::exists(jarPath))
+        if (!fs::exists(jarPath)) {
+            ASSERT_FALSE(libresign::test::dssOracleIsMandatory()) << "DSS JAR not found: " << jarPath;
             GTEST_SKIP() << "DSS JAR not found: " << jarPath;
+        }
         // Java availability is checked by DSSServiceManager::ensureRunning()
 
         libresign::DSSServiceManager::Config cfg;
@@ -72,8 +74,10 @@ protected:
         manager = std::make_unique<libresign::DSSServiceManager>(cfg);
 
         auto result = manager->ensureRunning();
-        if (!result)
+        if (!result) {
+            ASSERT_FALSE(result.stale || libresign::test::dssOracleIsMandatory()) << result.error;
             GTEST_SKIP() << result.error;
+        }
     }
 
     void TearDown() override

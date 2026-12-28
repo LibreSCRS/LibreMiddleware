@@ -2,8 +2,12 @@
 // SPDX-FileCopyrightText: 2026 hirashix0
 
 #include "native/pdf_dss.h"
+#include "native/pdf_form.h"
+
+#include <LibreSCRS/Logging.h>
 
 #include <format>
+#include <set>
 #include <sstream>
 #include <string_view>
 
@@ -28,26 +32,63 @@ void appendStreamObj(std::vector<std::uint8_t>& out, std::size_t objNum, const s
     appendCStr(out, "\nendstream\nendobj\n");
 }
 
+/// The references in @p name of @p store that can be read. What cannot is
+/// logged.
+std::vector<PdfRef> streamRefs(const PdfParser& parser, const PdfValue& store, const char* name)
+{
+    std::vector<PdfRef> refs;
+    std::set<int> seen;
+    std::size_t unreadable = 0;
+    for (const auto& element :
+         existingArray(parser, store.get(name), std::format("/{} of the document's security store", name))) {
+        if (element.type() != PdfValueType::Ref) {
+            ++unreadable;
+            continue;
+        }
+        const auto ref = element.asRef();
+        if (!seen.insert(ref.objNum).second)
+            continue;
+        if (parser.resolve(element).type() == PdfValueType::Dict)
+            refs.push_back(ref);
+        else
+            ++unreadable;
+    }
+    if (unreadable > 0)
+        LibreSCRS::log::warnf("{} {} in /{} of the document's security store cannot be read and {} not carried over",
+                              unreadable, unreadable == 1 ? "entry" : "entries", name, unreadable == 1 ? "is" : "are");
+    return refs;
+}
+
 } // namespace
 
-std::vector<std::uint8_t> buildDssBlock(const PdfDssMaterial& material, std::size_t firstObjNum,
-                                        const std::string& sigContentsHex, std::size_t& dssObjNum)
+PdfDssRefs existingDssRefs(const PdfParser& parser, const PdfValue& catalog)
+{
+    const auto entry = catalog.get("DSS");
+    if (entry.type() == PdfValueType::Null)
+        return {};
+    const auto store = parser.resolve(entry);
+    if (store.type() != PdfValueType::Dict) {
+        LibreSCRS::log::warn("The document's security store cannot be read; its evidence is not carried over");
+        return {};
+    }
+    return {streamRefs(parser, store, "Certs"), streamRefs(parser, store, "CRLs"), streamRefs(parser, store, "OCSPs")};
+}
+
+std::vector<std::uint8_t> buildDssBlock(const PdfDssMaterial& material, const PdfDssRefs& existing,
+                                        std::size_t firstObjNum)
 {
     // Empty-material short-circuit: with no certs, CRLs or OCSP responses
     // the DSS dictionary would carry no validation data at all. Returning
     // an empty buffer lets the caller skip both the appended bytes and the
     // /DSS catalog entry, which is the cleanest "no LT data" outcome.
-    if (material.certs.empty() && material.crls.empty() && material.ocspResponses.empty()) {
-        dssObjNum = firstObjNum;
+    if (material.certs.empty() && material.crls.empty() && material.ocspResponses.empty())
         return {};
-    }
 
     // Contiguous object-number range:
     //   firstObjNum                     -> DSS dictionary
     //   certBase ... certBase+N-1       -> cert streams
     //   crlBase  ... crlBase+M-1        -> CRL  streams
     //   ocspBase ... ocspBase+K-1       -> OCSP streams
-    dssObjNum = firstObjNum;
     const std::size_t certBase = firstObjNum + 1;
     const std::size_t crlBase = certBase + material.certs.size();
     const std::size_t ocspBase = crlBase + material.crls.size();
@@ -68,37 +109,22 @@ std::vector<std::uint8_t> buildDssBlock(const PdfDssMaterial& material, std::siz
 
     // The DSS dictionary itself.
     std::ostringstream dss;
-    dss << dssObjNum << " 0 obj\n<<\n  /Type /DSS\n";
+    dss << firstObjNum << " 0 obj\n<<\n  /Type /DSS\n";
 
-    auto emitArray = [&](const char* name, std::size_t base, std::size_t count) {
-        if (count == 0)
+    auto emitArray = [&dss](const char* name, const std::vector<PdfRef>& carried, std::size_t base, std::size_t count) {
+        if (carried.empty() && count == 0)
             return;
         dss << "  /" << name << " [";
+        for (const auto& ref : carried)
+            dss << ref.objNum << " " << ref.genNum << " R ";
         for (std::size_t i = 0; i < count; ++i)
             dss << (base + i) << " 0 R ";
         dss << "]\n";
     };
-    emitArray("Certs", certBase, material.certs.size());
-    emitArray("CRLs", crlBase, material.crls.size());
-    emitArray("OCSPs", ocspBase, material.ocspResponses.size());
-
-    // VRI sub-dictionary keyed by lowercase-hex SHA-1 of the signed
-    // /Contents bytes. The inner /Cert /CRL /OCSP arrays re-use the same
-    // indirect references as the top-level Certs/CRLs/OCSPs entries — VRI
-    // is an index into already-embedded material, not a second copy.
-    dss << "  /VRI << /" << sigContentsHex << " <<\n";
-    auto emitVriArray = [&](const char* name, std::size_t base, std::size_t count) {
-        if (count == 0)
-            return;
-        dss << "    /" << name << " [";
-        for (std::size_t i = 0; i < count; ++i)
-            dss << (base + i) << " 0 R ";
-        dss << "]\n";
-    };
-    emitVriArray("Cert", certBase, material.certs.size());
-    emitVriArray("CRL", crlBase, material.crls.size());
-    emitVriArray("OCSP", ocspBase, material.ocspResponses.size());
-    dss << "  >> >>\n>>\nendobj\n";
+    emitArray("Certs", existing.certs, certBase, material.certs.size());
+    emitArray("CRLs", existing.crls, crlBase, material.crls.size());
+    emitArray("OCSPs", existing.ocspResponses, ocspBase, material.ocspResponses.size());
+    dss << ">>\nendobj\n";
 
     appendCStr(out, dss.str());
 

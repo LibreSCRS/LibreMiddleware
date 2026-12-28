@@ -41,7 +41,9 @@ public:
 
     /// @throws std::runtime_error when the listener or the signing identity
     ///         cannot be created.
-    explicit MockTsaServer(Authority authority = Authority::Anchored);
+    /// With @p secondUnit every other token is signed by a second unit of the
+    /// anchored authority: of a B-LTA signature, the archive time-stamp.
+    explicit MockTsaServer(Authority authority = Authority::Anchored, bool secondUnit = false);
     ~MockTsaServer();
 
     MockTsaServer(const MockTsaServer&) = delete;
@@ -65,6 +67,9 @@ public:
     /// DER of the anchored authority's own certificate, for a test that
     /// trusts it as it is, the way a Trusted List can name the unit itself.
     [[nodiscard]] static std::vector<std::uint8_t> anchoredCertificate();
+
+    /// DER of the second unit's certificate, by the same issuer.
+    [[nodiscard]] static std::vector<std::uint8_t> secondUnitCertificate();
 
 private:
     struct Impl;

@@ -558,6 +558,14 @@ Notable user-visible changes per release. Format follows
   existing enums — `ChannelActivationError::PaceDowngradeDetected`,
   `PINResultOutcome::KeyActivationFailed` and `SignMechanism::RSA_SHA256`,
   `RSA_SHA1`, `RSA_SHA384` and `RSA_SHA512`.
+- **A refused B-LT or B-LTA signature says why.** Every such refusal was
+  `SigningResult::Status::SigningEngineError`. Three statuses are appended, each
+  with a named factory: `CertificateChainIncomplete` (the signer's issuer is in
+  no Trusted List that could be loaded), `RevocationUnavailable` (a certificate
+  of the signer's chain is revoked, or its status could not be obtained) and
+  `TsaRevocationUnavailable` (the same for the time-stamping service, with
+  `Auth::ErrorKeys::tsaRevocationFetchFailed` as its message). A `switch` over
+  the statuses needs the three cases.
 
 ### Changed
 
@@ -1049,6 +1057,59 @@ Notable user-visible changes per release. Format follows
   2026-12-21 with a new certificate, the list no longer verified, and B-LT and
   B-LTA signing failed for want of the issuing CA. Every list signer the
   ministry publishes is now accepted, not one.
+- **B-LT and B-LTA signatures reach their level, or are not made.** The European
+  Commission's DSS validator graded every one of them B-T.
+  - All formats: the evidence covers the time-stamping service as well as the
+    signer. **When a certificate of the service is revoked, or its status cannot
+    be obtained, B-LT and B-LTA signing now fails** and there is no signature,
+    where it used to succeed with a lower level than asked for. This holds for
+    the archive time-stamp too. The status is `TsaRevocationUnavailable`; its
+    diagnostic detail names the certificate and gives the reason. Use another
+    service, or B-T. The signer's key has been used by then, because the
+    service's certificate is known only from its answer. A certificate that a
+    Trusted List names as the service itself, and whose issuer is not known,
+    needs no evidence.
+  - All formats: a CRL that covers both the signer and the authority is
+    downloaded once and written once.
+  - CAdES and ASiC-E: the CRLs and OCSP responses are in `SignedData.crls`,
+    where a baseline signature must have them, not in the `revocation-values`
+    attribute, which one may not have. A CRL over 16 MB no longer fails.
+  - CAdES and ASiC-E B-LTA: the archive time-stamp is an
+    `archive-time-stamp-v3` over the imprint ETSI EN 319 122-1 defines, with
+    its hash index inside the token. No validator could match the previous one.
+  - JAdES: `rVals` holds its values as objects, as the schema asks; the
+    members of `etsiU` are base64url strings; the B-LTA imprint is the one
+    ETSI TS 119 182-1 defines.
+  - JAdES: a signature can be added to a document of up to 128 MiB (was 64),
+    which leaves room for two earlier ones with a 30 MB CRL each. One with more
+    than 10,000 JSON values, or nested deeper than 64 levels, is refused.
+  - XAdES: `ArchiveTimeStamp` is in the XAdES 1.4.1 namespace, the one that
+    defines it.
+  - PAdES: a second signature keeps the evidence of the first in the document's
+    security store, where it used to replace it. The store has no `VRI`
+    dictionary, which a baseline signature should not use.
+
+  Signatures made before keep the level they had: sign again where B-LT or
+  B-LTA is required.
+- **A PDF is signed as its last revision has it.** An object that another
+  program had moved into an object stream, or deleted, was read from the
+  revision before, so signing could bring back an old page or catalog and drop
+  evidence added to the document's security store. A document whose hybrid
+  cross-reference section is damaged is refused.
+- **Signing a PDF keeps the form, the fields and the annotations it has.** In a
+  document whose `/AcroForm` or its `/Fields` is an object of its own, as many
+  programs write it, the new form had only our field: the document's other
+  fields were lost from it and validators no longer found the earlier
+  signatures. All fields and the other entries of the form are kept now. What
+  cannot be read as a form, or as an array of fields or annotations, is left out
+  and named in the log, and the document is signed; a single field that cannot
+  be read is kept.
+  - The new field takes a name that no other field has.
+  - Text that is not ASCII, and names with escaped characters, are copied
+    unchanged into the new revision; they were damaged.
+  - A page that inherits its size keeps it; it was given US Letter.
+  - A page whose object number has been used before keeps its generation number;
+    without it, a reader that checks the number would not find the page.
 - **A certificate revocation list that has moved, or is large, is fetched.** The
   Serbian ID card authority redirects the CRL address its certificates name, and
   the list is 30 MB; the redirect was not followed and the time limit was 10 s,
@@ -1062,8 +1123,6 @@ Notable user-visible changes per release. Format follows
   signature is 64 KB instead of 2 MB or 4 MB.
 - **A certificate OCSP calls revoked is refused for long-term signing** also
   when the CRL does not list it yet.
-- **A CAdES long-term signature carries its OCSP evidence in the standard form.**
-  The whole OCSP response was written where the basic response belongs.
 - **An XML signature with a large CRL takes a second signer.** The document was
   refused as malformed, because the CRL is longer than the text node the parser
   allows by default.

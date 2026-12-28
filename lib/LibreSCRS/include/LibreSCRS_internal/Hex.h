@@ -29,8 +29,7 @@ namespace LibreSCRS::Internal {
 /// @brief Uppercase hex digit table — `kHexUpper[i]` is the ASCII character for
 ///        the nibble value @p i (0..15).
 inline constexpr std::string_view kHexUpper = "0123456789ABCDEF";
-/// @brief The lowercase table, for the renderings a specification spells that
-///        way (PDF DSS/VRI keys, ISO 32000-2 §12.8.4.3).
+/// @brief The lowercase table.
 inline constexpr std::string_view kHexLower = "0123456789abcdef";
 
 /// @brief Hex-encode a byte span. Uppercase unless @p lowercase says otherwise.

@@ -47,6 +47,7 @@ using ::libresign::XmlDocPtr;
 
 constexpr const char* kNsDs = "http://www.w3.org/2000/09/xmldsig#";
 constexpr const char* kNsXades = "http://uri.etsi.org/01903/v1.3.2#";
+constexpr const char* kNsXades141 = "http://uri.etsi.org/01903/v1.4.1#";
 // ETSI EN 319 162-1 (ASiC) namespace used by EN 319 132-1 §A.5 as the
 // multi-signature container wrapping ds:Signature siblings when the prior
 // signed payload is detached (i.e. there is no host XML document to anchor
@@ -354,6 +355,32 @@ xmlNodePtr ensureUnsignedSignatureProperties(xmlNodePtr unsignedProps, xmlNsPtr 
             return child;
     }
     return xmlNewChild(unsignedProps, nsXades, BAD_CAST "UnsignedSignatureProperties", nullptr);
+}
+
+// Add @p name of the XAdES v1.4.1 namespace, declared on the element itself.
+xmlNodePtr addXades141Child(xmlNodePtr parent, const char* name)
+{
+    xmlNodePtr child = xmlNewChild(parent, nullptr, BAD_CAST name, nullptr);
+    xmlSetNs(child, xmlNewNs(child, BAD_CAST kNsXades141, BAD_CAST "xadesv141"));
+    return child;
+}
+
+// Add <xades:RevocationValues> with @p revData; nothing when it is empty.
+void addRevocationValues(xmlNodePtr parent, xmlNsPtr nsXades, const RevocationData& revData)
+{
+    if (revData.crls.empty() && revData.ocspResponses.empty())
+        return;
+    xmlNodePtr values = xmlNewChild(parent, nsXades, BAD_CAST "RevocationValues", nullptr);
+    if (!revData.crls.empty()) {
+        xmlNodePtr crls = xmlNewChild(values, nsXades, BAD_CAST "CRLValues", nullptr);
+        for (const auto& crl : revData.crls)
+            addChildWithText(crls, nsXades, "EncapsulatedCRLValue", base64Encode(crl));
+    }
+    if (!revData.ocspResponses.empty()) {
+        xmlNodePtr ocsps = xmlNewChild(values, nsXades, BAD_CAST "OCSPValues", nullptr);
+        for (const auto& ocsp : revData.ocspResponses)
+            addChildWithText(ocsps, nsXades, "EncapsulatedOCSPValue", base64Encode(ocsp));
+    }
 }
 
 // Forward declaration — definition follows after serializeDoc() since
@@ -923,6 +950,9 @@ SigningResult XAdESModule::signWithSuffix(const std::vector<uint8_t>& data, cons
         xmlNodeSetContent(ctx.signatureValueNode, BAD_CAST sigValueB64.c_str());
 
         // 10. B-T: add SignatureTimeStamp
+        std::vector<std::vector<uint8_t>> stampChain;
+        std::vector<uint8_t> stampToken;
+        RevocationClient client(tsa);
         if (level >= SignatureLevel::B_T) {
             if (tsa.url.empty())
                 return makeFailure(SignFailureKind::InvalidInput, "TSA URL is required for B-T level or above");
@@ -953,36 +983,35 @@ SigningResult XAdESModule::signWithSuffix(const std::vector<uint8_t>& data, cons
             xmlSetProp(tstC14n, BAD_CAST "Algorithm", BAD_CAST "http://www.w3.org/2001/10/xml-exc-c14n#");
             // <xades:EncapsulatedTimeStamp>
             addChildWithText(sigTimeStamp, nsXades, "EncapsulatedTimeStamp", base64Encode(tsaResult.token));
+            stampChain = std::move(tsaResult.signerChain);
+            stampToken = std::move(tsaResult.token);
         }
 
         // 11. B-LT: add revocation data
         if (level >= SignatureLevel::B_LT) {
-            auto revData = collectRevocationData(key, tsa);
+            const auto revData = collectRevocationData(key, client);
             if (auto failure = revocationFailClosed(revData))
                 return *failure;
 
-            if (!revData.crls.empty() || !revData.ocspResponses.empty()) {
-                xmlNsPtr nsXades = xmlSearchNsByHref(ctx.doc.get(), ctx.signatureNode, BAD_CAST kNsXades);
-                xmlNodePtr unsignedProps = ensureUnsignedProperties(ctx.signatureNode, nsXades);
-                xmlNodePtr unsignedSigProps = ensureUnsignedSignatureProperties(unsignedProps, nsXades);
+            xmlNsPtr nsXades = xmlSearchNsByHref(ctx.doc.get(), ctx.signatureNode, BAD_CAST kNsXades);
+            xmlNodePtr unsignedProps = ensureUnsignedProperties(ctx.signatureNode, nsXades);
+            xmlNodePtr unsignedSigProps = ensureUnsignedSignatureProperties(unsignedProps, nsXades);
 
-                // <xades:RevocationValues>
-                xmlNodePtr revValues = xmlNewChild(unsignedSigProps, nsXades, BAD_CAST "RevocationValues", nullptr);
-
-                if (!revData.crls.empty()) {
-                    xmlNodePtr crlValues = xmlNewChild(revValues, nsXades, BAD_CAST "CRLValues", nullptr);
-                    for (const auto& crl : revData.crls) {
-                        addChildWithText(crlValues, nsXades, "EncapsulatedCRLValue", base64Encode(crl));
-                    }
+            // What the time-stamp needs beyond the signature's own evidence has
+            // its own element, immediately after the time-stamp (ETSI EN
+            // 319 132-1 clause 5.5.1.2).
+            const auto stampRevData = collectTimestampRevocationData(stampChain, revData, client);
+            const auto stampCerts = timestampCertificatesToAdd(stampChain, stampToken, chainDer);
+            if (!stampCerts.empty() || !stampRevData.crls.empty() || !stampRevData.ocspResponses.empty()) {
+                xmlNodePtr stampData = addXades141Child(unsignedSigProps, "TimeStampValidationData");
+                if (!stampCerts.empty()) {
+                    xmlNodePtr certs = xmlNewChild(stampData, nsXades, BAD_CAST "CertificateValues", nullptr);
+                    for (const auto& cert : stampCerts)
+                        addChildWithText(certs, nsXades, "EncapsulatedX509Certificate", base64Encode(cert));
                 }
-
-                if (!revData.ocspResponses.empty()) {
-                    xmlNodePtr ocspValues = xmlNewChild(revValues, nsXades, BAD_CAST "OCSPValues", nullptr);
-                    for (const auto& ocsp : revData.ocspResponses) {
-                        addChildWithText(ocspValues, nsXades, "EncapsulatedOCSPValue", base64Encode(ocsp));
-                    }
-                }
+                addRevocationValues(stampData, nsXades, stampRevData);
             }
+            addRevocationValues(unsignedSigProps, nsXades, revData);
         }
 
         // 12. B-LTA: add archive timestamp per ETSI EN 319 132-1 §5.5.2.2
@@ -1099,9 +1128,10 @@ SigningResult XAdESModule::signWithSuffix(const std::vector<uint8_t>& data, cons
             if (!tsaResult.success)
                 return makeFailure(SignFailureKind::TsaUnreachable,
                                    "Archive TSA timestamp failed: " + tsaResult.errorMessage);
+            requireArchiveTimestampRevocation(tsaResult.signerChain, stampChain, client);
 
-            // <xades:ArchiveTimeStamp>
-            xmlNodePtr archTst = xmlNewChild(unsignedSigProps, nsXades, BAD_CAST "ArchiveTimeStamp", nullptr);
+            // <xadesv141:ArchiveTimeStamp>
+            xmlNodePtr archTst = addXades141Child(unsignedSigProps, "ArchiveTimeStamp");
             xmlNodePtr archC14n = xmlNewChild(archTst, nsDs, BAD_CAST "CanonicalizationMethod", nullptr);
             xmlSetProp(archC14n, BAD_CAST "Algorithm", BAD_CAST "http://www.w3.org/2001/10/xml-exc-c14n#");
             addChildWithText(archTst, nsXades, "EncapsulatedTimeStamp", base64Encode(tsaResult.token));

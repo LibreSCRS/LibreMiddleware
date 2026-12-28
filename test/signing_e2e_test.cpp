@@ -12,7 +12,11 @@
 #include "card_signing_key.h"
 #include "signing_keys.h"
 
+#include "native/fetch_and_verify_tl.h"
 #include "native/native_signing_service.h"
+#include "native/native_utils.h"
+#include "native/revocation_client.h"
+#include "trust/TrustedListProvider.h"
 #include "signing_test_support/mock_tsa_server.h"
 
 #ifdef LIBRESIGN_HAS_DSS
@@ -24,10 +28,15 @@
 #include <openssl/cms.h>
 #include <openssl/x509.h>
 
+#include <LibreSCRS_internal/Crypto/OpenSslPtr.h>
+#include <LibreSCRS_internal/Crypto/OpenSslPtrCms.h>
+
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string_view>
+#include <thread>
 
 namespace fs = std::filesystem;
 using namespace libresign;
@@ -41,6 +50,121 @@ std::vector<uint8_t> buildTestPayload()
 {
     constexpr std::string_view text = "Hello LibreSCRS multi-sign test payload";
     return std::vector<uint8_t>(text.begin(), text.end());
+}
+
+/// The Serbian Trusted List, which names the issuers of the cards under test.
+/// Deferred: it is fetched for a level that needs it, not for every signature.
+TrustConfig nationalTrustedList()
+{
+    TrustConfig config;
+    TrustedListEntry entry;
+    entry.url = "https://www.mit.gov.rs/TrustedList/TSL-RS.xml";
+    entry.isLotl = false;
+    entry.eager = false;
+    config.trustedLists.push_back(entry);
+    config.cacheDirectory = (fs::temp_directory_path() / "librescrs-hw-tl").string();
+    return config;
+}
+
+/// Whether the responder or, without its answer, the CRL calls @p chain[at]
+/// revoked. Silence is not revocation.
+bool isRevoked(const std::vector<X509*>& chain, std::size_t at)
+{
+    RevocationClient client;
+    for (const auto& url : RevocationClient::extractOcspUrls(chain[at])) {
+        bool revoked = false;
+        if (!client.fetchOcsp(chain[at], chain[at + 1], chain, url, 10, true, &revoked).empty())
+            return false;
+        if (revoked)
+            return true;
+    }
+    for (const auto& url : RevocationClient::extractCrlUrls(chain[at])) {
+        bool revoked = false;
+        if (!client.fetchCrl(url, chain[at], chain[at + 1], 30, &revoked).empty())
+            return false;
+        if (revoked)
+            return true;
+    }
+    return false;
+}
+
+/// What is to become of a long-term signature with a certificate.
+enum class LongTerm {
+    Reached,
+    IssuerNotListed, ///< no list names the issuer
+    Revoked,
+    SelfSigned, ///< and no list is configured: nothing proves the chain
+};
+
+/// What to expect with the certificate of @p key, printed with the reason.
+/// Worked out here, apart from the service under test, once for the one card a
+/// run has. A list that cannot be fetched fails the test: a refusal would then
+/// prove nothing.
+LongTerm expectedOfCertificate(SigningKey& key)
+{
+    static std::string listError;
+    static const LongTerm expected = [&key] {
+        const auto config = nationalTrustedList();
+        FetchOptions options;
+        options.cacheDirectory = config.cacheDirectory;
+        std::vector<std::vector<uint8_t>> anchors;
+        const auto loaded = fetchTrustedListTree(
+            config.trustedLists[0], options,
+            [&anchors](const std::string&, const TrustedListInfo& info) {
+                for (const auto& anchor : extractAnchorsFromTrustedList(info))
+                    anchors.push_back(anchor.certificateDer);
+            },
+            [](const std::string&, const std::string&) {});
+        if (!loaded) {
+            listError = loaded.error;
+            return LongTerm::IssuerNotListed;
+        }
+
+        std::vector<LibreSCRS::Internal::Crypto::X509Ptr> owned;
+        std::vector<X509*> chain;
+        for (const auto& der : native_utils::buildOrderedChain(key.certificateChain(), anchors))
+            chain.push_back(owned.emplace_back(native_utils::parseCert(der)).get());
+        if (chain.empty()) {
+            std::fprintf(stderr, "[HW] long-term levels are to be refused: no Trusted List names the issuer\n");
+            return LongTerm::IssuerNotListed;
+        }
+        for (std::size_t i = 0; i + 1 < chain.size(); ++i) {
+            if (isRevoked(chain, i)) {
+                std::fprintf(stderr,
+                             "[HW] long-term levels are to be refused: certificate %zu of the chain is "
+                             "revoked\n",
+                             i);
+                return LongTerm::Revoked;
+            }
+        }
+        std::fprintf(stderr, "[HW] long-term levels are to be reached\n");
+        return LongTerm::Reached;
+    }();
+    EXPECT_TRUE(listError.empty()) << "the Trusted List could not be loaded: " << listError;
+    return expected;
+}
+
+/// @p result is the refusal @p expected calls for, not a failure of another
+/// kind.
+void expectRefusal(LongTerm expected, const SigningResult& result)
+{
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.signedDocument.empty());
+    switch (expected) {
+    case LongTerm::IssuerNotListed:
+        EXPECT_EQ(result.failureKind, SignFailureKind::CertificateChainIncomplete);
+        EXPECT_NE(result.errorMessage.find("issuing CA was not found"), std::string::npos) << result.errorMessage;
+        return;
+    case LongTerm::Revoked:
+        EXPECT_EQ(result.failureKind, SignFailureKind::RevocationFetchFailed) << result.errorMessage;
+        return;
+    case LongTerm::SelfSigned:
+        EXPECT_EQ(result.failureKind, SignFailureKind::CertificateChainIncomplete) << result.errorMessage;
+        return;
+    case LongTerm::Reached:
+        ADD_FAILURE() << "this certificate is not to be refused";
+        return;
+    }
 }
 } // namespace
 
@@ -62,12 +186,6 @@ struct BackendInfo
     /// needs nothing at all.
     enum class KeySource { Card, InMemory };
     KeySource keySource = KeySource::Card;
-
-    /// Whether a long-term level can actually succeed with this key. The
-    /// in-memory signer is self-signed by design — its chain has no proven
-    /// terminal — so B-LT and B-LTA must be refused there, and claiming they
-    /// pass would be the false green this instantiation exists to remove.
-    bool longTermReachable = true;
 };
 
 std::ostream& operator<<(std::ostream& os, const BackendInfo& info)
@@ -127,6 +245,7 @@ protected:
         key = openCardSigningKey(config, skipReason);
         if (!key)
             GTEST_SKIP() << skipReason;
+        ASSERT_TRUE(service->configure(nationalTrustedList()));
     }
 
     /// Timestamp endpoint for this parameterisation, and the anchor its
@@ -143,17 +262,21 @@ protected:
         return cfg;
     }
 
-    /// Can a long-term level succeed with this parameterisation's key?
-    bool longTermReachable() const
+    /// What a long-term level is to come to with this key.
+    LongTerm expectedLongTerm() const
     {
-        return GetParam().longTermReachable;
+        return GetParam().keySource == BackendInfo::KeySource::Card ? expectedOfCertificate(*key)
+                                                                    : LongTerm::SelfSigned;
     }
 
-    /// With a key whose signer is self-signed the chain has no proven
-    /// terminal, so a long-term level must be refused, fail-closed.
-    static void ExpectLongTermRefusal(const SigningResult& r)
+    bool longTermReachable() const
     {
-        EXPECT_FALSE(r.success) << "a long-term level must not succeed on a self-signed software signer";
+        return expectedLongTerm() == LongTerm::Reached;
+    }
+
+    void ExpectLongTermRefusal(const SigningResult& r) const
+    {
+        expectRefusal(expectedLongTerm(), r);
     }
 
     SigningResult signDocument(const std::vector<uint8_t>& data, const std::string& fileName, SignatureFormat format,
@@ -196,9 +319,7 @@ protected:
 
 // HW + Trusted-List: a native CAdES B-LT sign on a real card must complete the
 // signer chain from the Serbian TL and embed the issuing CA in the CMS (cards
-// carry only the leaf). Reads PIN/reader from env; skips when absent or when
-// the TL can't load. Fail-closed outcomes (issuer not in TL, leaf revocation
-// unreachable) are correct and skip rather than fail.
+// carry only the leaf). Reads PIN/reader from env; skips when absent.
 TEST(SigningHwNativeBLT, CAdESEmbedsTrustedListChain)
 {
     SKIP_IF_PIN_FAILED();
@@ -213,17 +334,7 @@ TEST(SigningHwNativeBLT, CAdESEmbedsTrustedListChain)
 
     auto svc = std::make_unique<NativeSigningService>();
 
-    TrustConfig tl;
-    TrustedListEntry entry;
-    entry.url = "https://www.mit.gov.rs/TrustedList/TSL-RS.xml";
-    entry.isLotl = false;
-    entry.eager = true;
-    tl.trustedLists.push_back(entry);
-    tl.cacheDirectory = (fs::temp_directory_path() / "librescrs-hw-blt").string();
-    tl.crlEnabled = true;
-    tl.ocspEnabled = true;
-    if (!svc->configure(tl))
-        GTEST_SKIP() << "Serbian Trusted List could not be loaded (offline?)";
+    ASSERT_TRUE(svc->configure(nationalTrustedList()));
 
     const std::string content = "CAdES B-LT Trusted-List chain-completion HW test";
     SigningRequest req;
@@ -236,8 +347,11 @@ TEST(SigningHwNativeBLT, CAdESEmbedsTrustedListChain)
 
     auto result = svc->sign(req, *key);
     checkPinFailure(result);
-    if (!result.success)
-        GTEST_SKIP() << "B-LT not produced (fail-closed / network): " << result.errorMessage;
+    if (const auto expected = expectedOfCertificate(*key); expected != LongTerm::Reached) {
+        expectRefusal(expected, result);
+        return;
+    }
+    ASSERT_TRUE(result.success) << result.errorMessage;
     ASSERT_FALSE(result.signedDocument.empty());
 
     // The completed chain must now be embedded: at least the leaf + issuing CA.
@@ -389,17 +503,7 @@ TEST_P(SigningE2ETest, PAdES_BLT_HasDSSDictionary)
     ASSERT_TRUE(result.success) << result.errorMessage;
     std::string_view sv(reinterpret_cast<const char*>(result.signedDocument.data()), result.signedDocument.size());
     EXPECT_NE(sv.find("/Type /DSS"), std::string_view::npos) << "DSS dictionary missing from B-LT output";
-    EXPECT_NE(sv.find("/VRI <<"), std::string_view::npos) << "VRI sub-dictionary missing from DSS";
-    // VRI key must be a 40-char lowercase-hex string, NOT a placeholder. We
-    // look for the pattern "/VRI << /<40 hex chars> <<" and verify all 40
-    // characters are valid lowercase hex digits.
-    auto vriPos = sv.find("/VRI << /");
-    ASSERT_NE(vriPos, std::string_view::npos);
-    auto keyStart = vriPos + 9; // length of "/VRI << /"
-    ASSERT_LE(keyStart + 40, sv.size());
-    auto key = sv.substr(keyStart, 40);
-    for (char c : key)
-        EXPECT_TRUE((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) << "VRI key has non-hex char: " << key;
+    EXPECT_EQ(sv.find("/VRI"), std::string_view::npos) << "a baseline signature should not use VRI";
     saveOutput(result, GetParam().name + "-pades-blt-with-dss.pdf");
 }
 
@@ -1296,6 +1400,9 @@ TEST_P(SigningE2ETest, JAdES_Enveloped_MultiSign)
     checkPinFailure(r1);
     ASSERT_TRUE(r1.success) << "JAdES enveloped sign1: " << r1.errorMessage;
 
+    // One RSA key over one payload with one signing time gives one signature,
+    // and a validator refuses a file that holds the same one twice.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
     auto r2 = service->sign(mk(r1.signedDocument), *key);
     checkPinFailure(r2);
     ASSERT_TRUE(r2.success) << "JAdES enveloped sign2 (multi-sign): " << r2.errorMessage;
@@ -1394,7 +1501,7 @@ TEST_P(SigningE2ETest, JAdES_MultiSign_RejectsOversizedJsonInput)
 {
     SKIP_IF_PIN_FAILED();
     std::string oversized = "{\"payload\":\"";
-    oversized.append(70ULL * 1024 * 1024, 'A'); // 70 MiB > kMaxJwsInputBytes (64 MiB)
+    oversized.append(130ULL * 1024 * 1024, 'A'); // 130 MiB > kMaxJwsInputBytes (128 MiB)
     oversized += "\",\"signatures\":[{\"protected\":\"X\",\"signature\":\"Y\"}]}";
 
     SigningRequest req;
@@ -1414,7 +1521,7 @@ TEST_P(SigningE2ETest, JAdES_MultiSign_RejectsOversizedJsonInput)
 TEST_P(SigningE2ETest, JAdES_MultiSign_RejectsDeeplyNestedJsonInput)
 {
     SKIP_IF_PIN_FAILED();
-    // 2000 levels of nested arrays — exceeds kMaxJsonDepth=1024.
+    // 2000 levels of nested arrays — exceeds kMaxJsonDepth (64).
     std::string nested = "{\"payload\":\"X\",\"signatures\":[{\"protected\":\"X\",\"signature\":\"Y\"}],\"deep\":";
     nested += std::string(2000, '[');
     nested += "1";
@@ -1860,6 +1967,12 @@ TEST_P(SigningE2ETest, JAdES_SecondSigner_RejectsArchiveLevel)
     auto r2 = service->sign(req2, *key);
     checkPinFailure(r2);
     EXPECT_FALSE(r2.success) << "B-LTA must not be emitted for a second signer";
+    // The chain is completed before the format is asked: a card whose issuer no
+    // list names is refused for that, and never reaches the rule tested here.
+    if (expectedLongTerm() == LongTerm::IssuerNotListed) {
+        ExpectLongTermRefusal(r2);
+        return;
+    }
     ASSERT_TRUE(r2.failureKind.has_value()) << r2.errorMessage;
     EXPECT_EQ(*r2.failureKind, SignFailureKind::PolicyViolation) << r2.errorMessage;
 }
@@ -2082,10 +2195,10 @@ std::vector<BackendInfo> availableBackends()
 std::vector<BackendInfo> inMemoryBackends()
 {
     std::vector<BackendInfo> backends;
-    // Long-term levels are NOT reachable here: the in-memory signer is
-    // self-signed, so its chain terminates unproven. The bodies below assert
-    // the refusal instead, and the level assertions stay on the card branch.
-    backends.push_back({"Native", BackendInfo::Backend::Native, BackendInfo::KeySource::InMemory, false});
+    // Long-term levels are NOT reachable here, see longTermReachable(). The
+    // bodies assert the refusal; a long-term success with a key in memory is
+    // what the signing matrix suite covers.
+    backends.push_back({"Native", BackendInfo::Backend::Native, BackendInfo::KeySource::InMemory});
     return backends;
 }
 

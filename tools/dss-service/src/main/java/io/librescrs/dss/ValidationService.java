@@ -76,7 +76,7 @@ public class ValidationService {
         };
     }
 
-    // DSS 6.4 ships the default constraint.xml inside dss-policy-jaxb. The
+    // DSS ships the default constraint.xml inside dss-policy-jaxb. The
     // no-arg validateDocument() overload relies on a classpath scan that
     // silently fails inside the Spring Boot fat-jar; load the policy
     // ourselves once and reuse the parsed instance across every request.
@@ -132,7 +132,8 @@ public class ValidationService {
                 Map<String, Object> metadata = parseMetadata(metadataJson);
                 String packaging = stringOrEmpty(metadata.get("packaging"));
 
-                Map<String, Object> body = runValidation(signedBytes, originalBytes, packaging);
+                Map<String, Object> body = runValidation(signedBytes, originalBytes,
+                        originalDocument != null ? originalDocument.filename() : null, packaging);
                 return (ResponseEntity<?>) ResponseEntity.ok(body);
             } catch (IllegalArgumentException e) {
                 log.warn("Validation request rejected: {}", e.getMessage());
@@ -146,7 +147,8 @@ public class ValidationService {
         });
     }
 
-    private Map<String, Object> runValidation(byte[] signedBytes, byte[] originalBytes, String packaging) {
+    private Map<String, Object> runValidation(byte[] signedBytes, byte[] originalBytes, String originalName,
+                                              String packaging) {
         DSSDocument signedDoc = new InMemoryDocument(signedBytes, "signed");
 
         SignedDocumentValidator validator;
@@ -162,7 +164,7 @@ public class ValidationService {
             if (originalBytes == null || originalBytes.length == 0) {
                 return failureBody("DETACHED packaging requires originalDocument");
             }
-            validator.setDetachedContents(List.of(new InMemoryDocument(originalBytes, "original")));
+            validator.setDetachedContents(List.of(new InMemoryDocument(originalBytes, originalName)));
         }
 
         ValidationPolicy policy;
@@ -209,6 +211,7 @@ public class ValidationService {
             sigInfo.put("subIndication", subStr);
             sigInfo.put("errors", messagesToStrings(simple.getAdESValidationErrors(id)));
             sigInfo.put("warnings", messagesToStrings(simple.getAdESValidationWarnings(id)));
+            sigInfo.put("timestamps", timestamps(simple, id));
             signatures.add(sigInfo);
         }
 
@@ -220,6 +223,22 @@ public class ValidationService {
         body.put("indications", indications);
         body.put("error", "");
         return body;
+    }
+
+    /** One line per time-stamp of the signature: its indication, and why when it did not pass. */
+    private static List<Map<String, Object>> timestamps(SimpleReport simple, String signatureId) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (var ts : simple.getSignatureTimestamps(signatureId)) {
+            Indication ind = simple.getIndication(ts.getId());
+            SubIndication sub = simple.getSubIndication(ts.getId());
+            Map<String, Object> info = new LinkedHashMap<>();
+            info.put("indication", ind != null ? ind.name() : "");
+            info.put("subIndication", sub != null ? sub.name() : "");
+            info.put("errors", messagesToStrings(simple.getAdESValidationErrors(ts.getId())));
+            info.put("warnings", messagesToStrings(simple.getAdESValidationWarnings(ts.getId())));
+            out.add(info);
+        }
+        return out;
     }
 
     private static List<String> messagesToStrings(List<Message> messages) {
