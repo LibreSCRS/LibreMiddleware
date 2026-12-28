@@ -183,6 +183,13 @@ struct OpenSCSession
     /// @guarded_by opMutex
     std::map<LibreSCRS::Plugin::PinId, LibreSCRS::Secure::String> pinDeposits;
 
+    /// The highest count of tries the card gave for each PIN
+    /// (@ref refreshTriesLeft), dropped when a change of the PIN is refused
+    /// (@ref changePinOfSession). Outlives the binding
+    /// (@ref resetCardState): a session is over one card.
+    /// @guarded_by opMutex
+    std::map<LibreSCRS::Plugin::PinId, int> highestTries;
+
     /// The keys of the bound card and its certificates, paired by public key
     /// (@ref keyTableOf): what readKeys and readCertificates answer from, and
     /// where the PIN list reads the keys each PIN protects. Engaged once a
@@ -465,6 +472,10 @@ using ReadKeyStateFn = int (*)(sc_pkcs15_card_t* p15card, const sc_path_t& df, u
 /// holds nothing.
 using AskAuthStateFn = int (*)(sc_card_t* card, std::uint8_t number, LibreSCRS::pkcs15::OwnNumberAnswer* answer);
 
+/// Signature of the counter refresh (@c sc_pkcs15_get_pin_info): asks the card
+/// about one PIN, presents nothing, and updates the object's auth info.
+using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
+
 /// The card reads the key table and the listings over it make. The first two
 /// fill @c out for CardRead::Read; @c readCertificate also for
 /// CardRead::Undecodable, with the bytes the card holds when it holds any.
@@ -483,6 +494,10 @@ struct KeyTableSources
     /// One question for an authentication state; nullptr asks none, and a
     /// condition that needs a question then stays unresolved.
     AskAuthStateFn askAuthState = nullptr;
+    /// The count of one PIN, asked before every PIN list on a row that does
+    /// not read state from the card's own objects (@ref refreshTriesLeft);
+    /// nullptr asks about none.
+    RefreshPinInfoFn refreshPinInfo = nullptr;
 };
 
 /// A key table and whether it may be kept.
@@ -672,13 +687,29 @@ std::vector<LibreSCRS::Plugin::PinStatusEntry> buildPinStatusEntries(const sc_pk
                                                                      std::span<const LibreSCRS::Plugin::KeyData> keys,
                                                                      std::span<const PinStateOutcome> states);
 
+/// Asks the card, through @p refreshFn, how many tries each PIN has left. The
+/// count in the directory object is otherwise the one read at the bind, and
+/// none after a PIN was accepted.
+///
+/// A CardEdge card whose PIN is verified answers so without a count. The PIN's
+/// count is then back at its initial value, which is never below a count the
+/// card gave before: the object gets the highest of those in @p highest, or
+/// keeps none. Of no other family: the PIV driver says "verified" from memory,
+/// and goes on saying it while a wrong change or another program spends tries.
+///
+/// Asked only where the family row says a count can be read (@c probeSafe) and
+/// the driver declares the question free of a try
+/// (@c SC_CARD_CAP_ISO7816_PIN_INFO), and never about an unblocking code or a
+/// security officer PIN. An object whose question fails is left as it is, and
+/// a card that can no longer be reached is asked nothing more.
+void refreshTriesLeft(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                      const char* driverShortName, RefreshPinInfoFn refreshFn,
+                      std::map<LibreSCRS::Plugin::PinId, int>& highest);
+
 /// Signature of the libopensc PIN-change entry point
 /// (@c sc_pkcs15_change_pin) as consumed by the change-dispatch seam.
 using ChangePinFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*, const unsigned char*, std::size_t,
                             const unsigned char*, std::size_t);
-/// Signature of the post-change counter refresh
-/// (@c sc_pkcs15_get_pin_info) as consumed by the change-dispatch seam.
-using RefreshPinInfoFn = int (*)(sc_pkcs15_card_t*, sc_pkcs15_object_t*);
 
 /// The change of the PIN @p pin names, with the counter of the result from
 /// @p readStateFn when there is one, and from @p refreshFn only without a
@@ -688,6 +719,14 @@ LibreSCRS::Plugin::PINResult changePinWithSelector(sc_pkcs15_card_t* p15card, sc
                                                    const LibreSCRS::Secure::String& oldPin,
                                                    const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
                                                    RefreshPinInfoFn refreshFn, ReadPinStateFn readStateFn);
+
+/// @ref changePinWithSelector on the bound session. A refused change may spend
+/// a try of a PIN that stays verified, so the count kept for the PIN
+/// (@ref OpenSCSession::highestTries) is dropped with it.
+LibreSCRS::Plugin::PINResult changePinOfSession(OpenSCSession& session, const LibreSCRS::Plugin::PinId& pin,
+                                                const LibreSCRS::Secure::String& oldPin,
+                                                const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
+                                                RefreshPinInfoFn refreshFn);
 
 /// @name The life cycle steps on the row that reads state from the card
 /// Each runs inside the caller's runUnderChannel callback, and only on that
@@ -1303,7 +1342,8 @@ using ListingFn = std::function<void(OpenSCSession& session, const KeyTableSourc
 
 /// One listing. When the secure channel ends in it, @p discardChannel drops
 /// the channel and the whole listing is made once more, without the questions
-/// for authentication states: the conditions they are for stay unresolved.
+/// for authentication states and tries left: the conditions the first are for
+/// stay unresolved.
 /// Never more than once. The first listing stands where the second does not run.
 void listWithOneRepeat(const RunOperationFn& run, const std::function<void()>& discardChannel,
                        const ListingFn& listing);

@@ -964,6 +964,193 @@ TEST(OpenscCardState, TheFiveArgumentFormIsTodaysPath)
         LibreSCRS::OpenSc::buildPinStatusEntries(card.p15card, card.objs, 3, kSecondSuiteDriver, {}));
 }
 
+namespace {
+
+/// What the card answers to a question about a PIN, and how often it was asked.
+struct TriesAnswer
+{
+    static inline int rc = SC_SUCCESS;
+    static inline int tries = -1;
+    static inline int state = SC_PIN_STATE_LOGGED_OUT;
+    static inline int asked = 0;
+
+    static int answer(sc_pkcs15_card_t*, sc_pkcs15_object_t* object)
+    {
+        ++asked;
+        if (rc == SC_SUCCESS) {
+            auto& info = *static_cast<sc_pkcs15_auth_info_t*>(object->data);
+            info.tries_left = tries;
+            info.logged_in = state;
+        }
+        return rc;
+    }
+};
+
+/// A session over one PIN bound with three tries left, on a CardEdge card.
+struct OnePinSession
+{
+    OnePinSession()
+    {
+        TriesAnswer::rc = SC_SUCCESS;
+        TriesAnswer::asked = 0;
+        info.attrs.pin.flags = SC_PKCS15_PIN_FLAG_INITIALIZED;
+        info.attrs.pin.reference = 0x80;
+        info.tries_left = 3;
+        object = makeAuthObject("PIN", info);
+        card.caps = SC_CARD_CAP_ISO7816_PIN_INFO;
+        driver.short_name = "srbeid";
+        card.driver = &driver;
+        p15card.card = &card;
+        p15card.obj_list = &object;
+        session.p15card = &p15card;
+        session.card = &card;
+        sources.refreshPinInfo = &TriesAnswer::answer;
+    }
+    ~OnePinSession()
+    {
+        session.p15card = nullptr; // not libopensc's to free
+        session.card = nullptr;
+    }
+
+    /// The count the PIN list gives after the card answers @p tries.
+    std::optional<int> listedAfter(int tries, int state = SC_PIN_STATE_LOGGED_OUT)
+    {
+        TriesAnswer::tries = tries;
+        TriesAnswer::state = state;
+        const auto entries = LibreSCRS::OpenSc::pinListOf(session, sources);
+        EXPECT_EQ(entries.size(), 1U);
+        return entries.empty() ? std::nullopt : entries.front().retriesLeft;
+    }
+    std::optional<int> listedWhileVerified()
+    {
+        return listedAfter(-1, SC_PIN_STATE_LOGGED_IN);
+    }
+
+    sc_pkcs15_auth_info info{};
+    sc_pkcs15_object object{};
+    sc_card_driver_t driver{};
+    sc_card_t card{};
+    sc_pkcs15_card_t p15card{};
+    LibreSCRS::OpenSc::OpenSCSession session;
+    LibreSCRS::OpenSc::KeyTableSources sources;
+};
+
+} // namespace
+
+TEST(OpenscTriesLeft, AnAcceptedPinKeepsItsCount)
+{
+    OnePinSession pin;
+    EXPECT_EQ(pin.listedAfter(3), 3);
+    pin.info.tries_left = -1; // what libopensc leaves after an accepted PIN
+    EXPECT_EQ(pin.listedWhileVerified(), 3);
+    EXPECT_EQ(pin.listedWhileVerified(), 3);
+}
+
+TEST(OpenscTriesLeft, AnAcceptedPinAfterAWrongOneIsBackAtTheHighestCount)
+{
+    OnePinSession pin;
+    EXPECT_EQ(pin.listedAfter(3), 3);
+    EXPECT_EQ(pin.listedAfter(2), 2);
+    EXPECT_EQ(pin.listedWhileVerified(), 3);
+}
+
+TEST(OpenscTriesLeft, TriesSpentElsewhereAreSeen)
+{
+    OnePinSession pin;
+    EXPECT_EQ(pin.listedAfter(1), 1);
+    EXPECT_EQ(pin.listedAfter(0), 0);
+    EXPECT_EQ(LibreSCRS::OpenSc::pinListOf(pin.session, pin.sources).front().state, PinState::Blocked);
+}
+
+TEST(OpenscTriesLeft, NoCountIsMadeUp)
+{
+    OnePinSession pin;
+    pin.info.tries_left = -1;
+    EXPECT_EQ(pin.listedWhileVerified(), std::nullopt);
+    // No count and no word that the PIN is verified is no count.
+    EXPECT_EQ(pin.listedAfter(3), 3);
+    EXPECT_EQ(pin.listedAfter(-1), std::nullopt);
+}
+
+TEST(OpenscTriesLeft, AFailedQuestionLeavesTheObject)
+{
+    OnePinSession pin;
+    TriesAnswer::rc = SC_ERROR_TRANSMIT_FAILED;
+    EXPECT_EQ(pin.listedAfter(1), 3);
+    pin.info.tries_left = -1;
+    EXPECT_EQ(pin.listedAfter(1), std::nullopt);
+    EXPECT_EQ(TriesAnswer::asked, 2);
+}
+
+TEST(OpenscTriesLeft, OnlyAUserPinOnACardThatAllowsItIsAskedAbout)
+{
+    for (const unsigned int flag : {SC_PKCS15_PIN_FLAG_UNBLOCKING_PIN, SC_PKCS15_PIN_FLAG_SO_PIN}) {
+        OnePinSession pin;
+        pin.info.attrs.pin.flags |= flag;
+        EXPECT_EQ(pin.listedAfter(1), 3);
+        EXPECT_EQ(TriesAnswer::asked, 0);
+    }
+    OnePinSession undeclared;
+    undeclared.card.caps = 0;
+    EXPECT_EQ(undeclared.listedAfter(1), 3);
+    EXPECT_EQ(TriesAnswer::asked, 0);
+
+    // Not a family whose count is known to be readable, and not one that has
+    // it in the card's own objects.
+    for (const char* name : {"coolkey", kSecondSuiteDriver}) {
+        OnePinSession other;
+        other.driver.short_name = name;
+        TriesAnswer::tries = 1;
+        (void)LibreSCRS::OpenSc::pinListOf(other.session, other.sources);
+        EXPECT_EQ(TriesAnswer::asked, 0) << name;
+    }
+}
+
+TEST(OpenscTriesLeft, AVerifiedPinTheDriverRemembersGetsNoCount)
+{
+    // The PIV driver answers from memory while a wrong change spends tries.
+    OnePinSession pin;
+    pin.driver.short_name = "PIV-II";
+    EXPECT_EQ(pin.listedAfter(3), 3);
+    EXPECT_EQ(pin.listedAfter(2), 2);
+    EXPECT_EQ(pin.listedWhileVerified(), std::nullopt);
+}
+
+TEST(OpenscTriesLeft, OnlyACountTheCardGaveIsKept)
+{
+    OnePinSession pin; // bound with a count of three nobody asked the card for
+    EXPECT_EQ(pin.listedAfter(2), 2);
+    EXPECT_EQ(pin.listedWhileVerified(), 2);
+}
+
+TEST(OpenscTriesLeft, ARefusedChangeDropsTheCountOfAPinThatStaysVerified)
+{
+    OnePinSession pin;
+    EXPECT_EQ(pin.listedAfter(3), 3);
+    EXPECT_EQ(pin.listedWhileVerified(), 3);
+    const auto rows = LibreSCRS::OpenSc::pinListOf(pin.session, pin.sources);
+    ASSERT_EQ(rows.size(), 1U);
+    const auto refuse = [](sc_pkcs15_card_t*, sc_pkcs15_object_t*, const unsigned char*, std::size_t,
+                           const unsigned char*, std::size_t) { return int{SC_ERROR_PIN_CODE_INCORRECT}; };
+    const auto result = LibreSCRS::OpenSc::changePinOfSession(
+        pin.session, rows.front().id, LibreSCRS::Secure::String{std::string{"1111"}},
+        LibreSCRS::Secure::String{std::string{"2222"}}, refuse, &TriesAnswer::answer);
+    EXPECT_NE(result.outcome, LibreSCRS::Plugin::PINResultOutcome::Ok);
+    EXPECT_EQ(pin.listedWhileVerified(), std::nullopt);
+}
+
+TEST(OpenscTriesLeft, ACardOutOfReachIsAskedNothingMore)
+{
+    OnePinSession pin;
+    sc_pkcs15_auth_info second = pin.info;
+    second.attrs.pin.reference = 0x81;
+    sc_pkcs15_object secondObject = makeAuthObject("PIN2", second);
+    pin.object.next = &secondObject;
+    TriesAnswer::rc = SC_ERROR_CARD_REMOVED;
+    EXPECT_EQ(LibreSCRS::OpenSc::pinListOf(pin.session, pin.sources).size(), 2U);
+    EXPECT_EQ(TriesAnswer::asked, 1);
+}
+
 // The DF a path names, in the form both plugins compare. A path from the
 // root drops the root; one from the application (3FFF) and the application's
 // identifier alone are the application's DF; any other path is kept as it is

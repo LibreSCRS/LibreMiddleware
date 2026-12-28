@@ -836,6 +836,7 @@ KeyTableSources keyTableSourcesOf(sc_pkcs15_card_t* p15card)
         &readPinStateFromCard,
         &readKeyStateFromCard,
         &askAuthStateOfCard,
+        &sc_pkcs15_get_pin_info,
     };
 }
 
@@ -1484,6 +1485,7 @@ void listWithOneRepeat(const RunOperationFn& run, const std::function<void()>& d
             return;
         auto sources = keyTableSourcesOf(session.p15card);
         sources.askAuthState = nullptr;
+        sources.refreshPinInfo = nullptr;
         listing(session, sources);
     });
 }
@@ -2908,6 +2910,46 @@ void resolvePinConditions(OpenSCSession& session, const KeyTableSources& sources
 
 } // namespace
 
+LibreSCRS::Plugin::PINResult changePinOfSession(OpenSCSession& session, const LibreSCRS::Plugin::PinId& pin,
+                                                const LibreSCRS::Secure::String& oldPin,
+                                                const LibreSCRS::Secure::String& newPin, ChangePinFn changeFn,
+                                                RefreshPinInfoFn refreshFn)
+{
+    auto pinObjs = allObjectsOfType(session.p15card, SC_PKCS15_TYPE_AUTH_PIN);
+    auto result = changePinWithSelector(session.p15card, pinObjs.data(), static_cast<int>(pinObjs.size()), pin, oldPin,
+                                        newPin, changeFn, refreshFn, nullptr);
+    if (result.outcome != LibreSCRS::Plugin::PINResultOutcome::Ok)
+        session.highestTries.erase(pin);
+    return result;
+}
+
+void refreshTriesLeft(sc_pkcs15_card_t& card, sc_pkcs15_object_t* const* pinObjs, int pinCount,
+                      const char* driverShortName, RefreshPinInfoFn refreshFn,
+                      std::map<LibreSCRS::Plugin::PinId, int>& highest)
+{
+    const auto family = familyFromDriverShortName(driverShortName);
+    const auto* quirks = LibreSCRS::Plugin::Internal::findFamilyQuirks(family);
+    if (refreshFn == nullptr || quirks == nullptr || !quirks->probeSafe || card.card == nullptr ||
+        (card.card->caps & SC_CARD_CAP_ISO7816_PIN_INFO) == 0)
+        return;
+    const bool verifiedIsTheCards = family == LibreSCRS::Plugin::Internal::FamilyId::CurrentLkCardEdge;
+    constexpr unsigned int kNotAsked = SC_PKCS15_PIN_FLAG_UNBLOCKING_PIN | SC_PKCS15_PIN_FLAG_SO_PIN;
+    for (const auto& row : pinTableOf(card, pinObjs, pinCount)) {
+        auto& info = *static_cast<sc_pkcs15_auth_info_t*>(row.object->data);
+        if (info.auth_type != SC_PKCS15_PIN_AUTH_TYPE_PIN || (info.attrs.pin.flags & kNotAsked) != 0)
+            continue;
+        const int rc = refreshFn(&card, row.object);
+        if (cardUnreachable(rc))
+            return;
+        if (rc != SC_SUCCESS)
+            continue;
+        int& most = highest.try_emplace(row.id, -1).first->second;
+        most = std::max(most, info.tries_left);
+        if (verifiedIsTheCards && info.tries_left < 0 && (info.logged_in & SC_PIN_STATE_LOGGED_IN) != 0)
+            info.tries_left = most;
+    }
+}
+
 PinListing pinListingOf(OpenSCSession& session, const KeyTableSources& sources)
 {
     PinListing listing;
@@ -2920,7 +2962,8 @@ PinListing pinListingOf(OpenSCSession& session, const KeyTableSources& sources)
         return listing;
 
     // No PIN is presented and no retry is consumed: the entries come from
-    // the AODF data OpenSC already parsed, and the keys each PIN protects
+    // the AODF data OpenSC already parsed, with the counts asked anew where
+    // the card allows it (refreshTriesLeft), and the keys each PIN protects
     // from the key table, which selects and reads files on its first use in
     // a session.
     const char* driverShortName = driverShortNameOf(session.card);
@@ -2942,6 +2985,9 @@ PinListing pinListingOf(OpenSCSession& session, const KeyTableSources& sources)
         readPinStatesIn(*session.p15card, pinObjs, pinCount, driverShortName, sources.readPinState, pass, readAhead);
     if (!states.empty())
         resolvePinConditions(session, sources, build, listing.rows, states, pass, ahead);
+    if (!readsStateFromCard(driverShortName) && !pass.unreachable())
+        refreshTriesLeft(*session.p15card, pinObjs, pinCount, driverShortName, sources.refreshPinInfo,
+                         session.highestTries);
     listing.entries =
         buildPinStatusEntries(*session.p15card, pinObjs, pinCount, driverShortName, build.table.keys, states);
     listing.states = std::move(states);
@@ -4102,9 +4148,7 @@ public:
         const auto run =
             LibreSCRS::OpenSc::runUnderChannel(cardSession, *s, LibreSCRS::CancelToken{}, [&](OpenSCSession& session) {
                 auto pinObjsAll = LibreSCRS::OpenSc::allObjectsOfType(session.p15card, SC_PKCS15_TYPE_AUTH_PIN);
-                sc_pkcs15_object_t** pinObjs = pinObjsAll.data();
-                int count = static_cast<int>(pinObjsAll.size());
-                if (count <= 0)
+                if (pinObjsAll.empty())
                     return; // maps to PluginError below
 
                 if (LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(session.card))) {
@@ -4113,9 +4157,8 @@ public:
                     result = LibreSCRS::OpenSc::changePinOnTheCard(
                         session, LibreSCRS::OpenSc::keyTableSourcesOf(session.p15card), pin, oldPin, newPin);
                 } else {
-                    result =
-                        LibreSCRS::OpenSc::changePinWithSelector(session.p15card, pinObjs, count, pin, oldPin, newPin,
-                                                                 &sc_pkcs15_change_pin, &sc_pkcs15_get_pin_info);
+                    result = LibreSCRS::OpenSc::changePinOfSession(session, pin, oldPin, newPin, &sc_pkcs15_change_pin,
+                                                                   &sc_pkcs15_get_pin_info);
                 }
                 completed = true;
             });

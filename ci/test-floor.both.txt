@@ -79,7 +79,7 @@ OpenscChangePinSelectorTests 17
 OpenscChannelLifecycleTests 284
 OpenscFirstListingBudgetTests 1
 OpenscKeyPairingTests 31
-OpenscPinLifecycleTests 26
+OpenscPinLifecycleTests 36
 OpenscPkcs15ParityTests 7
 OpenscRoutingTests 2
 PAdESDssOracleTests 1

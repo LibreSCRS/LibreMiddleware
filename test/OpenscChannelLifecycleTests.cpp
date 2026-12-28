@@ -4319,7 +4319,9 @@ const std::vector<RecordedCommand> kRecordedClaim{
     {0xB0, false}, {0xA4, true}, {0xB0, false}, {0xB0, false}, {0xB0, false}};
 
 /// The commands it saw while its keys, certificates and PINs were listed.
-const std::vector<RecordedCommand> kRecordedListing{};
+/// Each of the two PIN lists asks for the tries left: the PIN's directory is
+/// selected and the VERIFY carries no data, so it presents nothing.
+const std::vector<RecordedCommand> kRecordedListing{{0xA4, true}, {0x20, false}, {0xA4, true}, {0x20, false}};
 
 /// The one PIN the scripted card lists.
 const PinId kRecordedCardPin{0x80, PinScope::Application, {}};
@@ -4544,8 +4546,8 @@ TEST(OpenscExistingRowsUnchanged, RecordsOfEveryOtherRowAreAsRecorded)
 
 // A first-generation card with a certificate of its own for each key: no key
 // waits for an activation step and none offers one, and the keys, the
-// certificates and the PIN are listed as they were recorded, without a
-// command after the claim.
+// certificates and the PIN are listed as they were recorded, with no command
+// after the claim but the question for the tries left.
 TEST(OpenscExistingRowsUnchanged, KeysOfACardEdgeCardCarryNoActivationState)
 {
     ClaimedCardEdge card("CardEdgeRecordedKeysReader");
@@ -9747,6 +9749,8 @@ TEST(OpenscBothInterfaces, AListingIsRepeatedOnce)
             },
             [&] { ++discarded; },
             [&](OpenSCSession& session, const LibreSCRS::OpenSc::KeyTableSources& sources) {
+                // The repeat asks no question that could end the channel again.
+                EXPECT_EQ(sources.refreshPinInfo == nullptr, channels.size() == 2U);
                 pins = LibreSCRS::OpenSc::pinListOf(session, sources);
                 if (secondEndsToo)
                     channels.back()->setState(ChannelState::Failed);

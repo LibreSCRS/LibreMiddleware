@@ -943,6 +943,14 @@ Notable user-visible changes per release. Format follows
   and `activateSigningKey` reported the first as a wrong PIN, so a client
   offered another try; they now report `Blocked` for both.
 
+- **The PIN list gives the tries left after a PIN was accepted, and as they are
+  now.** The OpenSC plugin read the count once, when it opened the card, and
+  lost it at the first accepted PIN: the next PIN window on an older identity
+  card showed none. It now asks the card before each list, without spending a
+  try, on the families whose count is known to be readable. An older identity
+  card that answers only that its PIN is verified gets the highest count it
+  gave before.
+
 - **The OpenSC plugin lists the signature PIN as one.** On cards that keep it
   in a directory of its own it was listed as a user PIN, and leaving transport
   mode was not offered for it unless the card itself said who may change it.
