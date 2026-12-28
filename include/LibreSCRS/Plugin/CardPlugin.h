@@ -100,39 +100,41 @@ struct CardPluginActivationAccessor;
 ///       @ref activateSigningKey) and every one that names a PIN takes its
 ///       @ref PinId (@ref changePIN, @ref unblockPIN,
 ///       @ref activateTransportPin, @ref depositPin); each of those virtuals
-///       changed its parameters in the slot it already had. Three slots are
+///       changed its parameters in the slot it already had. Four slots are
 ///       appended at the end of the table, in this order: @ref doReadKeys,
-///       @ref doUnblockPIN and @ref doDepositPin. @ref CertificateData and
-///       @ref PinStatusEntry changed shape with them: the key handle, the
-///       card's key iD and the per-key flags left @ref CertificateData for
-///       @ref KeyData, which @ref readKeys returns, and a certificate now
-///       carries its @ref Pairing and the @ref KeyId it is paired with; a
-///       @ref PinStatusEntry carries its @ref PinId, the PIN that unblocks it
-///       and the keys it protects in place of the bare reference byte and the
-///       key-activation fields. @ref SignResultOutcome::KeyMismatch is
-///       appended. The number stays 9 because v9 has not been released; a
-///       host and its plugins are rebuilt from one revision.
+///       @ref doUnblockPIN, @ref doDepositPin and @ref doReadKeyUse.
+///       @ref CertificateData and @ref PinStatusEntry changed shape with them:
+///       the key handle, the card's key iD and the per-key flags left
+///       @ref CertificateData for @ref KeyData, which @ref readKeys returns,
+///       and a certificate now carries its @ref Pairing and the @ref KeyId it
+///       is paired with; a @ref PinStatusEntry carries its @ref PinId, the PIN
+///       that unblocks it and the keys it protects in place of the bare
+///       reference byte and the key-activation fields.
+///       @ref SignResultOutcome::KeyMismatch is appended. The number stays 9
+///       because v9 has not been released; a host and its plugins are rebuilt
+///       from one revision.
 ///
 /// @par Exceptions
-/// Eleven entry points are public non-virtual wrappers over the protected
+/// Twelve entry points are public non-virtual wrappers over the protected
 /// @c do… virtual a plugin overrides: the card operations @ref readCard,
-/// @ref readCertificates, @ref readKeys, @ref getPINList, @ref changePIN,
-/// @ref unblockPIN, @ref sign, @ref decipher, @ref activateTransportPin and
-/// @ref activateSigningKey, and @ref depositPin. The wrapper catches whatever
-/// that override throws, logs it, and returns the failure the result type
-/// already has (a @c PluginError outcome, a communication error, @c false, or
-/// an empty result where the type has no failure value). A plugin may
-/// therefore throw from those overrides, and a host never sees an exception
-/// from them, whichever plugin it loaded. The remaining virtuals are called
-/// directly and must not throw.
+/// @ref readCertificates, @ref readKeys, @ref readKeyUse, @ref getPINList,
+/// @ref changePIN, @ref unblockPIN, @ref sign, @ref decipher,
+/// @ref activateTransportPin and @ref activateSigningKey, and
+/// @ref depositPin. The wrapper catches whatever that override throws, logs
+/// it, and returns the failure the result type already has (a @c PluginError
+/// outcome, a communication error, @c false, or an empty result where the type
+/// has no failure value). A plugin may therefore throw from those overrides,
+/// and a host never sees an exception from them, whichever plugin it loaded.
+/// The remaining virtuals are called directly and must not throw.
 ///
 /// Method groups:
 ///  - Identification (@ref pluginId, @ref probePriority) — set via @ref setIdentity
 ///  - Capabilities (@ref capabilities)
 ///  - Card matching (@ref canHandle, @ref canHandleConnection)
 ///  - Data reading (@ref readCard — unified, with optional streaming callback)
-///  - Keys and certificates (@ref readKeys, @ref readCertificates, @ref sign,
-///    @ref decipher, @ref activateSigningKey)
+///  - Keys and certificates (@ref readKeys, @ref readKeyUse,
+///    @ref readCertificates, @ref sign, @ref decipher,
+///    @ref activateSigningKey)
 ///  - PINs (@ref getPINList, @ref changePIN, @ref unblockPIN,
 ///    @ref activateTransportPin, @ref depositPin)
 ///  - Auth (@ref preReadAuth)
@@ -389,6 +391,46 @@ public:
     /// @note NVI wrapper. Plugins override @ref doReadKeys instead.
     /// @since 5.0
     [[nodiscard]] std::vector<KeyData> readKeys(LibreSCRS::SmartCard::CardSession& session) const;
+
+    /// @brief Read the state of the one key @p key and of its PIN from the
+    ///        card: what a host needs before it asks for that PIN.
+    ///
+    /// A short cut past @ref readKeys and @ref getPINList, which read every
+    /// key and every PIN. No answer is not a verdict on the key: the host
+    /// then makes the two listings and goes by them.
+    /// @code
+    /// if (const auto use = plugin.readKeyUse(session, keyId);
+    ///     use && (!use->pin || use->pin->state == PinState::Operational)) {
+    ///     // ready: ask for the PIN use->pin names, or for none; say how many
+    ///     // tries are left only when use->pin->retriesLeft holds a number
+    /// } else {
+    ///     const auto keys = plugin.readKeys(session);
+    ///     const auto pins = plugin.getPINList(session);
+    ///     // decide from the listings
+    /// }
+    /// @endcode
+    ///
+    /// @param session Live card session.
+    /// @param key     The key, as published in @ref KeyData::id.
+    /// @return The key and its PIN; see @ref KeyUse for the fields that hold.
+    ///         A value also for a PIN that is blocked or in transport mode.
+    ///         Empty, without a question to the card about either, when the
+    ///         plugin has no such read for this card, when it has not read the
+    ///         keys of @p session yet (@ref readCertificates and @ref readKeys
+    ///         do), when the card needs a secure channel and none is open or
+    ///         the plugin has not taken up the card under it yet, when @p key
+    ///         names no single key or its PIN no single PIN of the card, and
+    ///         when its protection is @ref KeyProtection::Unknown. Empty also
+    ///         when a read fails, when the card shows a life cycle of the key
+    ///         other than active, or the PIN as inactive, and when the
+    ///         implementation threw. A key whose object shows no life cycle is
+    ///         active.
+    /// @par Thread-safety
+    /// As for the class: safe against calls on other sessions; calls on the
+    /// same @p session are serialised by the caller.
+    /// @note NVI wrapper. Plugins override @ref doReadKeyUse instead.
+    /// @since 5.0
+    [[nodiscard]] std::optional<KeyUse> readKeyUse(LibreSCRS::SmartCard::CardSession& session, const KeyId& key) const;
 
 protected:
     /// @brief Plugin-side implementation of @ref getPINList. Default: empty.
@@ -988,15 +1030,16 @@ protected:
     /// @note Appended as a single new vtable slot in 5.0 (ABI-additive,
     ///       introduced under ABI v8) rather than shifting the existing
     ///       slots. Do not relocate it above an existing virtual. Later
-    ///       additions (@ref doActivateTransportPin, @ref doActivateSigningKey,
-    ///       @ref doReadKeys, @ref doUnblockPIN, @ref doDepositPin)
-    ///       appended after it; the append anchor for future virtuals sits
-    ///       on @ref doDepositPin — the true LAST virtual. The v8 ->
-    ///       v9 bump (removal of the superseded `getPINTriesLeft` slot, and
-    ///       the readCounters virtual's mid-table insertion earlier in
-    ///       this class) does not move any slot in this decipher region; nor
-    ///       does v9's turning the PIN and certificate entry points into
-    ///       wrappers, which renamed each of their virtuals in its slot.
+    ///       additions (@ref doActivateTransportPin,
+    ///       @ref doActivateSigningKey, @ref doReadKeys, @ref doUnblockPIN,
+    ///       @ref doDepositPin, @ref doReadKeyUse) appended after it; the
+    ///       append anchor for future virtuals sits on @ref doReadKeyUse — the
+    ///       true LAST virtual. The v8 -> v9 bump (removal of the superseded
+    ///       `getPINTriesLeft` slot, and the readCounters virtual's mid-table
+    ///       insertion earlier in this class) does not move any slot in this
+    ///       decipher region; nor does v9's turning the PIN and certificate
+    ///       entry points into wrappers, which renamed each of their virtuals
+    ///       in its slot.
     /// @since 5.0
     [[nodiscard]] virtual DecipherResult doDecipher(LibreSCRS::SmartCard::CardSession& session, const KeyId& key,
                                                     std::span<const std::uint8_t> ciphertext,
@@ -1155,8 +1198,9 @@ protected:
     /// enforced by @ref doSign and @ref doDecipher, not advisory. The
     /// certificates @ref doReadCertificates returns pair with these keys by
     /// public key (@ref Pairing).
-    /// @note First of the three slots v9 appends for key and PIN identity;
-    ///       @ref doUnblockPIN and @ref doDepositPin follow it.
+    /// @note First of the four slots v9 appends for key and PIN identity;
+    ///       @ref doUnblockPIN, @ref doDepositPin and @ref doReadKeyUse
+    ///       follow it.
     /// @since 5.0
     [[nodiscard]] virtual std::vector<KeyData> doReadKeys(LibreSCRS::SmartCard::CardSession& /*session*/) const
     {
@@ -1187,9 +1231,6 @@ protected:
     /// @brief Plugin-side implementation of @ref depositPin.
     /// @note Safe default: a plugin that keeps no PIN has nothing to erase
     ///       and cannot take one, so only an empty @p value is honoured.
-    /// @note Declared as the LAST virtual in the class: future virtuals
-    ///       must be appended AFTER this one so every existing vtable
-    ///       slot keeps its position (ABI-additive evolution).
     /// @since 5.0
     [[nodiscard]] virtual bool doDepositPin(LibreSCRS::SmartCard::CardSession& session, const PinId& pin,
                                             const LibreSCRS::Secure::String& value)
@@ -1199,6 +1240,22 @@ protected:
         (void)session;
         (void)pin;
         return value.empty();
+    }
+
+    /// @brief Plugin-side implementation of @ref readKeyUse. Default: no
+    ///        answer, with nothing sent to the card.
+    ///
+    /// Override it only where the state is read from the card, and answer
+    /// from this call's reads alone: an answer built from anything the plugin
+    /// already held would hide a PIN another application has just blocked.
+    /// @note Declared as the LAST virtual in the class: future virtuals
+    ///       must be appended AFTER this one so every existing vtable
+    ///       slot keeps its position (ABI-additive evolution).
+    /// @since 5.0
+    [[nodiscard]] virtual std::optional<KeyUse> doReadKeyUse(LibreSCRS::SmartCard::CardSession& /*session*/,
+                                                             const KeyId& /*key*/) const
+    {
+        return std::nullopt;
     }
 
 protected:

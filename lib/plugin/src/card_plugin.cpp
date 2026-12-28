@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -203,6 +204,17 @@ std::vector<KeyData> CardPlugin::readKeys(SmartCard::CardSession& session) const
             return doReadKeys(session);
         },
         [] { return std::vector<KeyData>{}; });
+}
+
+std::optional<KeyUse> CardPlugin::readKeyUse(SmartCard::CardSession& session, const KeyId& key) const
+{
+    return contained(
+        *this, "readKeyUse",
+        [&] {
+            beginOperation(session, activationProfile(session));
+            return doReadKeyUse(session, key);
+        },
+        [] { return std::optional<KeyUse>{}; });
 }
 
 PINResult CardPlugin::changePIN(SmartCard::CardSession& session, const PinId& pin, const Secure::String& oldPin,

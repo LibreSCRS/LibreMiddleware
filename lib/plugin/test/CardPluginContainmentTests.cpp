@@ -26,6 +26,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -105,6 +106,10 @@ protected:
     bool doDepositPin(CardSession&, const PinId&, const String&) override
     {
         fail("doDepositPin");
+    }
+    std::optional<KeyUse> doReadKeyUse(CardSession&, const LibreSCRS::Plugin::KeyId&) const override
+    {
+        fail("doReadKeyUse");
     }
 
 private:
@@ -197,6 +202,11 @@ TEST_P(CardPluginContainment, ListingEntryPointsReportNothing)
     ASSERT_NO_THROW(keys = plugin.readKeys(*session));
     EXPECT_TRUE(keys.empty());
     expectOneReportNaming("readKeys");
+
+    std::optional<KeyUse> use{KeyUse{}};
+    ASSERT_NO_THROW(use = plugin.readKeyUse(*session, LibreSCRS::Plugin::KeyId{}));
+    EXPECT_FALSE(use.has_value());
+    expectOneReportNaming("readKeyUse");
 }
 
 // A deposit that the plugin failed to take, or failed to erase, is reported

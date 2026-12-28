@@ -621,6 +621,23 @@ struct PinListing
 [[nodiscard]] std::vector<LibreSCRS::Plugin::PinStatusEntry> pinListOf(OpenSCSession& session,
                                                                        const KeyTableSources& sources);
 
+/// What readKeyUse answers for the bound session @p session, inside the
+/// caller's runUnderChannel callback: the key @p key names and its PIN, each
+/// as its own object on the card stands right now. Only on the row that reads
+/// state from the card's own objects, and only from the table the session
+/// keeps: none is built here.
+///
+/// Everything known before a command is judged first: one key under @p key,
+/// with a known protection and a place to be asked in, and for a protected key
+/// one PIN under its id that can be asked about. Then the key is read, and
+/// after it the PIN, within one pass. A key that is not active ends it before
+/// its PIN is read, and so does any read that fails; the answer is then empty.
+///
+/// The PIN's entry is that of @ref pinListOf as far as the PIN's own object
+/// and the directory give it. No condition is asked about.
+[[nodiscard]] std::optional<LibreSCRS::Plugin::KeyUse> keyUseOf(OpenSCSession& session, const KeyTableSources& sources,
+                                                                const LibreSCRS::Plugin::KeyId& key);
+
 /// @name The seams of the state reads
 /// Defined in opensc_card_plugin.cpp, which documents each in full, and
 /// declared here alone: the tests that drive them include this header.
@@ -1235,6 +1252,18 @@ struct ChannelRunReport
 /// @return the result of the connect when it failed, else of the bind.
 [[nodiscard]] int connectAndBind(OpenSCSession& s) noexcept;
 
+/// How @ref runUnderChannel takes a secure channel.
+enum class ChannelEntry : std::uint8_t {
+    /// The PKCS#15 application is selected, and the channel established where
+    /// there is none.
+    SelectApplication,
+    /// The open channel as it stands, for an operation that selects every DF
+    /// it reads from the root: no command, no new channel and no prompt. The
+    /// operation does not run without an open channel, nor on a session whose
+    /// card is not bound under it.
+    AsItStands,
+};
+
 /// Run @p fn with the session's bridge routed through the channel this
 /// session requires (live/PACE secure channel when @ref
 /// OpenSCSession::requiresPace, raw branch otherwise; on the row that reads
@@ -1245,9 +1274,12 @@ struct ChannelRunReport
 /// @c CardSession::activateChannelWithSm (riding the live protocol when one
 /// exists, PACE-CAN otherwise); the acquired holder spans the whole
 /// libopensc call and the post-activation phase is @ref runWithChannelPtr.
+/// @p entry says how a secure channel is taken; the raw branch is the same
+/// for both.
 [[nodiscard]] ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s,
                                                LibreSCRS::CancelToken token,
-                                               const std::function<void(OpenSCSession&)>& fn);
+                                               const std::function<void(OpenSCSession&)>& fn,
+                                               ChannelEntry entry = ChannelEntry::SelectApplication);
 
 /// Post-activation phase of @ref runUnderChannel, split out (ChangePinFn
 /// seam precedent) so the bind/verdict/teardown mechanism is drivable with a

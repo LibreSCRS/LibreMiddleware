@@ -119,6 +119,7 @@ LibreSCRS::Plugin::CardPlugin::getPINList(LibreSCRS::SmartCard::CardSession&) co
 LibreSCRS::Plugin::CardPlugin::preReadAuth(LibreSCRS::SmartCard::CardSession&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::readCard(LibreSCRS::SmartCard::CardSession&, std::function<void (std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, LibreSCRS::Plugin::CardFieldGroup const&)>, LibreSCRS::CancelToken) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::readCertificates(LibreSCRS::SmartCard::CardSession&) const@@LM_5
+LibreSCRS::Plugin::CardPlugin::readKeyUse(LibreSCRS::SmartCard::CardSession&, LibreSCRS::Plugin::KeyId const&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::readKeys(LibreSCRS::SmartCard::CardSession&) const@@LM_5
 LibreSCRS::Plugin::CardPlugin::setCscaAnchorDirectory(std::filesystem::__cxx11::path)@@LM_5
 LibreSCRS::Plugin::CardPlugin::setTrustStore(std::shared_ptr<LibreSCRS::Trust::TrustStore const>)@@LM_5

@@ -7,8 +7,9 @@
 ///        LibreSCRS::Plugin::CardPlugin::activateTransportPin, @ref
 ///        LibreSCRS::Plugin::CardPlugin::activateSigningKey, @ref
 ///        LibreSCRS::Plugin::CardPlugin::unblockPIN and @ref
-///        LibreSCRS::Plugin::CardPlugin::depositPin, and for the key listing
-///        default @ref LibreSCRS::Plugin::CardPlugin::readKeys.
+///        LibreSCRS::Plugin::CardPlugin::depositPin, and for the defaults of
+///        the two key reads @ref LibreSCRS::Plugin::CardPlugin::readKeys and
+///        @ref LibreSCRS::Plugin::CardPlugin::readKeyUse.
 ///
 /// A plugin that does not override the lifecycle virtuals must surface
 /// @ref LibreSCRS::Plugin::PINResultOutcome::Unsupported, so a caller can
@@ -32,6 +33,7 @@
 
 #include <gtest/gtest.h>
 
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -99,6 +101,17 @@ TEST(PinLifecycleVirtuals, BaseReadKeysIsEmpty)
     std::vector<KeyData> keys{KeyData{}};
     keys = plugin.readKeys(*session);
     EXPECT_TRUE(keys.empty());
+}
+
+TEST(PinLifecycleVirtuals, BaseReadKeyUseIsEmpty)
+{
+    BareCardPlugin plugin;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    ASSERT_NE(session, nullptr);
+
+    std::optional<KeyUse> use{KeyUse{}};
+    use = plugin.readKeyUse(*session, KeyId{});
+    EXPECT_FALSE(use.has_value());
 }
 
 // An empty new PIN means "no new PIN"; the default refuses either form alike.

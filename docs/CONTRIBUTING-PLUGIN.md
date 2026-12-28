@@ -195,18 +195,18 @@ protected:
 ```
 
 > **NVI pattern:** the public `readCard()` is non-virtual; it observes the
-> `CancelToken`, then dispatches to the protected virtual `doReadCard()`
-> that derived classes override. Every card operation has this shape —
-> `readCertificates()`, `readKeys()`, `getPINList()`, `changePIN()`,
-> `unblockPIN()`, `sign()`, `decipher()`, `activateTransportPin()` and
-> `activateSigningKey()` — and so has `depositPin()`: eleven public wrappers
-> in all, over `doReadCertificates()`, `doReadKeys()` and so on. The wrapper
-> catches whatever the override throws, logs it, and returns the failure the
-> result type already has (`PluginError`, a communication error, `false`, or
-> an empty result), so no exception reaches the host from any plugin. The same idea
-> applies to detection:
-> `canHandle()` is non-virtual and derives its result from the
-> `supportedAtrs()` override that plugins provide via their manifest.
+> `CancelToken`, then dispatches to the protected virtual `doReadCard()` that
+> derived classes override. Every card operation has this shape —
+> `readCertificates()`, `readKeys()`, `readKeyUse()`, `getPINList()`,
+> `changePIN()`, `unblockPIN()`, `sign()`, `decipher()`,
+> `activateTransportPin()` and `activateSigningKey()` — and so has
+> `depositPin()`: twelve public wrappers in all, over `doReadCertificates()`,
+> `doReadKeys()` and so on. The wrapper catches whatever the override throws,
+> logs it, and returns the failure the result type already has (`PluginError`,
+> a communication error, `false`, or an empty result), so no exception reaches
+> the host from any plugin. The same idea applies to detection: `canHandle()`
+> is non-virtual and derives its result from the `supportedAtrs()` override
+> that plugins provide via their manifest.
 
 > **APDU access:** `CardSession` is the opaque public handle for an
 > active card connection, and its public calls are the only way a plugin
@@ -349,9 +349,17 @@ unblocks it (`unblockedBy`, engaged exactly when `unblockable`) and the keys
 it protects (`protects`). Cards with transport PINs or activatable signing
 keys should also override `doActivateTransportPin()` and
 `doActivateSigningKey()`, and a card with a verified unblock command
-`doUnblockPIN()`. The three virtuals added last to the plugin interface are
-`doReadKeys()`, `doUnblockPIN()` and `doDepositPin()`, in that order at the
-end of the table.
+`doUnblockPIN()`. The four virtuals added last to the plugin interface are
+`doReadKeys()`, `doUnblockPIN()`, `doDepositPin()` and `doReadKeyUse()`, in
+that order at the end of the table.
+
+`doReadKeyUse()` is optional. A plugin that reads the state of keys and PINs
+from the card overrides it to read one key and its PIN instead of all of them,
+which is what a host needs before each signature. Return a value only when
+every read it needed succeeded and the key can be used; the empty answer sends
+the host to the two listings. Check what you can before the first command: a
+key you have not listed yet, one whose protection is `Unknown`, or a card whose
+state you do not read, must cost nothing. The default does exactly that.
 
 Publish what the card shows, or what is verified about its family, and
 nothing else:

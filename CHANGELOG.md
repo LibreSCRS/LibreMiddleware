@@ -47,6 +47,15 @@ Notable user-visible changes per release. Format follows
     the plugin to present inside a later operation with a key that PIN
     protects (`KeyData::pin`); a plugin presents only the value deposited
     under that id.
+  - `CardPlugin::readKeyUse` reads the state of one key and of its PIN
+    (`KeyUse`), where `readKeys` and `getPINList` read all of them. A host asks
+    it before a signature or a decryption. It answers only when every read
+    succeeded; without an answer the host makes the two listings. The OpenSC
+    plugin has it for a card of the second applet-suite generation: on contact
+    and under PACE alike, 4 commands where the key and its PIN share a
+    directory and 5 where they do not. It opens no secure channel and asks for
+    no card access number. For every other card and plugin it answers nothing
+    and sends nothing.
   - The entry points this release adds name what they work on the same way:
     `CardPlugin::decipher` and `activateSigningKey` take a `KeyId`,
     `activateTransportPin` takes a `PinId`.
@@ -195,8 +204,9 @@ Notable user-visible changes per release. Format follows
   publishes as they were before this change, apart from the repeated
   selection the probe no longer sends (see "Changed"). The bundled OpenSC
   under them moved to a newer upstream commit in this release (see
-  "Changed"). Since that move a PIV card and a first-generation card were
-  listed on real hardware, and the first-generation card signed.
+  "Changed"). Since that move a PIV card, a health card and
+  first-generation identity cards were listed on real hardware, and a
+  first-generation identity card signed.
 
 - **No PIN that counts its uses is asked for its state with an empty
   VERIFY.** Asked while it stands verified, a card spends one of its uses on
@@ -301,22 +311,25 @@ Notable user-visible changes per release. Format follows
   answers `SecureChannelActive` (nothing sent) while a secure-messaging
   channel is open, so no caller can desynchronise the card's secure
   messaging, and `ChannelUnusable` while a failed channel is still installed.
-  Neither ever drops a failed channel, from any thread: a
-  command meant to be protected never goes plain. `discardFailedChannel`
-  removes a failed channel where the host starts a new plain interaction;
-  `CardPluginService::findAllCandidates` calls it before it probes the
-  plugins, every card-plugin operation whose activation profile asks for no
-  secure messaging calls it at its start, and activating another channel
-  replaces it. A plain `transmit` completes a chained answer as the reader
-  layer does. `beginTransaction`, `endTransaction`, `isTransactionHeld` and
-  `reconnect` reach the reader; `channelState`, `carriesSecureMessaging` and
+  Neither ever drops a failed channel, from any thread: a command meant to be
+  protected never goes plain. `discardFailedChannel` removes a failed channel
+  where the host starts a new plain interaction;
+  `CardPluginService::findAllCandidates` calls it before it probes the plugins,
+  every card-plugin operation whose activation profile asks for no secure
+  messaging calls it at its start, and activating another channel replaces it.
+  A plain `transmit` completes a chained answer as the reader layer does.
+  `beginTransaction`, `endTransaction`, `isTransactionHeld` and `reconnect`
+  reach the reader; `channelState`, `carriesSecureMessaging` and
   `forgetCurrentApplet` describe and adjust the session's channel; and
   `generation` is the session's identity, which `makeSessionKey` now uses.
-  `hasLiveSecureChannel` and `activatedProtocol`, like the new channel
-  queries, also answer on the thread that holds the session's
-  `ActiveChannelHolder`, where they would deadlock.
-  Channel activation (`activateChannelFor`, `activateChannelWithSm`) reports a
-  reader failure as `ReaderError` and a fired token as `Cancelled`.
+  `hasLiveSecureChannel` and `activatedProtocol`, like the new channel queries,
+  also answer on the thread that holds the session's `ActiveChannelHolder`,
+  where they would deadlock. Channel activation (`activateChannelFor`,
+  `activateChannelWithSm`) reports a reader failure as `ReaderError` and a
+  fired token as `Cancelled`. `activateChannelWithSm` with an empty application
+  takes the open secure-messaging channel where it stands: no command is sent,
+  no channel is established and nobody is asked for a secret. Without such a
+  channel it answers `Internal` and leaves the session as it was.
 
 - **`TrustStoreService::adoptCachedTrustedLists`** (with
   `TrustStoreService::Sources`). Brings the configured Trusted List sources
@@ -677,20 +690,18 @@ Notable user-visible changes per release. Format follows
 - **A card operation that throws inside a plugin no longer throws at its
   host.** One plugin caught every exception, another let its PIN and
   certificate calls throw and left the host to catch. `CardPlugin` now settles
-  it for its eleven wrapped entry points: `changePIN`, `unblockPIN`,
-  `getPINList`, `readCertificates`, `readKeys`, `activateTransportPin`,
-  `activateSigningKey` and `depositPin` are non-virtual wrappers over
-  protected `do…` virtuals,
-  as `readCard`, `sign` and `decipher` already were, and every one of these
-  wrappers catches. A throw is logged and comes back as the call's failure:
-  `PluginError` for a PIN, signing or decryption result, a communication error
-  for a read, `false` for a deposit, and an empty result for a list. The
-  other virtuals (`canHandleConnection`, `preReadAuth`, `readTokenInfo`,
-  `setCredentials`, …) are still called directly and must not throw, as the
-  class documentation says.
-  **Plugin authors** override `doChangePIN`, `doReadCertificates` and so on
-  instead of the public names; the plugin ABI stays 9, which has not been
-  released.
+  it for its twelve wrapped entry points: `changePIN`, `unblockPIN`,
+  `getPINList`, `readCertificates`, `readKeys`, `readKeyUse`,
+  `activateTransportPin`, `activateSigningKey` and `depositPin` are non-virtual
+  wrappers over protected `do…` virtuals, as `readCard`, `sign` and `decipher`
+  already were, and every one of these wrappers catches. A throw is logged and
+  comes back as the call's failure: `PluginError` for a PIN, signing or
+  decryption result, a communication error for a read, `false` for a deposit,
+  and an empty result for a list. The other virtuals (`canHandleConnection`,
+  `preReadAuth`, `readTokenInfo`, `setCredentials`, …) are still called
+  directly and must not throw, as the class documentation says. **Plugin
+  authors** override `doChangePIN`, `doReadCertificates` and so on instead of
+  the public names; the plugin ABI stays 9, which has not been released.
 
 - **The CMake package no longer requires OpenSSL and PC/SC development files.**
   `find_package(LibreMiddleware)` stopped calling `find_dependency` for them
@@ -821,13 +832,13 @@ Notable user-visible changes per release. Format follows
   without one whether or not a PIN is deposited.
 
   **Rebuild the host and its plugins together.** `CertificateData` and
-  `PinStatusEntry` change shape, the `CardPlugin` table gains three slots at
-  its end and `SignResultOutcome` / `DecipherResultOutcome` gain values, all
-  within plugin ABI 9, which has not been released. The registry checks
-  only the ABI number, so a host and plugins built on either side of this
-  change load each other without complaint while disagreeing on the layout.
-  Rebuild every component that loads plugins from the same revision, and do
-  not mix installation prefixes built before and after it.
+  `PinStatusEntry` change shape, the `CardPlugin` table gains four slots at its
+  end and `SignResultOutcome` / `DecipherResultOutcome` gain values, all within
+  plugin ABI 9, which has not been released. The registry checks only the ABI
+  number, so a host and plugins built on either side of this change load each
+  other without complaint while disagreeing on the layout. Rebuild every
+  component that loads plugins from the same revision, and do not mix
+  installation prefixes built before and after it.
 
 - **The installed CMake package exports one target namespace, `LibreSCRS::`.**
   Up to 4.x the export carried `LibreMiddleware::` and the config file then

@@ -744,6 +744,24 @@ CardSession::activateChannelWithSm(AppletAid aid, SmProtocolRequest protocol, Li
         return ch.carriesSm() && d->activatedProtocol.has_value() && d->activatedProtocol->index() == protocol.index();
     };
 
+    // No application named: the open channel of this protocol is taken where it
+    // stands, or nothing is. Decided under the lock that the holder then keeps,
+    // so no other thread can drop the channel in between and turn this into a
+    // handshake; decided first, so no failure below prompts, sends or tears
+    // down anything.
+    if (aid.empty()) {
+        if (!d->activeChannel || d->activeChannel->state() != ChannelState::Open ||
+            !channelMatchesProtocol(*d->activeChannel)) {
+            return std::unexpected{ChannelActivationError::Internal};
+        }
+        auto held = LibreSCRS::SmartCard::Internal::CardTransaction::begin(*d->ownedConn);
+        if (!held) {
+            return std::unexpected{ChannelActivationError::ReaderError};
+        }
+        return Internal::makeActiveChannelHolder(
+            this, std::move(lock), std::make_unique<LibreSCRS::SmartCard::Internal::CardTransaction>(std::move(*held)));
+    }
+
     // ChipAuthRequest is reuse-only: the CA handshake needs a freshly read
     // DG14 and so is driven from inside the eMRTD read, never established from
     // scratch by the session. Honour it ONLY when a matching live channel is
@@ -807,7 +825,7 @@ CardSession::activateChannelWithSm(AppletAid aid, SmProtocolRequest protocol, Li
     //          other still reaches the Case 3 refusal.
     if (d->activeChannel && d->activeChannel->state() == ChannelState::Open &&
         channelMatchesProtocol(*d->activeChannel) && !d->activeChannel->supportsCrossAppletReuse() &&
-        d->activeChannel->currentApplet().empty() && !aid.empty() && aid == d->forgottenTunnelApplet) {
+        d->activeChannel->currentApplet().empty() && aid == d->forgottenTunnelApplet) {
         if (const auto failure = selectFailure(d->activeChannel->transmit(buildSelectAppletCommand(aid), token))) {
             return std::unexpected{*failure};
         }

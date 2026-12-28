@@ -4,15 +4,17 @@
 #pragma once
 
 /// @file
-/// @brief @ref LibreSCRS::Plugin::KeyData — one key of a card — and
-///        @ref LibreSCRS::Plugin::CanonicalPublicKey, the one place a public
-///        key is turned into its @ref LibreSCRS::Plugin::KeyId.
+/// @brief @ref LibreSCRS::Plugin::KeyData — one key of a card —,
+///        @ref LibreSCRS::Plugin::KeyUse — that key and its PIN as they stand
+///        before a use — and @ref LibreSCRS::Plugin::CanonicalPublicKey, the
+///        one place a public key is turned into its
+///        @ref LibreSCRS::Plugin::KeyId.
 ///
 /// @par Thread-safety
-/// Both types are plain value types; concurrent reads of one object are safe,
-/// a write needs external synchronisation (thread-compatible per API-POLICY
-/// §8). The four @ref LibreSCRS::Plugin::CanonicalPublicKey factories are pure
-/// functions and safe to call from any thread.
+/// All three types are plain value types; concurrent reads of one object are
+/// safe, a write needs external synchronisation (thread-compatible per
+/// API-POLICY §8). The four @ref LibreSCRS::Plugin::CanonicalPublicKey
+/// factories are pure functions and safe to call from any thread.
 ///
 /// @since 5.0
 
@@ -20,6 +22,7 @@
 #include <LibreSCRS/Export.h>
 #include <LibreSCRS/LocalizedText.h>
 #include <LibreSCRS/Plugin/KeyIdentity.h>
+#include <LibreSCRS/Plugin/PinStatusEntry.h>
 
 #include <cstdint>
 #include <expected>
@@ -193,6 +196,44 @@ struct KeyData
 
     /// Member-wise equality.
     [[nodiscard]] bool operator==(const KeyData&) const noexcept = default;
+};
+
+/// @brief One key and the PIN that protects it, as the card shows them right
+///        now.
+///
+/// What @ref CardPlugin::readKeyUse returns, and only when every read it
+/// needed succeeded. The life cycle of the key and the state of the PIN are
+/// read from the card by that call. The identity, the label and the
+/// capabilities of the key, and which PIN protects it, are those the plugin
+/// read when it listed the keys of the session, so a value is no proof that
+/// the same card is still in the reader.
+///
+/// @par Thread-safety
+/// Value type; thread-compatible.
+/// @since 5.0
+struct KeyUse
+{
+    /// The key, as @ref CardPlugin::readKeys describes it. It does not wait
+    /// for an activation step.
+    KeyData key;
+
+    /// The PIN @ref KeyData::pin of @ref key names; empty exactly when
+    /// @ref KeyData::protection is @ref KeyProtection::None. Of the entry
+    /// @ref PinStatusEntry::id, @ref PinStatusEntry::label,
+    /// @ref PinStatusEntry::kind, @ref PinStatusEntry::state,
+    /// @ref PinStatusEntry::retriesLeft, @ref PinStatusEntry::retriesMax,
+    /// @ref PinStatusEntry::usesLeft, @ref PinStatusEntry::usesMax,
+    /// @ref PinStatusEntry::unblocksLeft, @ref PinStatusEntry::minLength,
+    /// @ref PinStatusEntry::maxLength and @ref PinStatusEntry::protects are
+    /// those of @ref CardPlugin::getPINList. As there, a counter is empty when
+    /// the card does not give it, also beside @ref PinState::Operational.
+    /// Every other field says what can be done about the PIN. The card is not
+    /// asked for that here: those fields hold their default and offer nothing,
+    /// so read them from the list.
+    std::optional<PinStatusEntry> pin;
+
+    /// Member-wise equality.
+    [[nodiscard]] bool operator==(const KeyUse&) const noexcept = default;
 };
 
 /// @brief A public key in its canonical form, and the @ref KeyId that follows

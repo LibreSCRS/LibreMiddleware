@@ -14,6 +14,8 @@
 
 #include <LibreSCRS/Plugin/CardPlugin.h>
 #include <LibreSCRS/Plugin/CardPluginService.h>
+#include <LibreSCRS/Plugin/KeyData.h>
+#include <LibreSCRS/Plugin/KeyIdentity.h>
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
 #include <LibreSCRS/SmartCard/detail/ChannelInjection.h>
@@ -136,6 +138,26 @@ TEST(PluginSessionPath, ThePkcs15ProbeGoesPlain)
     EXPECT_FALSE(rig.probe("pkcs15"));
     EXPECT_FALSE(rig.plain.empty());
     EXPECT_TRUE(rig.raw.empty());
+}
+
+// A plugin without the read of one key and its PIN answers nothing and sends
+// nothing: the host pays for the listings alone. The probe before it shows
+// the wire was counted.
+TEST(PluginSessionPath, AKeyUseThePluginDoesNotReadSendsNothing)
+{
+    for (const std::string_view id : {"rs-health", "eu-vrc", "rs-eid", "emrtd", "pkcs15"}) {
+        SCOPED_TRACE(id);
+        WireRig rig(kGemaltoAtr);
+        (void)rig.probe(id);
+        EXPECT_GT(rig.plain.size() + rig.raw.size(), 0U);
+        rig.plain.clear();
+        rig.raw.clear();
+        const auto shipped = plugin(id);
+        ASSERT_NE(shipped, nullptr);
+        EXPECT_FALSE(shipped->readKeyUse(*rig.session, LibreSCRS::Plugin::KeyId{}).has_value());
+        EXPECT_TRUE(rig.plain.empty());
+        EXPECT_TRUE(rig.raw.empty());
+    }
 }
 
 TEST(PluginSessionPath, TheOpenScProbeSelectsPlainThenBindsRaw)

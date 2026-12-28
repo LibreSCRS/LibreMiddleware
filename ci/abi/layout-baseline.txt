@@ -128,6 +128,9 @@ LibreSCRS::Plugin::KeyData	  +56    struct LibreSCRS::Certificate::PublicKeyInfo
 LibreSCRS::Plugin::KeyData	sizeof=312 align=8
 LibreSCRS::Plugin::KeyId	  +0     struct std::array<unsigned char, 32> bytes
 LibreSCRS::Plugin::KeyId	sizeof=32 align=1
+LibreSCRS::Plugin::KeyUse	  +0     struct LibreSCRS::Plugin::KeyData key
+LibreSCRS::Plugin::KeyUse	  +312   class std::optional<struct LibreSCRS::Plugin::PinStatusEntry> pin
+LibreSCRS::Plugin::KeyUse	sizeof=608 align=8
 LibreSCRS::Plugin::LoadOutcome	  +0     class std::filesystem::path soPath
 LibreSCRS::Plugin::LoadOutcome	  +40    class std::basic_string<char> pluginId
 LibreSCRS::Plugin::LoadOutcome	  +72    Status status
@@ -303,6 +306,7 @@ Vtable for 'VtProbe'
   22 | std::vector<KeyData> LibreSCRS::Plugin::CardPlugin::doReadKeys(LibreSCRS::SmartCard::CardSession &) const
   23 | PINResult LibreSCRS::Plugin::CardPlugin::doUnblockPIN(LibreSCRS::SmartCard::CardSession &, const PinId &, const PinId &, const LibreSCRS::Secure::String &, const LibreSCRS::Secure::String &) const
   24 | bool LibreSCRS::Plugin::CardPlugin::doDepositPin(LibreSCRS::SmartCard::CardSession &, const PinId &, const LibreSCRS::Secure::String &)
+  25 | std::optional<KeyUse> LibreSCRS::Plugin::CardPlugin::doReadKeyUse(LibreSCRS::SmartCard::CardSession &, const KeyId &) const
 
 == plugin ABI sentinel ==
 inline constexpr std::uint32_t kCardPluginAbiVersion = 9;

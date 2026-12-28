@@ -16,7 +16,7 @@ CardFileObjectTests 5
 CardPluginContainmentTests 10
 CardPluginDecipherDefaultTest 2
 CardSessionApiInvariantTest 1
-CardSessionByteTransportTest 46
+CardSessionByteTransportTest 48
 CardSessionOpenTests 4
 CardStateConsentHwTest 6
 CardStateHwTest 18
@@ -72,7 +72,7 @@ OpenScBridgeTests 28
 OpenScPluginUnitTests 2
 OpenScSrbEid2HwTest 1
 OpenscChangePinSelectorTests 17
-OpenscChannelLifecycleTests 265
+OpenscChannelLifecycleTests 281
 OpenscFirstListingBudgetTests 1
 OpenscKeyPairingTests 31
 OpenscPinLifecycleTests 25
@@ -92,7 +92,7 @@ PinFamilyQuirksTests 10
 PinGuardTests 6
 PinLifecycleDerivationTests 58
 PinLifecycleFieldsTests 4
-PinLifecycleVirtualsTests 6
+PinLifecycleVirtualsTests 7
 PivAidPatchTest 1
 Pkcs15CardCommandTests 89
 Pkcs15CardStateTests 106
@@ -110,7 +110,7 @@ Pkcs15SecondSuiteScenarioTests 13
 Pkcs15SignByKeyIdTests 13
 PluginAbiVersionTest 1
 PluginIntegrationTests 7
-PluginSessionPathTests 13
+PluginSessionPathTests 14
 PluginSigningKeyTests 26
 PluginTests 24
 PreReadAuthDerivationTests 5

@@ -703,6 +703,104 @@ TEST_F(CardSessionByteTransportTest, ARawSelectIsJudgedInEitherLengthForm)
     }
 }
 
+// An empty application takes the open tunnel where it stands: nothing is
+// sent, and what the tunnel records of its application is left alone, for a
+// tunnel that can switch applications and for one bound to a single one.
+TEST_F(CardSessionByteTransportTest, NoApplicationTakesTheOpenTunnelAsItStands)
+{
+    for (const SmProtocolRequest& protocol : {SmProtocolRequest{PaceRequest{}}, SmProtocolRequest{BacRequest{}}}) {
+        const bool bound = std::holds_alternative<BacRequest>(protocol);
+        SCOPED_TRACE(bound ? "BAC" : "PACE");
+        auto channel = std::make_unique<FakeChannel>(kAid, ChannelState::Open, /*carriesSm=*/true,
+                                                     /*crossAppletReuse=*/!bound);
+        auto* tunnel = channel.get();
+        ChannelInjector::installForTesting(*session, std::move(channel), protocol);
+        const auto takeAsItStands = [&] {
+            auto holder = session->activateChannelWithSm(AppletAid{}, protocol, LibreSCRS::CancelToken{});
+            ASSERT_TRUE(holder.has_value()) << "error " << static_cast<int>(holder.error());
+            EXPECT_TRUE(holder->isActive());
+            EXPECT_TRUE(session->isTransactionHeld());
+        };
+
+        takeAsItStands();
+        EXPECT_EQ(tunnel->currentApplet(), kAid);
+        session->forgetCurrentApplet();
+        takeAsItStands();
+        EXPECT_TRUE(tunnel->currentApplet().empty());
+
+        EXPECT_FALSE(session->isTransactionHeld());
+        EXPECT_EQ(tunnel->transmits(), 0);
+        EXPECT_EQ(session->activatedProtocol(), std::optional{protocol});
+
+        // The application is selected again when it is next asked for by name.
+        {
+            auto holder = session->activateChannelWithSm(kAid, protocol, LibreSCRS::CancelToken{});
+            ASSERT_TRUE(holder.has_value()) << "error " << static_cast<int>(holder.error());
+        }
+        ASSERT_EQ(tunnel->transmits(), 1);
+        EXPECT_EQ(AppletAid::fromBytes(tunnel->lastWrappedCommand().data), kAid);
+        EXPECT_EQ(tunnel->currentApplet(), kAid);
+    }
+    EXPECT_TRUE(plainCommands.empty());
+    EXPECT_TRUE(rawCommands.empty());
+}
+
+// Without an open tunnel of the protocol asked for there is nothing to take:
+// no tunnel is started although its secret is there, nobody is asked for one,
+// and a channel that is there stays.
+TEST_F(CardSessionByteTransportTest, NoApplicationStartsNoTunnel)
+{
+    session->setPaceSecret(LibreSCRS::Auth::PaceSecretKind::Can, LibreSCRS::Secure::String{"123456"});
+    LibreSCRS::SecureChannel::BacInput input;
+    input.documentNumber = LibreSCRS::Secure::String{"L898902C3"};
+    input.dateOfBirth = LibreSCRS::Secure::String{"740812"};
+    input.dateOfExpiry = LibreSCRS::Secure::String{"120415"};
+    session->setBacInput(std::move(input));
+    int asked = 0;
+    session->setCredentialProvider([&asked](const LibreSCRS::Auth::AuthRequirement&) {
+        ++asked;
+        return LibreSCRS::Auth::CredentialResult::cancelled();
+    });
+    const SmProtocolRequest pace = PaceRequest{LibreSCRS::Auth::PaceSecretKind::Can}, bac = BacRequest{};
+    struct Row
+    {
+        const char* what;
+        std::optional<ChannelState> state;
+        bool carriesSm;
+        std::optional<SmProtocolRequest> recorded;
+        SmProtocolRequest asked;
+    };
+    const Row rows[] = {
+        {"no channel, PACE", std::nullopt, false, std::nullopt, pace},
+        {"no channel, BAC", std::nullopt, false, std::nullopt, bac},
+        {"failed", ChannelState::Failed, true, pace, pace},
+        {"closed", ChannelState::Closed, true, pace, pace},
+        {"failed BAC", ChannelState::Failed, true, bac, bac},
+        {"another protocol", ChannelState::Open, true, bac, pace},
+        {"a plain channel", ChannelState::Open, false, std::nullopt, pace},
+    };
+    for (const auto& row : rows) {
+        SCOPED_TRACE(row.what);
+        session->clearActiveChannel();
+        FakeChannel* channel = row.state ? install(*row.state, row.carriesSm, row.recorded) : nullptr;
+        plainCommands.clear();
+        rawCommands.clear();
+
+        auto holder = session->activateChannelWithSm(AppletAid{}, row.asked, LibreSCRS::CancelToken{});
+
+        ASSERT_FALSE(holder.has_value());
+        EXPECT_EQ(holder.error(), ChannelActivationError::Internal);
+        EXPECT_TRUE(plainCommands.empty());
+        EXPECT_TRUE(rawCommands.empty());
+        EXPECT_EQ(asked, 0);
+        ASSERT_EQ(session->channelState(), row.state) << "the channel that was there is gone";
+        if (channel != nullptr) {
+            EXPECT_EQ(channel->transmits(), 0);
+            EXPECT_EQ(channel->currentApplet(), kAid);
+        }
+    }
+}
+
 TEST_F(CardSessionByteTransportTest, ARefusedSelectThroughATunnelBoundToTheAppletHandsOutNoHolder)
 {
     const SmProtocolRequest bac = BacRequest{};

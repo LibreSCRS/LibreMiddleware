@@ -52,22 +52,22 @@ namespace LibreSCRS::Plugin {
 ///       @ref LibreSCRS::Plugin::KeyData, @ref LibreSCRS::Plugin::KeyId,
 ///       @ref LibreSCRS::Plugin::PinId and @ref LibreSCRS::Plugin::Pairing.
 ///       The key-taking and PIN-naming virtuals of
-///       @ref LibreSCRS::Plugin::CardPlugin take a `KeyId` or a `PinId` in
-///       the slots they already had, and three slots are appended at the end
-///       of its table, in this order: `doReadKeys`, `doUnblockPIN`,
-///       `doDepositPin`. @ref LibreSCRS::Plugin::CertificateData lost
-///       `keyFID`, `ckaId`, `alwaysAuthenticate`, `canDerive` and
-///       `canSignPss` and gained `pairing` and `key`;
+///       @ref LibreSCRS::Plugin::CardPlugin take a `KeyId` or a `PinId` in the
+///       slots they already had, and four slots are appended at the end of its
+///       table, in this order: `doReadKeys`, `doUnblockPIN`, `doDepositPin`,
+///       `doReadKeyUse`. @ref LibreSCRS::Plugin::CertificateData lost
+///       `keyFID`, `ckaId`, `alwaysAuthenticate`, `canDerive` and `canSignPss`
+///       and gained `pairing` and `key`;
 ///       @ref LibreSCRS::Plugin::PinStatusEntry lost `reference`,
 ///       `keyActivationPending`, `keyActivatable` and `keyActivationGuidance`
 ///       and gained `id`, `unblockedBy` and `protects`;
 ///       @ref LibreSCRS::Plugin::SignResultOutcome::KeyMismatch is appended.
 ///
-///       The eleven entry points of @ref LibreSCRS::Plugin::CardPlugin that
+///       The twelve entry points of @ref LibreSCRS::Plugin::CardPlugin that
 ///       are non-virtual wrappers over a `do…` virtual are `readCard`,
-///       `readCertificates`, `readKeys`, `getPINList`, `changePIN`,
-///       `unblockPIN`, `sign`, `decipher`, `activateTransportPin`,
-///       `activateSigningKey` and `depositPin`.
+///       `readCertificates`, `readKeys`, `readKeyUse`, `getPINList`,
+///       `changePIN`, `unblockPIN`, `sign`, `decipher`,
+///       `activateTransportPin`, `activateSigningKey` and `depositPin`.
 ///
 ///       The number stays 9 through all of this because v9 has not been
 ///       released: a host and its plugins are rebuilt from one revision.

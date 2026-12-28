@@ -1368,7 +1368,8 @@ ChannelRunReport runWithChannelPtr(OpenSCSession& s, LibreSCRS::SecureChannel::I
 }
 
 ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession, OpenSCSession& s,
-                                 LibreSCRS::CancelToken token, const std::function<void(OpenSCSession&)>& fn)
+                                 LibreSCRS::CancelToken token, const std::function<void(OpenSCSession&)>& fn,
+                                 ChannelEntry entry)
 {
     // A credential-provider callback must NOT synchronously invoke another
     // plugin operation on the same session: the per-session mutex is
@@ -1422,7 +1423,13 @@ ChannelRunReport runUnderChannel(LibreSCRS::SmartCard::CardSession& cardSession,
             LibreSCRS::SmartCard::PaceRequest{LibreSCRS::Auth::PaceSecretKind::Can}};
         if (auto live = cardSession.activatedProtocol())
             req = *live;
-        auto holderResult = cardSession.activateChannelWithSm(pkcs15AppletAid(), req, token);
+        const bool asItStands = entry == ChannelEntry::AsItStands;
+        // The bind needs the application selected.
+        if (asItStands && (!s.bound || !(s.requiresPace || s.boundUnderChannel)))
+            return {};
+        // An empty AID takes the open channel and never establishes one.
+        auto holderResult = cardSession.activateChannelWithSm(
+            asItStands ? LibreSCRS::SmartCard::AppletAid{} : pkcs15AppletAid(), req, token);
         if (!holderResult) {
             // Activation failure never tears card state down: a still-bound
             // session stays bound (nothing leaked), and the next operation
@@ -2412,6 +2419,23 @@ std::vector<KeyPlace> keyPlacesOf(const sc_pkcs15_card_t& card, const KeyTableBu
     return places;
 }
 
+/// What the life cycle @p lifeCycle the card showed for @p key changes in it:
+/// a key that waits for its activation, or one the card refuses every use of.
+/// Returns whether the key is active, which a key that shows none is.
+bool applyKeyLifeCycle(LibreSCRS::Plugin::KeyData& key, int lifeCycle)
+{
+    if (lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated) {
+        key.activationPending = true;
+    } else if (lifeCycle == ::pkcs15::kSdoLifeCycleInitialising || lifeCycle == ::pkcs15::kSdoLifeCycleTerminated) {
+        // The card refuses every use of such a key.
+        key.canSign = false;
+        key.canDecipher = false;
+        key.canDerive = false;
+        key.canSignPss = false;
+    }
+    return lifeCycle == ::pkcs15::kSdoLifeCycleActive || lifeCycle == -1;
+}
+
 } // namespace
 
 KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
@@ -2509,18 +2533,9 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
         const auto& place = places[p];
         const int lifeCycle = keyReads[p]->lifeCycle;
         auto& object = keyReads[p]->object;
-        auto& key = keys[place.index];
-        if (lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated) {
-            key.activationPending = true;
-            if (object.type != 0)
-                keyObjects[place.index] = std::move(object);
-        } else if (lifeCycle == ::pkcs15::kSdoLifeCycleInitialising || lifeCycle == ::pkcs15::kSdoLifeCycleTerminated) {
-            // The card refuses every use of such a key.
-            key.canSign = false;
-            key.canDecipher = false;
-            key.canDerive = false;
-            key.canSignPss = false;
-        }
+        (void)applyKeyLifeCycle(keys[place.index], lifeCycle);
+        if (lifeCycle == ::pkcs15::kSdoLifeCycleDeactivated && object.type != 0)
+            keyObjects[place.index] = std::move(object);
     }
 
     // For each key that waits for its activation, the PIN its record names,
@@ -2615,6 +2630,66 @@ KeyListing keyListingOf(OpenSCSession& session, const KeyTableSources& sources)
 std::vector<LibreSCRS::Plugin::KeyData> readKeysOf(OpenSCSession& session, const KeyTableSources& sources)
 {
     return keyListingOf(session, sources).keys;
+}
+
+std::optional<LibreSCRS::Plugin::KeyUse> keyUseOf(OpenSCSession& session, const KeyTableSources& sources,
+                                                  const LibreSCRS::Plugin::KeyId& key)
+{
+    if (!session.keyTable || session.card == nullptr || session.p15card == nullptr || sources.readKeyState == nullptr ||
+        sources.readPinState == nullptr || !readsStateFromCard(driverShortNameOf(session.card)) ||
+        keptTableRefuses(session, key))
+        return std::nullopt;
+    auto& p15card = *session.p15card;
+
+    // One key carries the id: the table was asked above.
+    const KeyTableBuild kept{*session.keyTable, session.keyObjects, true};
+    const auto& keys = kept.table.keys;
+    const auto places = keyPlacesOf(p15card, kept);
+    const auto place = std::ranges::find_if(places, [&](const KeyPlace& at) { return keys[at.index].id == key; });
+    if (place == places.end())
+        return std::nullopt;
+    LibreSCRS::Plugin::KeyUse use{.key = keys[place->index], .pin = std::nullopt};
+
+    auto pinObjs = allObjectsOfType(&p15card, SC_PKCS15_TYPE_AUTH_PIN);
+    const auto rows = pinTableOf(p15card, pinObjs.data(), static_cast<int>(pinObjs.size()));
+    const bool needsPin = use.key.protection != LibreSCRS::Plugin::KeyProtection::None;
+    const auto row = needsPin ? onePinRowOf(use.key, rows) : std::nullopt;
+    if (needsPin &&
+        (!row ||
+         !pinCanBeAsked(p15card, *static_cast<const sc_pkcs15_auth_info_t*>(rows[*row].object->data), rows[*row].id)))
+        return std::nullopt;
+
+    StatePass pass(session.card);
+    int lifeCycle = -1;
+    ::pkcs15::SdoObject keyObject;
+    const int keyRc = sources.readKeyState(&p15card, place->df, static_cast<unsigned int>(place->info->key_reference),
+                                           &lifeCycle, &keyObject, pass.current());
+    if (keyRc != SC_SUCCESS || !applyKeyLifeCycle(use.key, lifeCycle))
+        return std::nullopt;
+    if (!row)
+        return use;
+
+    // The entry is made with every row at hand: the kind of a PIN follows from
+    // what the records of the others say of it.
+    std::vector<PinStateOutcome> states(rows.size());
+    PinStateOutcome& asked = states[*row];
+    ::pkcs15::SdoObject pinObject;
+    if (sources.readPinState(&p15card, rows[*row].object, rows[*row].id, &asked.facts, &pinObject, pass.current()) !=
+        SC_SUCCESS)
+        return std::nullopt;
+    asked.kind = PinStateOutcome::Kind::Read;
+    const auto entries = buildPinStatusEntries(p15card, pinObjs.data(), static_cast<int>(pinObjs.size()),
+                                               driverShortNameOf(session.card), keys, states);
+    const auto entry = std::ranges::find(entries, rows[*row].id, &LibreSCRS::Plugin::PinStatusEntry::id);
+    if (entry == entries.end())
+        return std::nullopt;
+    use.pin = *entry;
+    // Its conditions were not asked: what the family allows is not offered in
+    // place of the card's answer.
+    use.pin->canChange = false;
+    use.pin->activatable = false;
+    use.pin->unblockable = false;
+    return use;
 }
 
 namespace {
@@ -4229,6 +4304,39 @@ public:
         return true;
     }
 
+    // One key and its PIN, on the row that reads state from the card. What the
+    // session already knows to have no answer is refused before the channel.
+    // Each read selects its DF from the root, so an open channel is taken as
+    // it stands and the application is not selected first. Where there is no
+    // answer the host makes the listings, and those may open a channel: this
+    // read never does, and is not repeated when the channel ends in it.
+    std::optional<LibreSCRS::Plugin::KeyUse> doReadKeyUse(LibreSCRS::SmartCard::CardSession& cardSession,
+                                                          const LibreSCRS::Plugin::KeyId& key) const override
+    {
+        auto s = pinnedSession(cardSession);
+        if (!s)
+            return std::nullopt;
+        {
+            std::lock_guard lock(s->opMutex);
+            if (!s->keyTable || !mayReadStateFromCard(*s) || LibreSCRS::OpenSc::keptTableRefuses(*s, key))
+                return std::nullopt;
+        }
+        std::optional<LibreSCRS::Plugin::KeyUse> result;
+        const auto run = LibreSCRS::OpenSc::runUnderChannel(
+            cardSession, *s, LibreSCRS::CancelToken{},
+            [&](OpenSCSession& session) {
+                if (session.p15card != nullptr)
+                    result = LibreSCRS::OpenSc::keyUseOf(session, LibreSCRS::OpenSc::keyTableSourcesOf(session.p15card),
+                                                         key);
+            },
+            LibreSCRS::OpenSc::ChannelEntry::AsItStands);
+        if (run.channelFatal) {
+            (void)cardSession.discardFailedChannel();
+            return std::nullopt;
+        }
+        return result;
+    }
+
     void clearCredentials(LibreSCRS::SmartCard::CardSession& cardSession) noexcept override
     {
         try {
@@ -4243,6 +4351,15 @@ public:
     }
 
 private:
+    /// Whether the card of @p session is on the row that reads state from the
+    /// card, or, not bound yet, may turn out to be. Asked under the session's
+    /// operation lock.
+    static bool mayReadStateFromCard(const OpenSCSession& session)
+    {
+        return session.bound ? LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(session.card))
+                             : session.requiresPace || session.rowReadsState;
+    }
+
     /// A life cycle step that only the row which reads state from the card
     /// has: @p onTheCard inside the session's channel on that row, and
     /// @p otherwise -- the default of the class, with no command -- on
@@ -4258,10 +4375,7 @@ private:
             return otherwise();
         {
             std::lock_guard lock(s->opMutex);
-            const bool thisRow =
-                s->bound ? LibreSCRS::OpenSc::readsStateFromCard(LibreSCRS::OpenSc::driverShortNameOf(s->card))
-                         : s->requiresPace || s->rowReadsState;
-            if (!thisRow)
+            if (!mayReadStateFromCard(*s))
                 return otherwise();
         }
         LibreSCRS::Plugin::PINResult result;

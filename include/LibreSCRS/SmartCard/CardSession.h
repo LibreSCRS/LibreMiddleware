@@ -344,6 +344,15 @@ public:
     ///        invoked; on @c PaceWrongSecret the cache entry is evicted
     ///        and the prompt re-issued up to a small retry cap.
     ///
+    /// An empty @p aid takes the open secure-messaging channel of @p protocol
+    /// where it stands, for a caller that selects every file it reads from the
+    /// root: nothing is selected and nothing is established. No command is
+    /// sent, and the application the channel records, or has forgotten, stays
+    /// as it is; the caller's own SELECTs then change it as @ref transmit
+    /// describes. Without such a channel the result is @c Internal: the
+    /// credential provider is not asked, and a channel the session holds is
+    /// not dropped.
+    ///
     /// A reader that fails to carry an exchange is reported as
     /// @c ReaderError, never as a wrong secret, a missing capability or a
     /// downgrade, in each of these places:
