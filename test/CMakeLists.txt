@@ -138,7 +138,10 @@ target_include_directories(RsEidCoreTests PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/smartcard/src
     ${CMAKE_CURRENT_SOURCE_DIR}/../lib/LibreSCRS/include
 )
-target_compile_definitions(RsEidCoreTests PRIVATE LIBRESCRS_INTERNAL_BUILD)
+target_compile_definitions(RsEidCoreTests PRIVATE
+    LIBRESCRS_INTERNAL_BUILD
+    BUNDLED_CERTIFICATES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/certificates"
+)
 gtest_discover_tests(RsEidCoreTests)
 
 # rs-eid plugin test: drives the real, dlopen'd rs-eid-plugin.so through

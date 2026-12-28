@@ -17,6 +17,9 @@
 namespace LibreSCRS::RsEId::Core {
 
 /// @brief Trust anchors a card Security Object is validated against.
+///
+/// Every certificate added is trusted as it is, whether an authority or a
+/// document signer, and no verdict against this store says anything about time.
 class TrustStore
 {
 public:

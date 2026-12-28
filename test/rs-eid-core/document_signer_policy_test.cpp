@@ -55,7 +55,7 @@ X509Ptr certWithSubjectAndIssuerCn(const std::string& subjectCn, const std::stri
 
 TEST(DocumentSignerPolicy, AcceptsGen2ResursiIssuer)
 {
-    // Current live signer StrongSecurityFormat_09 is issued by "MUPCA Resursi".
+    // The StrongSecurityFormat signers are issued by "MUPCA Resursi".
     auto c = certWithIssuerCn("MUPCA Resursi");
     EXPECT_TRUE(signerIsMupDocumentSigner(c.get()));
 }

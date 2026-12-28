@@ -36,11 +36,13 @@ directory are loaded too, and nothing deeper or outside is looked at.
   resource intermediate of each generation that issues cards still in
   field use (`MUPCA Root 3` / `MUPCA Resursi 3` from 2014, `MUP Root
   CA 4` / `MUP Resursi CA 4` from 2020).
-- `rs-mup-format/` — card personalisation chain: the
-  `StrongSecurityFormat` document signer issued by `MUPCA Resursi`
-  (`StrongSecurityFormat_09`, notBefore 2021-08-05, notAfter
-  2026-08-05). Its successor has to be added here once MUP publishes
-  one; the earlier signers of this line are archived, see below.
+- `rs-mup-format/` — card personalisation: the `StrongSecurityFormat`
+  document signers issued by `MUPCA Resursi`, `_06` to `_09`, valid
+  between 2013 and 2026. Each is an anchor by itself, because the
+  certificate of `MUPCA Resursi` is one OpenSSL rejects (see below). All
+  of them have expired and all of them stay: a card is valid for years
+  after the certificate that signed its data. Newer cards carry a signer
+  under `MUP Resursi CA 4` and need no file here.
 
 This list is load-bearing: a test asserts that the subdirectories named
 here and the subdirectories on disk are the same set, in both
@@ -48,11 +50,11 @@ directions. Adding or removing one means editing this section.
 
 ## Superseded material
 
-Earlier MUP CA generations, the superseded formatization signers, and
-the unrelated Chamber of Commerce root are not bundled. Most of them
+Earlier MUP CA generations, the formatization signers of other lines,
+and the unrelated Chamber of Commerce root are not bundled. Most of them
 cannot be loaded at all: their `serialNumber` uses non-minimal DER
-INTEGER encoding, which OpenSSL 3.5+ rejects; the few that parse are
-expired or outside the chains this bundle anchors.
+INTEGER encoding, which OpenSSL 3.5+ rejects; the few that parse
+sign no card data.
 
 When in doubt, prefer adding a TL configuration over bundling new
 files here.

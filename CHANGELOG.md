@@ -948,6 +948,14 @@ Notable user-visible changes per release. Format follows
   mode was not offered for it unless the card itself said who may change it.
   Both plugins now take the directory from the same place.
 
+- **An identity card is no longer called invalid because the certificate that
+  signed its data has expired.** A card is valid for years after its signer,
+  so the end of a signer's validity, or of an authority above it, is not held
+  against the card; a changed file still is. Four signers of an older
+  authority, with certificates valid between 2013 and 2026, are bundled, and
+  each is trusted by itself, because OpenSSL does not load the certificate of
+  that authority.
+
 - **A key whose directory record leaves its length out signs with PKCS#1
   v1.5.** The padding was made for a length of zero and the call failed before
   the card was asked. 2048 bits are now assumed, as for PSS.

@@ -108,9 +108,57 @@ TEST(CardVerifierPin, RejectsUntrustedSignerAsInvalid)
     auto leaf = issue("StrongSecurityFormat", foreignResursi.cert.get(), foreignResursi.key.get(), false, 3);
     auto sod = makeSod(leaf.cert.get(), leaf.key.get());
 
-    // Only the intermediate is added, not the root → chain cannot terminate at a trusted
-    // anchor. Even though the issuer CN says "Resursi", the chain fails first.
-    EXPECT_EQ(runVerifyCard({&foreignResursi}, sod), VerificationResult::Invalid);
+    // The store holds another authority of the same name. Even though the issuer CN says
+    // "Resursi", the chain fails first.
+    auto root = issue("Test MUP Root", nullptr, nullptr, true, 4);
+    auto resursi = issue("MUPCA Resursi", root.cert.get(), root.key.get(), true, 5);
+    EXPECT_EQ(runVerifyCard({&root, &resursi}, sod), VerificationResult::Invalid);
+}
+
+// A card outlives the certificate that signed its data, so a validity that has ended,
+// of the signer or of an authority above it, says nothing against the card.
+TEST(CardVerifierPin, AnExpiredSignerIsNoFaultOfTheCard)
+{
+    for (const bool authorityExpired : {false, true}) {
+        SCOPED_TRACE(authorityExpired);
+        ResursiChain chain;
+        chain.root = issue("Test MUP Root", nullptr, nullptr, true, 1, authorityExpired);
+        chain.resursi = issue("MUPCA Resursi", chain.root.cert.get(), chain.root.key.get(), true, 2, authorityExpired);
+        chain.leaf = issue("StrongSecurityFormat", chain.resursi.cert.get(), chain.resursi.key.get(), false, 3, true);
+        auto files = withSignedObjects(profileOf("ID"), citizenFiles(), chain);
+        EXPECT_EQ(runVerifyCard({&chain.root, &chain.resursi}, makeSod(chain.leaf.cert.get(), chain.leaf.key.get())),
+                  VerificationResult::Valid);
+        EXPECT_EQ(runVerifyFixedData({&chain.root, &chain.resursi}, files), VerificationResult::Valid);
+
+        std::swap(files[0x0F02], files[0x0F03]);
+        EXPECT_EQ(runVerifyFixedData({&chain.root, &chain.resursi}, files), VerificationResult::Invalid);
+    }
+}
+
+// Any anchor ends the chain, the issuing authority without its root or the signer itself:
+// the authority that issued the older signers has a certificate OpenSSL does not load.
+// Another signer of the same name is not that anchor.
+TEST(CardVerifierPin, AnAnchoredSignerNeedsNoIssuerInTheStore)
+{
+    ResursiChain chain;
+    EXPECT_EQ(runVerifyCard({&chain.resursi}, makeSod(chain.leaf.cert.get(), chain.leaf.key.get())),
+              VerificationResult::Valid);
+    const auto files = withSignedObjects(profileOf("ID"), citizenFiles(), chain);
+    EXPECT_EQ(runVerifyCard({&chain.leaf}, makeSod(chain.leaf.cert.get(), chain.leaf.key.get())),
+              VerificationResult::Valid);
+    EXPECT_EQ(runVerifyFixedData({&chain.leaf}, files), VerificationResult::Valid);
+
+    ResursiChain other;
+    EXPECT_EQ(runVerifyFixedData({&other.leaf}, files), VerificationResult::Invalid);
+}
+
+// An anchored citizen certificate is still not a document signer.
+TEST(CardVerifierPin, AnAnchoredCitizenCertificateIsStillUnknown)
+{
+    auto root = issue("Test MUP Root", nullptr, nullptr, true, 1);
+    auto gradjani = issue("MUPCA Gradjani", root.cert.get(), root.key.get(), true, 2);
+    auto citizen = issue("Citizen Signing Cert", gradjani.cert.get(), gradjani.key.get(), false, 3);
+    EXPECT_EQ(runVerifyCard({&citizen}, makeSod(citizen.cert.get(), citizen.key.get())), VerificationResult::Unknown);
 }
 
 // The card-DATA attestation path: a resursi-signed SOD whose nine slots match the

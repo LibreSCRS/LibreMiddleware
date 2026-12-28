@@ -70,8 +70,10 @@ struct KeyCert
 };
 
 /// Issue a certificate with subject CN @p cn signed by @p issuer (self-signed
-/// when both issuer arguments are null). @p isCa sets a critical CA:TRUE.
-inline KeyCert issue(const std::string& cn, const X509* issuer, EVP_PKEY* issuerKey, bool isCa, long serial)
+/// when both issuer arguments are null). @p isCa sets a critical CA:TRUE,
+/// @p expired a validity that ended an hour ago.
+inline KeyCert issue(const std::string& cn, const X509* issuer, EVP_PKEY* issuerKey, bool isCa, long serial,
+                     bool expired = false)
 {
     KeyCert kc;
     kc.key = PkeyPtr(EVP_RSA_gen(2048));
@@ -80,8 +82,8 @@ inline KeyCert issue(const std::string& cn, const X509* issuer, EVP_PKEY* issuer
 
     X509_set_version(c, 2);
     ASN1_INTEGER_set(X509_get_serialNumber(c), serial);
-    X509_gmtime_adj(X509_getm_notBefore(c), -3600);
-    X509_gmtime_adj(X509_getm_notAfter(c), 3600 * 24 * 365);
+    X509_gmtime_adj(X509_getm_notBefore(c), expired ? -7200 : -3600);
+    X509_gmtime_adj(X509_getm_notAfter(c), expired ? -3600 : 3600 * 24 * 365);
     X509_set_pubkey(c, kc.key.get());
 
     X509_NAME* subj = X509_get_subject_name(c);

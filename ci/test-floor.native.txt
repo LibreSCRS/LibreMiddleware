@@ -119,8 +119,8 @@ ProbeOrderTests 3
 ReadLengthPolicyTests 26
 RefuseEmptySecretTests 3
 RevocationClientTests 30
-RsEidCoreTests 70
-RsEidDriverTests 43
+RsEidCoreTests 71
+RsEidDriverTests 46
 RsEidPluginTests 13
 ScriptedSdoCardTests 63
 SdoConditionTests 45

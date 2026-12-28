@@ -7,10 +7,13 @@
 #include "rs_trust_store.h"
 #include "synthetic_annex.h"
 
+#include <openssl/x509.h>
 #include <openssl/x509_vfy.h>
 
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <random>
 
 using namespace LibreSCRS::RsEId::Core;
@@ -61,12 +64,17 @@ std::vector<std::uint8_t> someContent()
     return std::vector<std::uint8_t>(32, 0x5A);
 }
 
+std::vector<std::uint8_t> bytesOf(const std::filesystem::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
 } // namespace
 
-// The two ways of adding an anchor do not treat validity windows alike, and that
-// split is long-standing behaviour on shipped cards. Pinned here so a refactor
-// cannot quietly switch expired anchors on for the byte-wise path.
-TEST(RsTrustStore, ByteWiseAnchorStillHonoursValidityWindow)
+// Both ways of adding an anchor judge alike: the chain builds although the signer's
+// validity has ended, and the signer is simply not ours.
+TEST(RsTrustStore, ByteWiseAnchorIgnoresValidityWindow)
 {
     const auto fixture = Fx::makeSignedObject(someContent(), /*expiredSigner=*/true);
     ASSERT_FALSE(fixture.signerCertDer.empty());
@@ -76,7 +84,7 @@ TEST(RsTrustStore, ByteWiseAnchorStillHonoursValidityWindow)
     ASSERT_EQ(anchorCount(trust), 1);
 
     const auto report = verifySignedObject(fixture.cms, std::span<const SlotInput>{}, trust);
-    EXPECT_EQ(report.signer, VerificationResult::Invalid);
+    EXPECT_EQ(report.signer, VerificationResult::Unknown);
 }
 
 TEST(RsTrustStore, FolderAnchorIgnoresValidityWindow)
@@ -88,9 +96,34 @@ TEST(RsTrustStore, FolderAnchorIgnoresValidityWindow)
     trust.loadFromFolder(dir.str());
     ASSERT_EQ(anchorCount(trust), 1);
 
-    // Chain builds despite the closed window; the signer is simply not ours.
     const auto report = verifySignedObject(fixture.cms, std::span<const SlotInput>{}, trust);
     EXPECT_EQ(report.signer, VerificationResult::Unknown);
+}
+
+// Every signer of card data the bundle ships is accepted with the bundle alone,
+// whatever today's date: cards they signed stay in use for years after them.
+TEST(RsTrustStore, EveryBundledDocumentSignerIsAccepted)
+{
+    const std::filesystem::path bundle = BUNDLED_CERTIFICATES_DIR;
+    TrustStore trust;
+    std::vector<std::filesystem::path> signers;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(bundle)) {
+        if (entry.path().extension() != ".cer")
+            continue;
+        trust.addCertificate(bytesOf(entry.path()));
+        if (entry.path().parent_path().filename() == "rs-mup-format")
+            signers.push_back(entry.path());
+    }
+    ASSERT_EQ(signers.size(), 4U);
+    for (const auto& path : signers) {
+        SCOPED_TRACE(path.filename().string());
+        const auto der = bytesOf(path);
+        const std::uint8_t* p = der.data();
+        const std::unique_ptr<X509, decltype(&X509_free)> cert(d2i_X509(nullptr, &p, static_cast<long>(der.size())),
+                                                               &X509_free);
+        ASSERT_NE(cert, nullptr);
+        EXPECT_EQ(verifySignerTrust(trust, cert.get()), VerificationResult::Valid);
+    }
 }
 
 TEST(RsTrustStore, MissingFolderIsNotAnError)

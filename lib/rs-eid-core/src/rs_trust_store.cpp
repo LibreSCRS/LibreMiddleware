@@ -22,6 +22,16 @@ struct TrustStore::Impl
     Impl()
     {
         store = X509_STORE_new();
+        if (!store) {
+            return;
+        }
+        // NO_CHECK_TIME: a card is valid for years after the certificate that
+        // signed its data, so an expired signer is the ordinary case. The time
+        // of signing is no better a test: the signer writes it.
+        // PARTIAL_CHAIN: every certificate added is an anchor as it is. The
+        // authority that issued the older document signers has a certificate
+        // OpenSSL does not load, so those signers are anchors themselves.
+        X509_STORE_set_flags(store, X509_V_FLAG_NO_CHECK_TIME | X509_V_FLAG_PARTIAL_CHAIN);
     }
 
     ~Impl()
@@ -58,11 +68,6 @@ void TrustStore::loadFromFolder(const std::string& folderPath)
     if (!impl->store || folderPath.empty()) {
         return;
     }
-    // Folder-loaded anchors skip the validity window, matching the reference
-    // implementation. Anchors added byte-wise deliberately do not: that split is
-    // long-standing behaviour on shipped cards and is not this refactor's to change.
-    X509_STORE_set_flags(impl->store, X509_V_FLAG_NO_CHECK_TIME);
-
     std::error_code ec;
     if (!std::filesystem::exists(folderPath, ec) || ec) {
         return;
