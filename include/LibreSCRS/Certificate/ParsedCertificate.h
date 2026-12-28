@@ -83,7 +83,8 @@ struct LIBRESCRS_PUBLIC_API PublicKeyInfo
     int bitLength{0};
     /// @brief Public-key algorithm OID as parsed from SubjectPublicKeyInfo.
     ObjectIdentifier algorithmOid;
-    /// @brief Named-curve OID for ECDSA/EdDSA keys; empty otherwise.
+    /// @brief Name of the curve of an EC key as OpenSSL spells it (e.g.
+    ///        "prime256v1", "secp384r1"), not a dotted OID; empty otherwise.
     std::string curveOid;
 
     /// @brief Defaulted byte-identity equality.

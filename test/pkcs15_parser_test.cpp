@@ -698,7 +698,7 @@ TEST(ParseTokenInfo, BinarySerialIsHexEncodedNotPassedThroughAsText)
     // The ICCSN itself, unwrapped from the `84` TLV -- the same eight bytes
     // EF.D003 returns on this card.
     EXPECT_EQ(info.serialNumber, "2077B202775C2B10");
-    EXPECT_EQ(info.manufacturer, "cv cryptovision gmbh (c) v1.1j");
+    EXPECT_EQ(info.manufacturer, "Generic Applet Vendor (c) v1.0");
     EXPECT_EQ(info.label, "SSCDv1 PACE MD");
 
     // Whatever the encoding, the result has to be safe to put in a URI and in

@@ -11,9 +11,9 @@
 #include <LibreSCRS/Signing/VisualSignatureParams.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <future>
 #include <string>
 #include <string_view>
@@ -280,14 +280,21 @@ TEST(VisualSignatureLayout, Performance_TypicalInputUnderOneMillisecondMedian)
     // Warm-up — first call may pay a one-off cost (stdlib init, page faults).
     (void)layoutVisualSignature(kInput, kDefaultBox);
 
+    // The time this thread ran, not the wall clock: on a busy machine the
+    // latter also counts what other programs ran in between.
+    const auto cpuMicroseconds = [] {
+        timespec now{};
+        EXPECT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now), 0);
+        return static_cast<long long>(now.tv_sec) * 1'000'000 + now.tv_nsec / 1'000;
+    };
     constexpr int N = 51;
     std::vector<long long> samples;
     samples.reserve(N);
     for (int i = 0; i < N; ++i) {
-        auto t0 = std::chrono::steady_clock::now();
+        const auto t0 = cpuMicroseconds();
         auto layout = layoutVisualSignature(kInput, kDefaultBox);
-        auto t1 = std::chrono::steady_clock::now();
-        samples.push_back(std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+        const auto t1 = cpuMicroseconds();
+        samples.push_back(t1 - t0);
         // Use the result so the optimiser doesn't elide the call.
         EXPECT_GE(layout.lines.size(), 1u);
     }

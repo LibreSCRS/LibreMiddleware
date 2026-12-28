@@ -51,14 +51,17 @@
 #include <gtest/gtest.h>
 
 #include <dlfcn.h>
+#include <unistd.h> // getpid
 
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -183,22 +186,37 @@ const CountingShim& shim()
 
 // Point OpenSC at the counting provider. The configuration file is written into
 // the shim's own directory in the build tree -- beside the library it names, and
-// never under /tmp, which is RAM on this project's machines.
+// never under /tmp, which is RAM on this project's machines. Each test case is a
+// process of its own and they run at once, so each writes its own file
+// and removes it when it ends.
 void installCountingPcscProvider()
 {
-    static const std::string confPath = [] {
-        const std::filesystem::path shimPath{LIBRESCRS_PCSC_SHIM_PATH};
-        const std::filesystem::path conf = shimPath.parent_path() / "opensc-counting-shim.conf";
-        std::ofstream out(conf);
-        out << "app default {\n"
-            << "    reader_driver pcsc {\n"
-            << "        provider_library = \"" << shimPath.string() << "\";\n"
-            << "    }\n"
-            << "}\n";
-        return conf.string();
-    }();
+    struct ConfFile
+    {
+        ConfFile()
+        {
+            const std::filesystem::path shimPath{LIBRESCRS_PCSC_SHIM_PATH};
+            path = shimPath.parent_path() / std::format("opensc-counting-shim.{}.conf", ::getpid());
+            std::ofstream out(path);
+            out << "app default {\n"
+                << "    reader_driver pcsc {\n"
+                << "        provider_library = \"" << shimPath.string() << "\";\n"
+                << "    }\n"
+                << "}\n";
+        }
+        ~ConfFile()
+        {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+        ConfFile(const ConfFile&) = delete;
+        ConfFile& operator=(const ConfFile&) = delete;
 
-    ::setenv("OPENSC_CONF", confPath.c_str(), 1);
+        std::filesystem::path path;
+    };
+    static const ConfFile conf;
+
+    ::setenv("OPENSC_CONF", conf.path.c_str(), 1);
     // ';'-separated, not the PC/SC multi-string's NUL: setenv takes a C string,
     // so a NUL byte would end the value. The provider builds the multi-string.
     ::setenv("LIBRESCRS_SHIM_READERS", kReader, 1);

@@ -44,6 +44,10 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     } catch (...) {
     }
 
+    // What is asked of a document before anything is signed.
+    (void)libresign::pdfWithin(input);
+    (void)libresign::pdfRefusal(input);
+
     libresign::PdfParser parser(input);
     bool parsed = false;
     try {
@@ -58,6 +62,7 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
     try {
         (void)parser.trailer();
         (void)parser.resolvedXrefOffset();
+        (void)parser.carriedTrailerEntries();
     } catch (...) {
     }
 

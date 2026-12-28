@@ -142,7 +142,7 @@ SigningProviderKeymgmtTests 5
 SigningRequestTsaOverrideTest 2
 TSAClientTests 9
 TlCacheTests 14
-TlSignatureVerifierTests 20
+TlSignatureVerifierTests 21
 TrustStoreServiceCreateExpectedTests 4
 TrustStoreServiceLoadTests 8
 TrustStoreServiceTests 6

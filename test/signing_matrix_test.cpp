@@ -90,12 +90,12 @@ protected:
         ASSERT_TRUE(SigningTestEnvironment::trustOnly({MockTsaServer::trustAnchor()}));
     }
 
-    static ValidationResult judge(const Shape& shape, const SigningResult& result, int timeoutSeconds = 60)
+    static ValidationResult judge(const Shape& shape, const SigningResult& result)
     {
         return SigningTestEnvironment::validator()->validate(
             result.signedDocument, shape.oracleFormat,
             shape.packaging == SignaturePackaging::Detached ? "DETACHED" : "ENVELOPED", documentFor(shape),
-            timeoutSeconds, fileNameFor(shape));
+            fileNameFor(shape));
     }
 
     /// What holds for every document: as many signatures as were made, each at
@@ -170,7 +170,7 @@ TEST_P(LargeCrl, IsCarriedAndJudged)
                   shape.format == SignatureFormat::AsicE ? 0U : authority.revocationList().size());
         std::printf("[size] %s%s: %zu bytes, CRL %zu\n", shape.name, level.suffix, result.signedDocument.size(),
                     authority.revocationList().size());
-        const auto verdict = judge(shape, result, 240);
+        const auto verdict = judge(shape, result);
         printVerdict(std::string(shape.name) + " 30 MB CRL | " + (level.suffix + 10) + " | EC", verdict);
         expectSound(shape, level, verdict);
     }
@@ -192,7 +192,7 @@ protected:
         ASSERT_TRUE(first.success) << first.errorMessage;
         const auto second = service.sign(shape, level.level, authority, first.signedDocument);
         ASSERT_TRUE(second.success) << second.errorMessage;
-        const auto verdict = judge(shape, second, 240);
+        const auto verdict = judge(shape, second);
         printVerdict(what + " | LT | EC", verdict);
         expectSound(shape, level, verdict, 2);
     }

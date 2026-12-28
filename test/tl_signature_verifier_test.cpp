@@ -256,6 +256,25 @@ std::string insertBeforeSignatureEnd(std::vector<uint8_t> xml, const std::string
 
 } // namespace
 
+// Well-formed and signed by the right key, with one name changed: only the
+// digest of the content tells.
+TEST_F(TlSignatureVerifierTest, ChangedNameFailsOnTheDigest)
+{
+    const auto cert = testSignerCertDer();
+    ASSERT_FALSE(cert.empty());
+    const auto original = readFile(kTrustFixtures + "synthetic-tl.xml");
+    ASSERT_TRUE(verifier.verify(original, cert)) << verifier.lastError();
+
+    std::string xml(original.begin(), original.end());
+    constexpr std::string_view kName = "LibreSCRS Test TSP";
+    const auto at = xml.find(kName);
+    ASSERT_NE(at, std::string::npos);
+    xml.replace(at, kName.size(), "LibreSCRS Fake TSP");
+
+    EXPECT_FALSE(verifier.verify(std::vector<uint8_t>(xml.begin(), xml.end()), cert));
+    EXPECT_NE(verifier.lastError().find("digest mismatch"), std::string::npos) << verifier.lastError();
+}
+
 // ds:Object content inside the signature is outside what an enveloped
 // signature over the document covers: the list still verifies, and the
 // parser must not read a provider or a pointer planted there.

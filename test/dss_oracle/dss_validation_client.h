@@ -44,7 +44,7 @@ public:
 
     ValidationResult validate(std::span<const uint8_t> signedDocument, const std::string& format,
                               const std::string& packaging, std::span<const uint8_t> originalDocument = {},
-                              int timeoutSeconds = 60, const std::string& originalName = "original");
+                              const std::string& originalName = "original");
 
 private:
     std::string baseUrl;

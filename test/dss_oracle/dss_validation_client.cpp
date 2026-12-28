@@ -6,9 +6,17 @@
 
 #include <json.hpp>
 
+namespace {
+
+/// The validator needs 80 to 104 s for a signature with a 30 MB CRL, whatever
+/// the size of the document that carries it: one container compresses it.
+constexpr int kTimeoutSeconds = 240;
+
+} // namespace
+
 ValidationResult DSSValidationClient::validate(std::span<const uint8_t> signedDocument, const std::string& format,
                                                const std::string& packaging, std::span<const uint8_t> originalDocument,
-                                               int timeoutSeconds, const std::string& originalName)
+                                               const std::string& originalName)
 {
     ValidationResult result;
 
@@ -20,7 +28,7 @@ ValidationResult DSSValidationClient::validate(std::span<const uint8_t> signedDo
     libresign::HttpResponse response;
     try {
         response = libresign::dss_http::postMultipart(socketPath, baseUrl + "/validate", signedDocument, "document",
-                                                      meta.dump(), originalDocument, timeoutSeconds, originalName);
+                                                      meta.dump(), originalDocument, kTimeoutSeconds, originalName);
     } catch (const std::exception& e) {
         result.error = std::string("HTTP request failed: ") + e.what();
         return result;
