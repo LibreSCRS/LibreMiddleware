@@ -30,6 +30,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -719,6 +720,104 @@ TEST_F(LongTermEvidence, ADamagedFormIsLeftBehind)
         const auto form = formOf(result.signedDocument);
         EXPECT_EQ(form.fields.size(), fields);
         EXPECT_EQ(form.page.get("Annots").asArray().size(), annotations);
+    }
+}
+
+// The page tree of a PDF may keep its lists and counts as objects of their own.
+TEST_F(LongTermEvidence, APageTreeOfIndirectListsAndCountsIsRead)
+{
+    TestAuthority authority({});
+    // Two branches of one page each; the signature goes on the last page.
+    const PdfRevisions::Objects objects{{1, "<< /Type /Catalog /Pages 2 0 R >>"},
+                                        {2, "<< /Type /Pages /Kids 7 0 R /Count 8 0 R >>"},
+                                        {3, "<< /Type /Pages /Parent 2 0 R /Kids 9 0 R /Count 10 0 R >>"},
+                                        {4, "<< /Type /Pages /Parent 2 0 R /Kids 11 0 R /Count 10 0 R >>"},
+                                        {5, "<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>"},
+                                        {6, "<< /Type /Page /Parent 4 0 R /MediaBox [0 0 612 792] >>"},
+                                        {7, "[3 0 R 4 0 R]"},
+                                        {8, "2"},
+                                        {9, "[5 0 R]"},
+                                        {10, "1"},
+                                        {11, "[6 0 R]"}};
+    const auto document = PdfRevisions().withTable(objects).bytes();
+    PdfParser parser(document);
+    ASSERT_TRUE(parser.parse());
+    EXPECT_EQ(parser.pageReference(0), (PdfRef{5, 0}));
+    EXPECT_EQ(parser.pageReference(1), (PdfRef{6, 0}));
+    EXPECT_ANY_THROW((void)parser.pageReference(2));
+
+    const auto result = service.sign(kPades, SignatureLevel::B_LTA, authority, document);
+    ASSERT_TRUE(result.success) << result.errorMessage;
+}
+
+// Every revision's trailer says again what the document is, ISO 32000-1
+// §7.5.6: the information dictionary, and the identifier, whose second half is
+// new with each revision (§14.4).
+TEST_F(LongTermEvidence, TheTrailerKeepsTheInformationAndTheIdentifier)
+{
+    TestAuthority authority({});
+    auto objects = onePageObjects();
+    objects[4] = "<< /Title (Contract) >>";
+    objects[5] = "[<00FF10> <00FF10>]";
+    for (const char* entries : {"/Info 4 0 R /ID [<00FF10> <00FF10>]", "/Info 4 0 R /ID 5 0 R"}) {
+        for (const bool stream : {false, true}) {
+            SCOPED_TRACE(std::format("{} {}", entries, stream ? "stream" : "table"));
+            PdfRevisions revisions;
+            revisions.withTrailer(entries);
+            const auto document = (stream ? revisions.withStream({}, objects) : revisions.withTable(objects)).bytes();
+            const auto result = service.sign(kPades, SignatureLevel::B_LTA, authority, document);
+            ASSERT_TRUE(result.success) << result.errorMessage;
+            const auto added = text(result).substr(document.size());
+            // The signature, its evidence and the time-stamp over both.
+            std::set<std::string> changing;
+            std::size_t trailers = 0;
+            for (auto at = added.find("trailer\n"); at != std::string::npos; at = added.find("trailer\n", at + 1)) {
+                ++trailers;
+                const auto trailer = added.substr(at, added.find("startxref", at) - at);
+                EXPECT_THAT(trailer, HasSubstr(" /Info 4 0 R"));
+                EXPECT_THAT(trailer, HasSubstr(" /ID [<00FF10> <"));
+                changing.insert(trailer.substr(trailer.find("/ID [")));
+            }
+            EXPECT_EQ(trailers, 3U);
+            EXPECT_EQ(changing.size(), 3U);
+        }
+    }
+}
+
+// A trailer without the two gets neither, and one whose entries are not what
+// they should be does not pass them on.
+TEST_F(LongTermEvidence, ATrailerGetsNoEntryTheDocumentDoesNotHave)
+{
+    TestAuthority authority({});
+    for (const char* entries : {"", "/Info << /Title (a) >> /ID 99 0 R", "/ID [(a)]", "/ID [1 2]", "/ID (a)"}) {
+        SCOPED_TRACE(entries);
+        const auto document = PdfRevisions().withTrailer(entries).withTable(onePageObjects()).bytes();
+        const auto result = service.sign(kPades, SignatureLevel::B_LTA, authority, document);
+        ASSERT_TRUE(result.success) << result.errorMessage;
+        const auto added = text(result).substr(document.size());
+        EXPECT_THAT(added, Not(HasSubstr("/Info")));
+        EXPECT_THAT(added, Not(HasSubstr("/ID")));
+    }
+}
+
+// The engine refuses an encrypted PDF whoever calls it, whichever kind of
+// section names the encryption.
+TEST_F(LongTermEvidence, AnEncryptedPdfIsRefused)
+{
+    TestAuthority authority({});
+    auto objects = onePageObjects();
+    objects[4] = "<< /Filter /Standard /V 1 /R 2 /P -4 /O (o) /U (u) >>";
+    for (const char* entries : {"/Encrypt 4 0 R", "/Encrypt << /Filter /Standard >>"}) {
+        for (const bool stream : {false, true}) {
+            SCOPED_TRACE(std::format("{} {}", entries, stream ? "stream" : "table"));
+            PdfRevisions revisions;
+            revisions.withTrailer(entries);
+            const auto document = (stream ? revisions.withStream({}, objects) : revisions.withTable(objects)).bytes();
+            const auto result = service.sign(kPades, SignatureLevel::B_B, authority, document);
+            EXPECT_FALSE(result.success);
+            EXPECT_EQ(result.failureKind, SignFailureKind::InvalidDocument);
+            EXPECT_THAT(result.errorMessage, HasSubstr("encrypted"));
+        }
     }
 }
 

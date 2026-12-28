@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 #include "pdf_parser.h"
 #include "pdf_font.h"
@@ -245,7 +246,7 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
     int pageIndex;
     if (visual.page <= 0) {
         auto pagesObj = parser.readObject(pagesRefVal.objNum);
-        int count = static_cast<int>(pagesObj.get("Count").asInt());
+        int count = static_cast<int>(parser.resolve(pagesObj.get("Count")).asInt());
         pageIndex = count - 1;
     } else {
         pageIndex = visual.page - 1;
@@ -495,7 +496,8 @@ PAdESModule::PreparedPdf PAdESModule::preparePdf(const std::vector<uint8_t>& pdf
     size_t newSize = std::max(nextObjNum + numNewObjs, maxObjNum + 1);
 
     xrefTable << "trailer\n";
-    xrefTable << "<< /Size " << newSize << " /Prev " << oldStartXref << " /Root " << catalogObj << " 0 R >>\n";
+    xrefTable << "<< /Size " << newSize << " /Prev " << oldStartXref << " /Root " << catalogObj << " 0 R"
+              << parser.carriedTrailerEntries() << " >>\n";
     xrefTable << "startxref\n";
     xrefTable << (baseOffset + xrefStart) << "\n";
     xrefTable << "%%EOF\n";
@@ -576,54 +578,12 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
                                 const TSAConfig& tsa, const VisualSignatureParams& visual)
 {
     try {
-        if (pdfDataIn.size() < 5)
-            return makeFailure(SignFailureKind::InvalidDocument, "Input PDF is too small");
-
-        // Adobe Acrobat Implementation Notes §H.3: tolerate a non-PDF prefix
-        // before the "%PDF-" header (e.g. multipart/form-data wrappers from
-        // web-form uploads), and strip trailing junk after the last "%%EOF".
-        // This matches Acrobat, Foxit, qpdf, pdfinfo behavior. The window is
-        // shared (types.h) with the fail-fast gate in
-        // LibreSCRS::Signing::detail::documentPrecheck so the two cannot drift
-        // — a stricter gate would reject documents this code signs.
-        //
-        // We work on a local copy so the caller's input is never mutated.
-        size_t prefixLen = 0;
-        {
-            size_t scanLen = std::min(pdfDataIn.size(), kPdfHeaderScanWindow);
-            std::string_view scan(reinterpret_cast<const char*>(pdfDataIn.data()), scanLen);
-            auto found = scan.find(kPdfMagic);
-            if (found == std::string_view::npos)
-                return makeFailure(SignFailureKind::InvalidDocument, "Input is not a valid PDF (missing %PDF- header)");
-            prefixLen = found;
-        }
-
-        std::vector<uint8_t> pdfData(pdfDataIn.begin() + static_cast<long>(prefixLen), pdfDataIn.end());
-
-        // Strip trailing data after the last "%%EOF". Keep an optional single
-        // trailing CR/LF. If no "%%EOF" is present the PDF is structurally
-        // broken; leave the buffer as-is and let the parser surface the error.
-        {
-            const std::string_view kEof = "%%EOF";
-            std::string_view view(reinterpret_cast<const char*>(pdfData.data()), pdfData.size());
-            auto eofPos = view.rfind(kEof);
-            if (eofPos != std::string_view::npos) {
-                size_t keep = eofPos + kEof.size();
-                // Preserve one optional CR/LF / CRLF after %%EOF so consumers
-                // that expect a line-terminated marker still see one.
-                if (keep < pdfData.size() && pdfData[keep] == '\r')
-                    ++keep;
-                if (keep < pdfData.size() && pdfData[keep] == '\n')
-                    ++keep;
-                if (keep < pdfData.size())
-                    pdfData.resize(keep);
-            }
-        }
-
-        // Verify PDF magic at start of the normalized buffer (sanity check).
-        std::string_view header(reinterpret_cast<const char*>(pdfData.data()), 5);
-        if (header != "%PDF-")
-            return makeFailure(SignFailureKind::InvalidDocument, "Input is not a valid PDF (missing %PDF- header)");
+        // Before the revocation evidence is fetched and the card signs.
+        if (auto refusal = pdfRefusal(pdfDataIn))
+            return makeFailure(SignFailureKind::InvalidDocument, std::move(*refusal));
+        // A copy: the caller's input is never changed.
+        const auto pdf = pdfWithin(pdfDataIn).value();
+        const std::vector<uint8_t> pdfData(pdf.begin(), pdf.end());
 
         // 1. Prepare the PDF with the SIGNATURE incremental update (sig
         //    dict, field, visual). DSS material is appended later in a
@@ -821,7 +781,7 @@ SigningResult PAdESModule::sign(const std::vector<uint8_t>& pdfDataIn, SigningKe
                 size_t newSize2 = std::max(nextObj + 1 + streamCount + 1, maxObj2 + 1);
 
                 xref2 << "trailer\n<< /Size " << newSize2 << " /Prev " << sigStartXref << " /Root " << newCatalogObj
-                      << " 0 R >>\nstartxref\n"
+                      << " 0 R" << sigParser.carriedTrailerEntries() << " >>\nstartxref\n"
                       << (baseOffset2 + xref2Start) << "\n%%EOF\n";
                 incr2 << xref2.str();
 

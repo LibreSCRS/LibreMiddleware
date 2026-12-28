@@ -108,16 +108,11 @@ inline constexpr std::string_view kPdfMagic = "%PDF-";
 /// Adobe Acrobat Implementation Notes §H.3: a PDF may carry up to 1024 bytes
 /// of non-PDF prefix ahead of its header — multipart/form-data wrappers from
 /// web-form uploads are the common real-world source. Acrobat, Foxit, qpdf and
-/// pdfinfo all accept those files, and so does @c PAdESModule::sign, which
-/// strips the prefix before parsing.
+/// pdfinfo all accept those files, and so does @c pdfWithin (pdf_parser.h),
+/// the one place that looks for the header.
 ///
 /// The whole 5-byte magic must fall inside the window, so the last accepted
 /// header offset is `kPdfHeaderScanWindow - kPdfMagic.size()`.
-///
-/// Shared rather than duplicated so the cheap fail-fast gate in
-/// @c LibreSCRS::Signing::detail::documentPrecheck applies exactly the
-/// tolerance the engine applies: a narrower gate rejects documents the engine
-/// would sign, and a wider one defeats the point of failing fast.
 inline constexpr std::size_t kPdfHeaderScanWindow = 1024;
 
 /// @brief Baseline level. B_* form preserved (ETSI-token exception per

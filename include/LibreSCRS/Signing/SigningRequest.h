@@ -173,7 +173,7 @@ public:
     ///        certificate whose @c notAfter is in the past.
     ///
     /// Default @c false: an expired signing certificate aborts the sign
-    /// with @ref LibreSCRS::Signing::SigningResult::Status::SigningEngineError.
+    /// with @ref LibreSCRS::Signing::SigningResult::Status::InvalidRequest.
     /// Callers that have surfaced an
     /// explicit warning to the user and obtained acknowledgement may set
     /// this flag to @c true to let the sign proceed. The resulting
@@ -269,7 +269,7 @@ public:
     ///        @c notAfter is in the past.
     ///
     /// Default behaviour (flag unset / @c false) refuses the sign with
-    /// @ref LibreSCRS::Signing::SigningResult::Status::SigningEngineError.
+    /// @ref LibreSCRS::Signing::SigningResult::Status::InvalidRequest.
     /// Hosts that surface an explicit
     /// expired-cert warning to the user and receive acknowledgement set
     /// this flag to honour that consent.

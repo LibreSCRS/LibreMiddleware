@@ -83,6 +83,21 @@ TEST(SignFailureKindTest, DocumentContentKindsClassifyToInvalidDocument)
     EXPECT_EQ(classify(SignFailureKind::InvalidInput), S::InvalidRequest);
 }
 
+// A fault of the request is named as one, not as a failure of the engine.
+TEST(SignFailureKindTest, AFaultOfTheRequestReachesTheCallerAsOne)
+{
+    using S = LibreSCRS::Signing::SigningResult::Status;
+    for (const auto& [kind, key] :
+         {std::pair{SignFailureKind::InvalidInput, "librescrs.error.sign.invalid_request"},
+          std::pair{SignFailureKind::PolicyViolation, "librescrs.error.sign.policy_violation"}}) {
+        SCOPED_TRACE(key);
+        const auto result = LibreSCRS::Signing::detail::engineFailure(libresign::makeFailure(kind, "what is refused"));
+        EXPECT_EQ(result.status, S::InvalidRequest);
+        EXPECT_EQ(result.userMessage.key, key);
+        EXPECT_EQ(result.diagnosticDetail, "what is refused");
+    }
+}
+
 // The caller learns from the status which certificate a long-term signature
 // was refused for, with the message of that reason and the engine's detail.
 TEST(SignFailureKindTest, LongTermRefusalsReachTheCallerWithTheirReason)

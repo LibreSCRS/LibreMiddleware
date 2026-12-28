@@ -58,7 +58,7 @@ TEST(PAdESModule, RejectsEmptyInput)
     libresign::test::SoftSigningKey dummyToken(libresign::test::validSignerKey());
     auto result = pades.sign(empty, dummyToken, SignatureLevel::B_B, {}, {});
     ASSERT_FALSE(result.success);
-    EXPECT_TRUE(result.errorMessage.find("too small") != std::string::npos);
+    EXPECT_TRUE(result.errorMessage.find("missing %PDF- header") != std::string::npos);
 }
 
 TEST(PAdESModule, RejectsNonPdf)

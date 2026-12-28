@@ -12,6 +12,7 @@
 #include <LibreSCRS/SmartCard/CardSession.h>
 #include <LibreSCRS/SmartCard/MonitorService.h>
 #include <LibreSCRS/SmartCard/testing/CardSessionTesting.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -19,8 +20,10 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -279,6 +282,7 @@ TEST(SigningResultTest, FactoriesSetStatus)
 #include "signing_stub_plugin.h"
 #include "soft_key_plugin.h"
 #include "signing_test_support/mock_tsa_server.h"
+#include "signing_test_support/pdf_revisions.h"
 #include "signing_test_support/signing_test_support.h"
 
 #include <openssl/cms.h>
@@ -293,8 +297,13 @@ TEST(DocumentPrecheck, RejectsNonPdfForPadesButNotOtherFormats)
     const std::vector<std::uint8_t> notPdf{'h', 'e', 'l', 'l', 'o'};
     EXPECT_TRUE(det::documentPrecheck(SignatureFormat::Pades, notPdf).has_value()); // fast reject, no card
 
-    const std::vector<std::uint8_t> pdfish{'%', 'P', 'D', 'F', '-', '1', '.', '7'};
-    EXPECT_FALSE(det::documentPrecheck(SignatureFormat::Pades, pdfish).has_value());
+    const auto text = libresign::test::buildTestPdf();
+    const std::vector<std::uint8_t> pdf(text.begin(), text.end());
+    EXPECT_FALSE(det::documentPrecheck(SignatureFormat::Pades, pdf).has_value());
+
+    // A header with no document after it.
+    const std::vector<std::uint8_t> headerOnly{'%', 'P', 'D', 'F', '-', '1', '.', '7'};
+    EXPECT_TRUE(det::documentPrecheck(SignatureFormat::Pades, headerOnly).has_value());
 
     // Non-PAdES formats have NO magic gate — arbitrary bytes are a valid input
     // to enveloping/detached/container signing. Must NOT be rejected here.
@@ -317,8 +326,8 @@ TEST(DocumentPrecheck, ToleratesTheSameLeadingPrefixAsThePadesEngine)
 
     auto docWithPrefix = [](std::size_t prefixLen) {
         std::vector<std::uint8_t> doc(prefixLen, static_cast<std::uint8_t>('X'));
-        const std::string header = "%PDF-1.7\n%\xE2\xE3\n";
-        doc.insert(doc.end(), header.begin(), header.end());
+        const auto pdf = libresign::test::buildTestPdf();
+        doc.insert(doc.end(), pdf.begin(), pdf.end());
         return doc;
     };
 
@@ -746,11 +755,10 @@ TEST(SigningServiceBufferSignTest, ReturnsUserCancelledWhenProviderCancels)
     // its key is refused before the provider is asked.
     auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
 
-    // A %PDF--prefixed buffer clears the fail-fast document pre-check so this
-    // test still exercises the provider-cancel path (not the InvalidDocument
-    // reject path). The bytes need not be a valid PDF — the provider cancels
-    // before the deep parse ever runs.
-    const std::vector<std::uint8_t> document{'%', 'P', 'D', 'F', '-', '1', '.', '7', '\n', '%', 0xE2, 0xE3};
+    // A document that can be signed: another one is refused before the provider
+    // is asked.
+    const auto text = libresign::test::buildTestPdf();
+    const std::vector<std::uint8_t> document(text.begin(), text.end());
     auto result = hostSign(*svc, request, std::span<const std::uint8_t>{document}, cancellingProvider, plugin, session);
 
     EXPECT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::UserCancelled);
@@ -820,6 +828,114 @@ TEST(SigningServiceBufferSignTest, SignsWithoutAnyPkcs11Module)
     EXPECT_TRUE(libresign::test::padesSignatureVerifies(*result.signedDocumentBytes, plugin->certDer));
     EXPECT_EQ(plugin->count("pin:deposit"), 1);
     EXPECT_GE(plugin->signCalls.size(), 1U);
+}
+
+namespace {
+
+/// @p document as a web form wraps it.
+std::vector<std::uint8_t> wrapped(std::vector<std::uint8_t> document)
+{
+    constexpr std::string_view wrapper = "Content-Type: application/pdf\r\n\r\n";
+    document.insert(document.begin(), wrapper.begin(), wrapper.end());
+    return document;
+}
+
+} // namespace
+
+// Nothing the signature adds to an encrypted PDF could be read with the rest
+// of it, and one that cannot be read at all has nowhere to add to: both are
+// refused before the holder is asked for a PIN.
+TEST(SigningServiceBufferSignTest, APdfThatCannotBeSignedIsRefusedBeforeThePinIsAsked)
+{
+    using libresign::test::PdfRevisions;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    auto svc = makeBufferSignService();
+    ASSERT_NE(svc, nullptr);
+    auto objects = libresign::test::onePageObjects();
+    objects[4] = "<< /Filter /Standard /V 1 /R 2 /P -4 /O (o) /U (u) >>";
+    const PdfRevisions::Objects page{{3, objects[3]}};
+    const char* const encrypt = "/Encrypt 4 0 R /ID [(a) (a)]";
+    const auto encrypted = PdfRevisions().withTrailer(encrypt).withTable(objects).bytes();
+    const auto revised = PdfRevisions().withTrailer(encrypt).withTable(objects).withTable(page).bytes();
+    // As a program that does not know of the encryption updates it.
+    const auto forgotten =
+        PdfRevisions().withTrailer(encrypt).withTable(objects).withTrailer("").withTable(page).bytes();
+    const auto forgottenStream =
+        PdfRevisions().withTrailer(encrypt).withStream({}, objects).withTrailer("").withTable(page).bytes();
+    auto truncated = PdfRevisions().withTable(objects).bytes();
+    truncated.resize(truncated.size() / 2);
+    // What is left to find of a linearized document whose offsets a wrapper
+    // moved: a table whose trailer names no catalog.
+    auto noCatalog = PdfRevisions().withTable(objects).bytes();
+    constexpr std::string_view root = "/Root";
+    std::ranges::fill(std::ranges::search(noCatalog, root), std::uint8_t{' '});
+    const std::pair<const char*, std::vector<std::uint8_t>> cases[] = {
+        {"no catalog", noCatalog},
+        {"a catalog that is no object", PdfRevisions().withTable({{3, objects[3]}}).bytes()},
+        {"a catalog without pages", PdfRevisions().withTable({{1, "<< /Type /Catalog >>"}}).bytes()},
+        {"encrypted", encrypted},
+        {"encrypted, wrapped", wrapped(encrypted)},
+        {"encrypted, revised", revised},
+        {"encrypted, revised, wrapped", wrapped(revised)},
+        {"encrypted in an older table", forgotten},
+        {"encrypted in an older stream", forgottenStream},
+        {"truncated", truncated},
+    };
+    for (const auto& [name, document] : cases) {
+        SCOPED_TRACE(name);
+        int asked = 0;
+        const auto provider = [&asked](const auto& requirements) {
+            ++asked;
+            return pinProvider(requirements);
+        };
+        auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>();
+        const auto result =
+            hostSign(*svc, makeBufferSignRequest(), std::span<const std::uint8_t>{document}, provider, plugin, session);
+        EXPECT_EQ(result.status, LibreSCRS::Signing::SigningResult::Status::InvalidDocument);
+        EXPECT_EQ(result.userMessage.key, "librescrs.error.sign.invalid_document");
+        EXPECT_EQ(asked, 0);
+        EXPECT_EQ(plugin->count("pin:deposit"), 0);
+        EXPECT_TRUE(plugin->signCalls.empty());
+    }
+}
+
+// A certificate outside its validity is a fault of the request: the host may
+// ask again with the holder's consent, when it has expired.
+TEST(SigningServiceBufferSignTest, ACertificateOutsideItsValidityIsAFaultOfTheRequest)
+{
+    using Status = LibreSCRS::Signing::SigningResult::Status;
+    constexpr long kYear = 365L * 24 * 3600;
+    auto session = LibreSCRS::SmartCard::Testing::makeDetachedCardSession("test-reader");
+    auto svc = makeBufferSignService();
+    ASSERT_NE(svc, nullptr);
+    const auto text = libresign::test::buildTestPdf();
+    const std::vector<std::uint8_t> document(text.begin(), text.end());
+    const struct
+    {
+        const char* name;
+        long from;
+        long to;
+        bool consent;
+        Status status;
+    } cases[] = {
+        {"expired", -2 * kYear, -kYear, false, Status::InvalidRequest},
+        {"expired, with consent", -2 * kYear, -kYear, true, Status::Ok},
+        {"not valid yet", kYear, 2 * kYear, true, Status::InvalidRequest},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        auto plugin = std::make_shared<LibreSCRS::TestSupport::SoftKeyPlugin>(
+            LibreSCRS::TestSupport::makeRsaTestKey(c.name, c.from, c.to));
+        LibreSCRS::Signing::SigningRequest::Builder b;
+        b.format(LibreSCRS::Signing::SignatureFormat::Pades)
+            .level(LibreSCRS::Signing::SignatureLevel::B_B)
+            .packaging(LibreSCRS::Signing::PackagingMode::Enveloped)
+            .allowExpiredCert(c.consent);
+        const auto result = hostSign(*svc, std::move(b).buildForBufferSign(), std::span<const std::uint8_t>{document},
+                                     pinProvider, plugin, session);
+        EXPECT_EQ(result.status, c.status) << result.diagnosticDetail.value_or("no detail");
+        EXPECT_EQ(plugin->signCalls.empty(), c.status != Status::Ok);
+    }
 }
 
 // What the service refuses about the chosen key, it refuses before the holder
@@ -1328,9 +1444,9 @@ TEST(SigningOverASignature, EveryFormatThroughTheHostsEntry)
         {SignatureFormat::Xades, PackagingMode::Enveloped, &xmlBytes, Status::Ok, "XAdES enveloped"},
         {SignatureFormat::Jades, PackagingMode::Enveloped, &text, Status::Ok, "JAdES enveloped"},
         {SignatureFormat::AsicE, PackagingMode::Enveloped, &text, Status::Ok, "ASiC-E"},
-        {SignatureFormat::Xades, PackagingMode::Detached, &text, Status::SigningEngineError, "XAdES detached"},
-        {SignatureFormat::Jades, PackagingMode::Detached, &text, Status::SigningEngineError, "JAdES detached"},
-        {SignatureFormat::Cades, PackagingMode::Detached, &text, Status::SigningEngineError, "CAdES"},
+        {SignatureFormat::Xades, PackagingMode::Detached, &text, Status::InvalidRequest, "XAdES detached"},
+        {SignatureFormat::Jades, PackagingMode::Detached, &text, Status::InvalidRequest, "JAdES detached"},
+        {SignatureFormat::Cades, PackagingMode::Detached, &text, Status::InvalidRequest, "CAdES"},
     };
 
     for (const auto& c : cases) {

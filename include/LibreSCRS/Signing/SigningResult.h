@@ -49,7 +49,9 @@ struct SigningResult
         /// Signature produced; the signed document is in @ref signedDocumentBytes.
         Ok,
         /// Request validation failed — malformed/incomplete @ref SigningRequest,
-        /// or empty `CredentialProvider`.
+        /// or empty `CredentialProvider` — or it asks for what the format does
+        /// not allow, such as signing a detached signature again, or for a
+        /// certificate that is outside its validity.
         InvalidRequest,
         /// The libresign backend rejected the trust configuration supplied at
         /// SigningService construction (unreachable Trusted List URL,
@@ -69,7 +71,8 @@ struct SigningResult
         /// classified by the other @ref Status values.
         SigningEngineError,
         /// @brief The document supplied for signing is invalid or unreadable
-        ///        (wrong file type, corrupt, unparseable, or empty). Distinct
+        ///        (wrong file type, corrupt, unparseable, or empty), or is an
+        ///        encrypted PDF, refused before the PIN is asked for. Distinct
         ///        from @ref InvalidRequest (malformed request parameters) and
         ///        @ref SigningEngineError (unclassified engine fault). The user
         ///        fixes the input file. Append-only. @since 5.0

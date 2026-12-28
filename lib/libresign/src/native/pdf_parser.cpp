@@ -3,10 +3,12 @@
 
 #include "pdf_parser.h"
 #include "native_utils.h"
+#include "types.h"
 #include "pdf_tokens.h"
 
 #include "depth_guard.h"
 
+#include <algorithm>
 #include <charconv>
 #include <exception>
 #include <format>
@@ -53,6 +55,47 @@ constexpr std::size_t kMaxPdfStreamBytes = 32ULL * 1024 * 1024;
 
 } // anonymous namespace
 
+std::optional<std::span<const uint8_t>> pdfWithin(std::span<const uint8_t> input)
+{
+    const auto textOf = [](std::span<const uint8_t> bytes) {
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    // Adobe Acrobat Implementation Notes §H.3: a wrapper before the header
+    // (a web form's upload) and what follows the last "%%EOF" are not the
+    // document, as Acrobat, Foxit, qpdf and pdfinfo have it.
+    const auto header = textOf(input.first(std::min(input.size(), kPdfHeaderScanWindow))).find(kPdfMagic);
+    if (header == std::string_view::npos)
+        return std::nullopt;
+    auto pdf = input.subspan(header);
+    // Without an "%%EOF" the document is broken: the parser says how.
+    constexpr std::string_view kEof = "%%EOF";
+    if (const auto end = textOf(pdf).rfind(kEof); end != std::string_view::npos) {
+        auto keep = end + kEof.size();
+        if (keep < pdf.size() && pdf[keep] == '\r')
+            ++keep;
+        if (keep < pdf.size() && pdf[keep] == '\n')
+            ++keep;
+        pdf = pdf.first(keep);
+    }
+    return pdf;
+}
+
+std::optional<std::string> pdfRefusal(std::span<const uint8_t> input)
+{
+    const auto pdf = pdfWithin(input);
+    if (!pdf)
+        return "Input is not a valid PDF (missing %PDF- header)";
+    PdfParser parser(*pdf);
+    if (!parser.parse())
+        return "failed to parse input PDF";
+    if (parser.encrypted())
+        return "Input PDF is encrypted";
+    const auto root = parser.trailer().get("Root");
+    if (root.type() != PdfValueType::Ref || parser.resolve(root).get("Pages").type() != PdfValueType::Ref)
+        return "Input PDF has no document catalog that can be read";
+    return std::nullopt;
+}
+
 // ===========================================================================
 // PdfParser implementation
 // ===========================================================================
@@ -85,6 +128,7 @@ bool PdfParser::parse()
         // don't mix entries from two different xref tables.
         objectLocations.clear();
         trailerDict = PdfValue::null();
+        namesEncryption = false;
         visitedXref.clear();
         xrefStreamDicts.clear();
 
@@ -273,6 +317,26 @@ const PdfValue& PdfParser::trailer() const
     return trailerDict;
 }
 
+std::string PdfParser::carriedTrailerEntries() const
+{
+    std::string entries;
+    if (const auto info = trailerDict.get("Info"); info.type() == PdfValueType::Ref)
+        entries += " /Info " + info.serialize();
+    if (const auto id = resolve(trailerDict.get("ID")); id.type() == PdfValueType::Array) {
+        const auto& halves = id.asArray();
+        if (halves.size() == 2 && halves[0].type() == PdfValueType::String &&
+            halves[1].type() == PdfValueType::String) {
+            constexpr std::size_t kHalfBytes = 16;
+            const auto digest = native_utils::sha256(raw.data(), raw.size());
+            std::string changing;
+            for (const auto byte : std::span(digest).first(kHalfBytes))
+                changing += std::format("{:02X}", byte);
+            entries += std::format(" /ID [{} <{}>]", halves[0].serialize(), changing);
+        }
+    }
+    return entries;
+}
+
 // ---------------------------------------------------------------------------
 // pageReference — return the reference to the N-th page
 // ---------------------------------------------------------------------------
@@ -324,11 +388,11 @@ std::optional<PdfRef> PdfParser::resolvePageFromNode(PdfRef nodeRef, int& remain
     }
 
     // Pages node — iterate /Kids
-    PdfValue kids = node.get("Kids");
+    const PdfValue kids = resolve(node.get("Kids"));
     if (kids.type() != PdfValueType::Array)
         return std::nullopt;
 
-    for (auto& kid : kids.asArray()) {
+    for (const auto& kid : kids.asArray()) {
         if (kid.type() != PdfValueType::Ref)
             continue;
         auto childRef = kid.asRef();
@@ -338,7 +402,7 @@ std::optional<PdfRef> PdfParser::resolvePageFromNode(PdfRef nodeRef, int& remain
         if (child.type() == PdfValueType::Dict) {
             PdfValue childType = child.get("Type");
             if (childType.type() == PdfValueType::Name && childType.asName() == "Pages") {
-                PdfValue countVal = child.get("Count");
+                const PdfValue countVal = resolve(child.get("Count"));
                 if (countVal.type() == PdfValueType::Int && remaining >= static_cast<int>(countVal.asInt())) {
                     remaining -= static_cast<int>(countVal.asInt());
                     continue;
@@ -509,6 +573,7 @@ void PdfParser::parseXrefTable(size_t xrefOffset)
     PdfValue thisTrailer = parseValue(pos);
     if (thisTrailer.type() != PdfValueType::Dict)
         throw std::runtime_error("PdfParser: trailer is not a dictionary");
+    namesEncryption = namesEncryption || thisTrailer.get("Encrypt").type() != PdfValueType::Null;
 
     // ISO 32000-1 §7.5.6: in incrementally-updated PDFs (multiple xref
     // sections chained via /Prev) the *most recent* trailer is authoritative
@@ -682,6 +747,7 @@ const PdfValue& PdfParser::parseXrefStreamSection(size_t offset)
 
     // Decode the xref entries
     decodeXrefStreamEntries(streamData, w, indexPairs);
+    namesEncryption = namesEncryption || streamDict.get("Encrypt").type() != PdfValueType::Null;
     return xrefStreamDicts.emplace(offset, std::move(streamDict)).first->second;
 }
 

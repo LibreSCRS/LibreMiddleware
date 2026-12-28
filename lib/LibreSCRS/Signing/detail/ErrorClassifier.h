@@ -151,6 +151,8 @@ inline LibreSCRS::Signing::SigningResult engineFailure(const libresign::SigningR
         return SigningResult::userCancelled();
     case SigningResult::Status::TsaUnreachable:
         return SigningResult::tsaUnreachable(std::move(userMsg), libResult.errorMessage);
+    case SigningResult::Status::InvalidRequest:
+        return SigningResult::invalidRequest(std::move(userMsg), libResult.errorMessage);
     case SigningResult::Status::InvalidDocument:
         return SigningResult::invalidDocument(std::move(userMsg), libResult.errorMessage);
     case SigningResult::Status::CertificateChainIncomplete:
@@ -162,7 +164,6 @@ inline LibreSCRS::Signing::SigningResult engineFailure(const libresign::SigningR
     // Listed, not defaulted: a new status must not become an engine error
     // unnoticed.
     case SigningResult::Status::Ok:
-    case SigningResult::Status::InvalidRequest:
     case SigningResult::Status::TrustStoreUnavailable:
     case SigningResult::Status::SigningEngineError:
         break;

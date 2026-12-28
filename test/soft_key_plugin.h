@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+#include <utility>
 
 namespace LibreSCRS::TestSupport {
 
@@ -30,7 +31,8 @@ class SoftKeyPlugin : public SigningStubPlugin
     RsaTestKey key; // first: certDer is copied from it
 
 public:
-    SoftKeyPlugin() : key(makeRsaTestKey("Soft Key Signer")), certDer(key.certDer)
+    explicit SoftKeyPlugin(RsaTestKey signer = makeRsaTestKey("Soft Key Signer"))
+        : key(std::move(signer)), certDer(key.certDer)
     {
         const auto canonical = LibreSCRS::Plugin::CanonicalPublicKey::fromCertificate(certDer);
         if (!canonical)

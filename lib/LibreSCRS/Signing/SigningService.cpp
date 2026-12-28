@@ -348,8 +348,8 @@ try {
             input.empty() ? std::string{"Input buffer is empty"} : std::string{"Input buffer exceeds 256 MiB cap"});
     }
 
-    // Fail-fast document pre-check (#6): reject an obviously-wrong document
-    // (e.g. a non-PDF for PAdES) before any card/PIN interaction. Sits after the
+    // Refuse a document that cannot be signed (for PAdES, one that is no PDF or
+    // an encrypted one) before any card/PIN interaction. Sits after the
     // empty-buffer guard so a zero-byte input still surfaces as InvalidRequest.
     if (auto bad = detail::documentPrecheck(request.format(), input)) {
         return SigningResult::invalidDocument(Auth::ErrorKeys::invalidDocument(), std::move(*bad));

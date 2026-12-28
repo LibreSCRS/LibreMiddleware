@@ -1110,6 +1110,18 @@ Notable user-visible changes per release. Format follows
   - A page that inherits its size keeps it; it was given US Letter.
   - A page whose object number has been used before keeps its generation number;
     without it, a reader that checks the number would not find the page.
+  - The trailer keeps the document's information dictionary (`/Info`: title,
+    author) and its identifier (`/ID`); both were dropped.
+  - A page tree whose `/Kids` or `/Count` is an object of its own is read; such a
+    document was refused.
+- **An encrypted PDF is refused before the PIN is asked for**, with
+  `InvalidDocument`. It was signed without its `/Encrypt` entry, and a reader
+  could no longer show what it says. A PDF that cannot be read is refused in
+  the same way; it was `SigningEngineError`, after the PIN.
+- **`SigningService::sign` answers `InvalidRequest` for a fault of the request**:
+  signing a CAdES signature or a detached XAdES or JAdES signature again, or
+  signing with a certificate that has expired without consent to it, or is not
+  valid yet. It answered `SigningEngineError`.
 - **A certificate revocation list that has moved, or is large, is fetched.** The
   Serbian ID card authority redirects the CRL address its certificates name, and
   the list is 30 MB; the redirect was not followed and the time limit was 10 s,

@@ -21,6 +21,17 @@
 
 namespace libresign {
 
+// The PDF inside @p input as it is signed: without the bytes before its
+// "%PDF-" header, which has to be within kPdfHeaderScanWindow, and without
+// those after its last "%%EOF" and the line end there. Nothing when there is no
+// such header. The view is into @p input.
+std::optional<std::span<const uint8_t>> pdfWithin(std::span<const uint8_t> input);
+
+// Why a signature cannot be added to @p input, or nothing when no reason shows
+// in its structure: it is no PDF, it cannot be read, or it is encrypted, and what
+// the signature adds would have to be encrypted too.
+std::optional<std::string> pdfRefusal(std::span<const uint8_t> input);
+
 // ---------------------------------------------------------------------------
 // PdfParser — lightweight parser for PDF xref tables and xref streams
 // ---------------------------------------------------------------------------
@@ -44,6 +55,19 @@ public:
 
     // Accessor for the trailer dictionary.
     const PdfValue& trailer() const;
+
+    // Whether the document is encrypted: whether a section read, the newest
+    // or an older one, names an /Encrypt. No update can undo that.
+    bool encrypted() const
+    {
+        return namesEncryption;
+    }
+
+    // The entries of the trailer an update says again, ISO 32000-1 §7.5.6,
+    // each with a space before it: /Info, and /ID with a second half made of
+    // the bytes parsed here (§14.4). An entry the document does not have, or
+    // has in another form, is left out.
+    std::string carriedTrailerEntries() const;
 
     // Return the reference to the N-th page (0-based), as the page tree has it.
     // Throws on out-of-range or structural error.
@@ -92,6 +116,7 @@ public:
 private:
     std::span<const uint8_t> raw;
     PdfValue trailerDict;
+    bool namesEncryption = false;
     size_t resolvedXref = 0; // byte offset of xref table actually parsed
 
     // Where an object is: nowhere (freed), at a byte offset in raw, or in an

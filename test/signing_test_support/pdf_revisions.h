@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace libresign::test {
@@ -28,6 +29,13 @@ public:
     PdfRevisions(const std::vector<std::uint8_t>& document, std::size_t newestXref, int end, int root)
         : pdf(document.begin(), document.end()), previousXref(newestXref), hasPrevious(true), size(end), rootObj(root)
     {}
+
+    /// @p entries go into the trailer of every revision added from here on.
+    PdfRevisions& withTrailer(std::string entries)
+    {
+        trailerEntries = entries.empty() ? "" : " " + std::move(entries);
+        return *this;
+    }
 
     /// Add a revision with a cross-reference table: @p plain objects, and
     /// @p freed object numbers. With @p compressed objects the revision is a
@@ -53,7 +61,8 @@ public:
         for (const auto& [obj, entry] : entries)
             pdf += std::format("{} 1\n{:010} {:05} {} \n", obj, entry.first, entry.type == 0 ? 65535 : entry.second,
                                entry.type == 0 ? 'f' : 'n');
-        pdf += std::format("trailer\n<< /Size {} /Root {} 0 R{}{} >>\n", size, rootObj, previousEntry(), hybrid);
+        pdf += std::format("trailer\n<< /Size {} /Root {} 0 R{}{}{} >>\n", size, rootObj, previousEntry(), hybrid,
+                           trailerEntries);
         return finish(at);
     }
 
@@ -140,9 +149,10 @@ private:
                 data += static_cast<char>((entry.first >> shift) & 0xFF);
             data += static_cast<char>(entry.second);
         }
-        pdf += std::format("{} 0 obj\n<< /Type /XRef /W [1 4 1] /Index [{}] /Size {} /Root {} 0 R{} /Length {} >>\n"
+        pdf += std::format("{} 0 obj\n<< /Type /XRef /W [1 4 1] /Index [{}] /Size {} /Root {} 0 R{}{} /Length {} >>\n"
                            "stream\n{}\nendstream\nendobj\n",
-                           stream, index, size, rootObj, previous ? previousEntry() : "", data.size(), data);
+                           stream, index, size, rootObj, previous ? previousEntry() : "", trailerEntries, data.size(),
+                           data);
         return at;
     }
 
@@ -159,6 +169,7 @@ private:
         return *this;
     }
 
+    std::string trailerEntries;
     std::string pdf;
     std::size_t previousXref = 0;
     bool hasPrevious = false;

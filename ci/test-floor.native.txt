@@ -57,11 +57,11 @@ LibreSCRS_PlainChannelTests 7
 LibreSCRS_SecureAllocatorTests 3
 LibreSCRS_SecureBufferTests 5
 LibreSCRS_SecureStringTests 22
-LibreSCRS_SigningTests 50
+LibreSCRS_SigningTests 52
 LibreSCRS_SmChannelTests 35
 LibreSignTests 4
 LocalizedTextFactoriesTests 12
-LongTermEvidenceTests 31
+LongTermEvidenceTests 35
 ManifestCodegenTests 5
 MonitorTests 44
 NativeSigningServiceTests 14
@@ -132,7 +132,7 @@ SignatureCheckTests 14
 SignatureDictionaryIntegrationTests 2
 SigningConformanceTests 14
 SigningE2ETests 113
-SigningFailureKindTests 5
+SigningFailureKindTests 6
 SigningMatrixTests 89
 SigningProviderKeymgmtTests 5
 SigningRequestTsaOverrideTest 2

@@ -178,8 +178,8 @@ std::vector<std::uint8_t> appendDocTimeStamp(const std::vector<std::uint8_t>& bl
         maxObjNum = std::max(maxObjNum, o);
     const std::size_t newSize = maxObjNum + 1;
 
-    xrefTable << "trailer\n<< /Size " << newSize << " /Prev " << prevStartXref << " /Root " << newCatalogObj
-              << " 0 R >>\nstartxref\n"
+    xrefTable << "trailer\n<< /Size " << newSize << " /Prev " << prevStartXref << " /Root " << newCatalogObj << " 0 R"
+              << parser.carriedTrailerEntries() << " >>\nstartxref\n"
               << (baseOffset + xrefStart) << "\n%%EOF\n";
     appendCStr(incr, xrefTable.str());
 
