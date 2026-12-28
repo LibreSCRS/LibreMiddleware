@@ -952,6 +952,10 @@ Notable user-visible changes per release. Format follows
   v1.5.** The padding was made for a length of zero and the call failed before
   the card was asked. 2048 bits are now assumed, as for PSS.
 
+- **A refusal to make a B-LT or B-LTA signature says which certificate has no
+  revocation evidence and why**: that it is revoked, or that no evidence could
+  be obtained. It gave only the number of such certificates.
+
 - **A data group a travel document lists and does not give is named in the
   log**, with the reason. The read went on without a word about it. DG3 and DG4
   are left out: they are never open to this reader.
@@ -1716,6 +1720,15 @@ records their departure, and the SONAME moved with it.
   which would otherwise have been dead the moment the setter went.
 
 ### Security
+
+- **The check of an address before a revocation or Trusted List fetch
+  recognises an internal host in every spelling.** It compared text, so
+  `http://2130706433/`, `http://x@127.0.0.1/`, `localhost.` and the long forms
+  of an IPv6 loopback address passed. Addresses are now compared as numbers,
+  and user information, percent-encoding and an IPv4 address not written as
+  four decimal numbers are refused. So are the ranges for provider-internal
+  use, benchmarking and reserved addresses, and an internal IPv4 address
+  carried inside an IPv6 one.
 
 - **A protected answer without the card's status is refused.** Under secure
   messaging the status travels in a data object of its own; an answer with a

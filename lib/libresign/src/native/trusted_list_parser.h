@@ -80,7 +80,9 @@ public:
     /// Scheme-agnostic SSRF guard shared by the TSL fetch path and the
     /// revocation (CRL/OCSP) fetch path. Validates the URL length, extracts the
     /// host, and rejects loopback / link-local / RFC1918 / ULA / multicast IP
-    /// literals (IPv4 and IPv6, including IPv4-mapped). @p allowPlainHttp selects
+    /// literals (IPv4 and IPv6, including an IPv4 address inside an IPv6 one),
+    /// "localhost", user information, and every other spelling of an address
+    /// (one number, hexadecimal, octal, percent-encoded). @p allowPlainHttp selects
     /// the accepted scheme set: false = https-only (Trusted Lists); true = http
     /// OR https (RFC 5280 CRL CDPs and OCSP/AIA endpoints are legitimately served
     /// over plain http). DNS names that resolve to private addresses are not

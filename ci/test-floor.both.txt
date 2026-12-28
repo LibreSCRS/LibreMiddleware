@@ -68,7 +68,7 @@ LongTermEvidenceTests 35
 ManifestCodegenTests 5
 MonitorTests 44
 NativeSigningServiceTests 14
-NativeUtilsTests 55
+NativeUtilsTests 56
 OidDatabaseTests 9
 OpenSCFallbackIntegrationTest 7
 OpenSCPluginTests 10
@@ -121,7 +121,7 @@ PreReadAuthDerivationTests 5
 ProbeOrderTests 3
 ReadLengthPolicyTests 26
 RefuseEmptySecretTests 3
-RevocationClientTests 28
+RevocationClientTests 30
 RsEidCoreTests 70
 RsEidDriverTests 43
 RsEidPluginTests 13

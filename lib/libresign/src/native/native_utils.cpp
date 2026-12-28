@@ -486,6 +486,20 @@ std::string subjectOf(const std::vector<uint8_t>& der)
     return length > 0 ? std::string(text, static_cast<std::size_t>(length)) : std::string{};
 }
 
+/// The certificates of @p data without evidence, each as @p nameOf calls it,
+/// with the reason. Empty when there are none.
+template <typename NameOf>
+std::string gapsOf(const libresign::RevocationData& data, NameOf&& nameOf)
+{
+    std::string gaps;
+    for (const std::size_t index : data.certsWithoutRevocation) {
+        gaps +=
+            std::format("{}{} ({})", gaps.empty() ? "" : ", ", nameOf(index),
+                        std::ranges::contains(data.revokedCerts, index) ? "it is revoked" : "none could be obtained");
+    }
+    return gaps;
+}
+
 } // namespace
 
 libresign::RevocationData collectRevocationData(libresign::SigningKey& key, libresign::RevocationClient& client)
@@ -504,12 +518,8 @@ libresign::RevocationData collectTimestampRevocationData(const std::vector<std::
     // The token was verified against an anchor on this path.
     auto data = collectForDerChain(stampChain, libresign::ChainTermination::AnchorTerminated, client);
 
-    std::string gaps;
-    for (const std::size_t index : data.certsWithoutRevocation) {
-        gaps +=
-            std::format("{}'{}' ({})", gaps.empty() ? "" : ", ", subjectOf(stampChain[index]),
-                        std::ranges::contains(data.revokedCerts, index) ? "it is revoked" : "none could be obtained");
-    }
+    const std::string gaps =
+        gapsOf(data, [&stampChain](std::size_t index) { return std::format("'{}'", subjectOf(stampChain[index])); });
     if (!gaps.empty())
         throw libresign::SignFailureException(
             libresign::SignFailureKind::TsaRevocationFetchFailed,
@@ -723,9 +733,12 @@ std::optional<libresign::SigningResult> revocationFailClosed(const libresign::Re
 
     return libresign::makeFailure(libresign::SignFailureKind::RevocationFetchFailed,
                                   "long-term (B-LT/B-LTA) signing requires verified revocation evidence for every "
-                                  "chain certificate; " +
-                                      std::to_string(rev.certsWithoutRevocation.size()) +
-                                      " certificate(s) could not be covered");
+                                  "chain certificate; it is missing for " +
+                                      gapsOf(rev, [](std::size_t index) {
+                                          // By its place: the signer's subject is a person's name.
+                                          return index == 0 ? std::string("the signing certificate")
+                                                            : std::format("certificate {} above it", index);
+                                      }));
 }
 
 // ---- Sign a hash with the signing key (DigestInfo for RSA) ----

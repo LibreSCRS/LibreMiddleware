@@ -330,6 +330,23 @@ TEST(RevocationFailClosed, FailsClosedWhenAnyChainCertLacksRevocation)
     EXPECT_EQ(*result->failureKind, libresign::SignFailureKind::RevocationFetchFailed);
 }
 
+// Which certificate, and whether it is revoked or only nothing was learnt of
+// it. By its place: the signer's subject is a person's name.
+TEST(RevocationFailClosed, SaysWhichCertificateAndWhy)
+{
+    libresign::RevocationData rev;
+    rev.certsWithoutRevocation = {0, 2};
+    rev.revokedCerts = {0};
+
+    const auto result = revocationFailClosed(rev);
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_NE(result->errorMessage.find("the signing certificate (it is revoked), "
+                                        "certificate 2 above it (none could be obtained)"),
+              std::string::npos)
+        << result->errorMessage;
+}
+
 TEST(RevocationFailClosed, UnverifiableTailFailsClosedAsChainIncomplete)
 {
     libresign::RevocationData rev;

@@ -10,9 +10,16 @@
 #include <libxml/xpath.h>
 #include <libxml/xpathInternals.h>
 
+#include <arpa/inet.h>
+
 #include <algorithm>
+#include <array>
 #include <climits>
+#include <cstdint>
 #include <memory>
+#include <span>
+#include <string>
+#include <string_view>
 
 #include "xml_raii.h"
 
@@ -248,6 +255,83 @@ TrustedListParser::FetchResult TrustedListParser::fetchRawConditional(const std:
     return result;
 }
 
+namespace {
+
+char asciiLower(char c) noexcept
+{
+    return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool isDigit(char c) noexcept
+{
+    return c >= '0' && c <= '9';
+}
+
+bool isHostNameCharacter(char c) noexcept
+{
+    const char lower = asciiLower(c);
+    return (lower >= 'a' && lower <= 'z') || isDigit(c) || c == '.' || c == '-' || c == '_';
+}
+
+/// Whether the last label of @p host, lower case, is a decimal or a hexadecimal
+/// number. A dot that ends the name is not a label of its own.
+bool endsInANumber(std::string_view host) noexcept
+{
+    if (host.ends_with('.'))
+        host.remove_suffix(1);
+    const std::string_view last = host.substr(host.rfind('.') + 1);
+    if (last.starts_with("0x"))
+        return std::ranges::all_of(last.substr(2), [](char c) { return isDigit(c) || (c >= 'a' && c <= 'f'); });
+    return !last.empty() && std::ranges::all_of(last, isDigit);
+}
+
+/// Whether the IPv4 address @p a is in none of these ranges: this network,
+/// private, shared by a provider's customers, loopback, link-local,
+/// benchmarking, multicast and reserved.
+bool isPublicIpv4(std::span<const std::uint8_t, 4> a) noexcept
+{
+    return a[0] != 0 && a[0] != 10 && a[0] != 127 && !(a[0] == 100 && (a[1] & 0xC0) == 64) &&
+           !(a[0] == 169 && a[1] == 254) && !(a[0] == 172 && (a[1] & 0xF0) == 16) && !(a[0] == 192 && a[1] == 168) &&
+           !(a[0] == 198 && (a[1] & 0xFE) == 18) && a[0] < 224;
+}
+
+/// The same for @p host as text. Anything but four decimal numbers is refused.
+bool isPublicIpv4(const std::string& host) noexcept
+{
+    std::array<std::uint8_t, 4> a{};
+    return inet_pton(AF_INET, host.c_str(), a.data()) == 1 && isPublicIpv4(a);
+}
+
+/// Whether @p host is an IPv6 address outside the loopback, link-local,
+/// site-local, unique-local, multicast and local translation ranges, and
+/// carries no IPv4 address that @ref isPublicIpv4 refuses.
+bool isPublicIpv6(const std::string& host) noexcept
+{
+    std::array<std::uint8_t, 16> a{};
+    if (inet_pton(AF_INET6, host.c_str(), a.data()) != 1)
+        return false;
+    if ((a[0] == 0xFE && a[1] >= 0x80) || (a[0] & 0xFE) == 0xFC || a[0] == 0xFF)
+        return false;
+
+    const std::span<const std::uint8_t, 16> all(a);
+    constexpr std::array<std::uint8_t, 12> kCompatible{};
+    constexpr std::array<std::uint8_t, 12> kMapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF};
+    constexpr std::array<std::uint8_t, 12> kTranslated{0x00, 0x64, 0xFF, 0x9B};
+    const auto prefix = all.first<12>();
+    // "::" and "::1" are in the first of these, as 0.0.0.0 and 0.0.0.1.
+    if (std::ranges::equal(prefix, kCompatible) || std::ranges::equal(prefix, kMapped) ||
+        std::ranges::equal(prefix, kTranslated))
+        return isPublicIpv4(all.last<4>());
+    constexpr std::array<std::uint8_t, 6> kLocallyTranslated{0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01};
+    if (std::ranges::equal(all.first<6>(), kLocallyTranslated))
+        return false;
+    if (a[0] == 0x20 && a[1] == 0x02) // 6to4
+        return isPublicIpv4(all.subspan<2, 4>());
+    return true;
+}
+
+} // namespace
+
 // LOTL pointers come from signed XML but are still attacker-controllable if
 // the signer is compromised or trust is misconfigured — treat them as
 // untrusted input. Reject non-https, private/loopback IPs, and cap the
@@ -281,145 +365,36 @@ bool TrustedListParser::isSafeFetchUrl(const std::string& urlStr, bool allowPlai
     if (urlStr.size() < hostStart + 1)
         return false;
 
-    // F6: IPv6-literal hosts are bracketed (e.g. "https://[::1]/..."). The
-    // pre-fix host extractor used find_first_of("/:?#", ...) which stopped
-    // at the first ':' inside the brackets — yielding "[" as the host and
-    // bypassing every private-range check. Detect bracket form first and
-    // apply IPv6-specific rejection rules to the body inside the brackets.
-    if (urlStr[hostStart] == '[') {
-        size_t closeBracket = urlStr.find(']', hostStart + 1);
-        if (closeBracket == std::string::npos)
-            return false; // malformed — unterminated bracket
+    const std::string_view afterScheme = std::string_view(urlStr).substr(hostStart);
+    const std::size_t authorityEnd = std::min(afterScheme.find_first_of("/?#"), afterScheme.size());
+    const std::string_view authority = afterScheme.substr(0, authorityEnd);
 
-        std::string ipv6Body = urlStr.substr(hostStart + 1, closeBracket - hostStart - 1);
-        if (ipv6Body.empty() || ipv6Body.size() > 45) // INET6_ADDRSTRLEN ~= 46
+    if (authority.starts_with('[')) {
+        const std::size_t close = authority.find(']');
+        if (close == std::string_view::npos)
             return false;
-
-        // Lowercase copy for case-insensitive prefix matches.
-        std::string lower = ipv6Body;
-        for (auto& c : lower) {
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-        }
-
-        auto bodyStartsWith = [&](std::string_view pfx) {
-            return lower.size() >= pfx.size() && lower.compare(0, pfx.size(), pfx) == 0;
-        };
-
-        // Loopback (::1) and unspecified (::) addresses.
-        if (lower == "::1" || lower == "::")
-            return false;
-
-        // Link-local fe80::/10 — covers fe80::, fe81::..fe8f::, fe90::..feaf::,
-        // feb0::..febf::. The /10 range is fe80..febf in the leading bytes.
-        if (bodyStartsWith("fe8") || bodyStartsWith("fe9") || bodyStartsWith("fea") || bodyStartsWith("feb"))
-            return false;
-
-        // Unique-Local Address (ULA) fc00::/7 — fc00..fdff in the leading byte.
-        if (bodyStartsWith("fc") || bodyStartsWith("fd"))
-            return false;
-
-        // Multicast ff00::/8 — the leading byte is ff.
-        if (bodyStartsWith("ff"))
-            return false;
-
-        // IPv4-mapped IPv6 (::ffff:a.b.c.d) — apply IPv4 private-range checks
-        // against the embedded IPv4 portion. Both lower-cased "::ffff:" and
-        // "0:0:0:0:0:ffff:" are common forms; only the canonical form is
-        // pattern-matched here — anything more obfuscated is rejected.
-        if (bodyStartsWith("::ffff:")) {
-            std::string ipv4 = ipv6Body.substr(7); // after "::ffff:"
-            // Reject obvious private ranges.
-            auto v4StartsWith = [&](std::string_view pfx) {
-                return ipv4.size() >= pfx.size() && ipv4.compare(0, pfx.size(), pfx) == 0;
-            };
-            if (v4StartsWith("127.") || v4StartsWith("10.") || v4StartsWith("169.254.") || v4StartsWith("192.168.") ||
-                v4StartsWith("0.") || ipv4 == "0.0.0.0")
-                return false;
-            if (v4StartsWith("172.")) {
-                size_t dot = ipv4.find('.', 4);
-                if (dot != std::string::npos) {
-                    try {
-                        int second = std::stoi(ipv4.substr(4, dot - 4));
-                        if (second >= 16 && second <= 31)
-                            return false;
-                    } catch (...) {
-                        return false;
-                    }
-                }
-            }
-            // Multicast 224.0.0.0/4 — first octet 224..239.
-            {
-                size_t dot = ipv4.find('.');
-                if (dot != std::string::npos) {
-                    try {
-                        int first = std::stoi(ipv4.substr(0, dot));
-                        if (first >= 224 && first <= 239)
-                            return false;
-                    } catch (...) {
-                        return false;
-                    }
-                }
-            }
-        }
-
-        // Past the bracket checks — the IPv6 body is allowed (e.g. a public
-        // 2001::/16 documentation/global address). Anything after ']' (port,
-        // path, query, fragment) is fine; we don't need to parse it for this
-        // SSRF guard.
-        return true;
+        const std::string_view rest = authority.substr(close + 1);
+        return (rest.empty() || rest.starts_with(':')) && isPublicIpv6(std::string(authority.substr(1, close - 1)));
     }
 
-    // Non-bracketed: existing IPv4/hostname extraction logic.
-    size_t hostEnd = urlStr.find_first_of("/:?#", hostStart);
-    if (hostEnd == std::string::npos)
-        hostEnd = urlStr.size();
-    std::string host = urlStr.substr(hostStart, hostEnd - hostStart);
+    std::string host(authority.substr(0, authority.find(':')));
     if (host.empty() || host.size() > kMaxHostLength)
         return false;
-
-    // Reject obvious private/loopback literals. DNS names that resolve to
-    // private addresses are not caught here — curl's CURLOPT_PROTOCOLS +
-    // eventual DNS resolution are the last line of defense. This check is
-    // defense-in-depth against literal-IP SSRF vectors (e.g.
-    // https://169.254.169.254/...).
-    auto startsWith = [&](std::string_view pfx) {
-        return host.size() >= pfx.size() && host.compare(0, pfx.size(), pfx) == 0;
-    };
-    if (host == "localhost" || startsWith("127.") || startsWith("10.") || startsWith("169.254.") ||
-        startsWith("192.168.") || startsWith("0.") || host == "::1")
+    // Only what a host name or a dotted address is written with. This refuses
+    // user information ("@"), percent-encoding and a backslash, each of which
+    // makes the fetch go to another host than the one that reads here.
+    if (authority.find('@') != std::string_view::npos || !std::ranges::all_of(host, isHostNameCharacter))
         return false;
-    // 172.16.0.0/12 — private range
-    if (startsWith("172.")) {
-        size_t dot = host.find('.', 4);
-        if (dot != std::string::npos) {
-            try {
-                int second = std::stoi(host.substr(4, dot - 4));
-                if (second >= 16 && second <= 31)
-                    return false;
-            } catch (...) {
-                // malformed host, reject
-                return false;
-            }
-        }
-    }
-    // Multicast 224.0.0.0/4 — first octet 224..239 (literal-IP form only).
-    {
-        size_t dot = host.find('.');
-        if (dot != std::string::npos && dot > 0) {
-            const char c = host[0];
-            if (c >= '0' && c <= '9') { // only attempt for dotted-quad literals
-                try {
-                    int first = std::stoi(host.substr(0, dot));
-                    if (first >= 224 && first <= 239)
-                        return false;
-                } catch (...) {
-                    return false;
-                }
-            }
-        }
-    }
-    return true;
+    std::ranges::transform(host, host.begin(), asciiLower);
+
+    // A name whose last label is a number is an address to the fetch, in any of
+    // the forms inet_aton takes; only the four decimal numbers are accepted.
+    if (endsInANumber(host))
+        return isPublicIpv4(host);
+    if (host.ends_with('.'))
+        host.pop_back();
+    // Names that resolve to an internal address are not caught here.
+    return host != "localhost" && !host.ends_with(".localhost");
 }
 
 } // namespace libresign

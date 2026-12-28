@@ -314,6 +314,46 @@ TEST(RevocationClient, SsrfGuardRejectsCloudMetadataAndPrivateLiterals)
     EXPECT_TRUE(TrustedListParser::isSafeFetchUrl("http://crl.example.com/ca.crl", true));
     EXPECT_FALSE(TrustedListParser::isSafeFetchUrl("http://crl.example.com/ca.crl", false));
     EXPECT_TRUE(TrustedListParser::isSafeFetchUrl("https://crl.example.com/ca.crl", false));
+}
+
+// One address has many spellings, and the fetch understands more of them than
+// the dotted one: each names the host a plain literal would be refused for.
+TEST(RevocationClient, SsrfGuardRejectsOtherSpellingsOfAnInternalHost)
+{
+    using libresign::TrustedListParser;
+    for (const char* url : {
+             "http://x@127.0.0.1/crl",
+             "http://user:secret@169.254.169.254/crl",
+             "http://crl.example.com@127.0.0.1/crl",
+             "http://2130706433/crl",
+             "http://0x7f000001/crl",
+             "http://0x7f.0.0.1/crl",
+             "http://0177.0.0.1/crl",
+             "http://127.1/crl",
+             "http://127.0.0.1./crl",
+             "http://%31%32%37.0.0.1/crl",
+             "http://LOCALHOST/crl",
+             "http://localhost./crl",
+             "http://ca.localhost/crl",
+             "http://crl.example.com\\@127.0.0.1/crl",
+             "http://[0:0:0:0:0:0:0:1]/crl",
+             "http://[0::1]/crl",
+             "http://[::ffff:7f00:1]/crl",
+             "http://[0:0:0:0:0:ffff:127.0.0.1]/crl",
+             "http://[::127.0.0.1]/crl",
+             "http://[64:ff9b::a00:5]/crl",
+             "http://[fe80::1%25eth0]/crl",
+             "http://[::1]x/crl",
+             "http://[not-an-address]/crl",
+             "http://100.64.0.1/crl",
+             "http://100.127.255.254/crl",
+             "http://198.19.0.1/crl",
+             "http://240.0.0.1/crl",
+             "http://[fec0::1]/crl",
+             "http://[64:ff9b:1::8.8.8.8]/crl",
+             "http://[2002:a00:5::1]/crl",
+         })
+        EXPECT_FALSE(TrustedListParser::isSafeFetchUrl(url, true)) << url;
 
     // End-to-end: fetchCrl / fetchOcsp short-circuit (return empty) on an
     // unsafe URL before any network I/O, falling through to fail-closed.
@@ -324,6 +364,29 @@ TEST(RevocationClient, SsrfGuardRejectsCloudMetadataAndPrivateLiterals)
     EXPECT_TRUE(client.fetchCrl("http://169.254.169.254/crl", cert.get(), issuer.get(), 1).empty());
     std::vector<X509*> chain{cert.get(), issuer.get()};
     EXPECT_TRUE(client.fetchOcsp(cert.get(), issuer.get(), chain, "http://169.254.169.254/ocsp", 1).empty());
+}
+
+TEST(RevocationClient, SsrfGuardTakesPublicHosts)
+{
+    using libresign::TrustedListParser;
+    for (const char* url : {
+             "http://crl.example.com:8080/ca.crl",
+             "http://crl.example.com",
+             "http://crl.example.com./ca.crl",
+             "http://crl-1.example.com/a@b.crl?x=1",
+             "http://3com.example/ca.crl",
+             "http://10.example.com/ca.crl",
+             "http://172.example.com/ca.crl",
+             "http://224.example.com/ca.crl",
+             "http://8.8.8.8/ca.crl",
+             "http://172.32.0.1/ca.crl",
+             "http://100.128.0.1/ca.crl",
+             "http://198.20.0.1/ca.crl",
+             "http://[2002:808:808::1]/ca.crl",
+             "http://[2001:4860:4860::8888]:8080/ca.crl",
+             "http://[::ffff:8.8.8.8]/ca.crl",
+         })
+        EXPECT_TRUE(TrustedListParser::isSafeFetchUrl(url, true)) << url;
 }
 
 // ---- CRL-revoked fail-closed (crlRevokesCert) ----
