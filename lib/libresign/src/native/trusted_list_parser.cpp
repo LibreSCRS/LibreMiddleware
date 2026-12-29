@@ -285,6 +285,21 @@ bool endsInANumber(std::string_view host) noexcept
     return !last.empty() && std::ranges::all_of(last, isDigit);
 }
 
+/// Whether a number in @p dotted starts with a needless zero. inet_aton reads
+/// such a number as octal; whether inet_pton refuses it depends on the system.
+bool hasZeroPaddedNumber(std::string_view dotted) noexcept
+{
+    for (;;) {
+        const std::size_t dot = dotted.find('.');
+        const std::string_view number = dotted.substr(0, dot);
+        if (number.size() > 1 && number.front() == '0')
+            return true;
+        if (dot == std::string_view::npos)
+            return false;
+        dotted.remove_prefix(dot + 1);
+    }
+}
+
 /// Whether the IPv4 address @p a is in none of these ranges: this network,
 /// private, shared by a provider's customers, loopback, link-local,
 /// benchmarking, multicast and reserved.
@@ -299,7 +314,7 @@ bool isPublicIpv4(std::span<const std::uint8_t, 4> a) noexcept
 bool isPublicIpv4(const std::string& host) noexcept
 {
     std::array<std::uint8_t, 4> a{};
-    return inet_pton(AF_INET, host.c_str(), a.data()) == 1 && isPublicIpv4(a);
+    return !hasZeroPaddedNumber(host) && inet_pton(AF_INET, host.c_str(), a.data()) == 1 && isPublicIpv4(a);
 }
 
 /// Whether @p host is an IPv6 address outside the loopback, link-local,
@@ -309,6 +324,9 @@ bool isPublicIpv6(const std::string& host) noexcept
 {
     std::array<std::uint8_t, 16> a{};
     if (inet_pton(AF_INET6, host.c_str(), a.data()) != 1)
+        return false;
+    // Only an IPv4 address at the end is written with dots.
+    if (host.contains('.') && hasZeroPaddedNumber(std::string_view(host).substr(host.rfind(':') + 1)))
         return false;
     if ((a[0] == 0xFE && a[1] >= 0x80) || (a[0] & 0xFE) == 0xFC || a[0] == 0xFF)
         return false;

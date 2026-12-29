@@ -1742,9 +1742,9 @@ records their departure, and the SONAME moved with it.
   `http://2130706433/`, `http://x@127.0.0.1/`, `localhost.` and the long forms
   of an IPv6 loopback address passed. Addresses are now compared as numbers,
   and user information, percent-encoding and an IPv4 address not written as
-  four decimal numbers are refused. So are the ranges for provider-internal
-  use, benchmarking and reserved addresses, and an internal IPv4 address
-  carried inside an IPv6 one.
+  four decimal numbers without leading zeros are refused, on every system
+  alike. So are the ranges for provider-internal use, benchmarking and
+  reserved addresses, and an internal IPv4 address carried inside an IPv6 one.
 
 - **A protected answer without the card's status is refused.** Under secure
   messaging the status travels in a data object of its own; an answer with a

@@ -329,6 +329,8 @@ TEST(RevocationClient, SsrfGuardRejectsOtherSpellingsOfAnInternalHost)
              "http://0x7f000001/crl",
              "http://0x7f.0.0.1/crl",
              "http://0177.0.0.1/crl",
+             "http://8.8.8.010/crl",
+             "http://[::ffff:0177.0.0.1]/crl",
              "http://127.1/crl",
              "http://127.0.0.1./crl",
              "http://%31%32%37.0.0.1/crl",
@@ -379,12 +381,14 @@ TEST(RevocationClient, SsrfGuardTakesPublicHosts)
              "http://172.example.com/ca.crl",
              "http://224.example.com/ca.crl",
              "http://8.8.8.8/ca.crl",
+             "http://8.0.0.8/ca.crl",
              "http://172.32.0.1/ca.crl",
              "http://100.128.0.1/ca.crl",
              "http://198.20.0.1/ca.crl",
              "http://[2002:808:808::1]/ca.crl",
              "http://[2001:4860:4860::8888]:8080/ca.crl",
              "http://[::ffff:8.8.8.8]/ca.crl",
+             "http://[2001:0db8::0001]/ca.crl",
          })
         EXPECT_TRUE(TrustedListParser::isSafeFetchUrl(url, true)) << url;
 }
